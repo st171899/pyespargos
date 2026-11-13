@@ -6,11 +6,12 @@ import QtQuick.Layouts
 Rectangle {
     id: plot
     color: "#101014"
+    readonly property int tickIntervals: 8
     function rangeLabel(index) {
-        const sample = backend.delayMin + index*(backend.delayMax-backend.delayMin-1)/4;
+        const sample = backend.delayMin + index*(backend.delayMax-backend.delayMin-1)/plot.tickIntervals;
         return isFinite(backend.radarZeroSample) ? ((sample-backend.radarDisplayZeroSample)*backend.radarMetersPerSample).toFixed(2) + " m" : sample.toFixed(0) + " samp";
     }
-    Label { id: rangeMeasure; visible: false; text: plot.rangeLabel(4) }
+    Label { id: rangeMeasure; visible: false; text: plot.rangeLabel(plot.tickIntervals) }
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: 20
@@ -44,10 +45,10 @@ Rectangle {
                 fragmentShader: "doppler_rect.frag.qsb"
             }
             Repeater {
-                model: 5
+                model: plot.tickIntervals + 1
                 Item {
                     required property int index
-                    x: index * chart.width/4
+                    x: index * chart.width/plot.tickIntervals
                     height: chart.height
                     Rectangle { width: 1; height: parent.height; color: "#30ffffff" }
                     Label {
@@ -55,18 +56,18 @@ Rectangle {
                         anchors.horizontalCenter: parent.left
                         text: {
                             const span = backend.velocityMaximum-backend.velocityMinimum;
-                            const v = backend.velocityMinimum + index*span/4;
-                            const digits = Math.min(9, Math.max(0, Math.ceil(-Math.log10(span/4))+1));
+                            const v = backend.velocityMinimum + index*span/plot.tickIntervals;
+                            const digits = Math.min(9, Math.max(0, Math.ceil(-Math.log10(span/plot.tickIntervals))+1));
                             return span < 1e-6 ? v.toExponential(4) : v.toFixed(digits);
                         }
                     }
                 }
             }
             Repeater {
-                model: 5
+                model: plot.tickIntervals + 1
                 Item {
                     required property int index
-                    y: (1-index/4)*chart.height
+                    y: (1-index/plot.tickIntervals)*chart.height
                     width: chart.width
                     Rectangle { width: parent.width; height: 1; color: "#30ffffff" }
                     Label {
@@ -75,6 +76,20 @@ Rectangle {
                         anchors.verticalCenter: parent.top
                         text: plot.rangeLabel(index)
                     }
+                }
+            }
+            Item {
+                objectName: "dopplerZeroRangeLine"
+                readonly property real fraction: (backend.radarDisplayZeroSample-backend.delayMin) / Math.max(1,backend.delayMax-backend.delayMin-1)
+                visible: isFinite(backend.radarZeroSample) && fraction >= 0 && fraction <= 1
+                y: (1-fraction)*chart.height
+                width: chart.width
+                Rectangle { width: parent.width; height: 2; color: "#a0ffffff" }
+                Label {
+                    anchors.right: parent.right
+                    anchors.bottom: parent.top
+                    text: "0 m"
+                    color: "white"
                 }
             }
         }

@@ -67,7 +67,7 @@ Common.ESPARGOSApplication {
 
 	/** RX drawer: the reusable IQ capture settings (replaces the CSI pool drawer) **/
 	receiverDrawerComponent: Component {
-		IQ.IQRxDrawer {
+		RadarRxDrawer {
             objectName: "radarRxDrawer"
 			controller: iqcontrol
             enabled: !backend.txBusy

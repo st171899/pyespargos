@@ -11,6 +11,7 @@ import numpy as np
 import time
 
 from doppler import C, strongest_horizontal_power
+from receive_beam import fixed_beam_power
 
 
 @dataclass
@@ -297,7 +298,7 @@ class SampleRadar:
 
     def maps(self, reference, sample_rate, frequency, velocities, delays, geometry,
              *, mode='coherent', window='hann', suppress=False, max_age=0,
-             spacing_m=0.06, cancelled=None):
+             spacing_m=0.06, cancelled=None, direction=None):
         """Range match once per pulse, then combine matched-filter slow-time phases.
 
         Every acquired chunk/verified averaged lane contributes. Pulses split
@@ -307,7 +308,7 @@ class SampleRadar:
         if self._worker is not None:
             return self._worker.maps(self,
                 (reference, sample_rate, frequency, velocities, delays, geometry),
-                dict(mode=mode, window=window, suppress=suppress, max_age=max_age, spacing_m=spacing_m),
+                dict(mode=mode, window=window, suppress=suppress, max_age=max_age, spacing_m=spacing_m, direction=direction),
                 cancelled)
         if mode not in ('coherent','bursts') or window not in ('hann','rectangular'):
             raise ValueError('Unknown Doppler strategy or time window')
@@ -389,7 +390,8 @@ class SampleRadar:
                 antenna = geometry[row,col]
                 if antenna>=0:
                     spatial[:,row,col] = amplitude[:,antenna]
-            power = strongest_horizontal_power(spatial,frequency,spacing_m)
+            power = (strongest_horizontal_power(spatial,frequency,spacing_m) if direction is None
+                     else fixed_beam_power(spatial,frequency,spacing_m,direction))
             group_weight = denominator.sum(axis=0)
             output += power*group_weight[None]
             total_weight += group_weight

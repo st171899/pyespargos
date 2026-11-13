@@ -6,6 +6,7 @@ import QtQuick.Layouts
 ColumnLayout {
     id: root
     objectName: "radarBeamspace"
+    property string objectPrefix: "tx"
     required property var controller
     required property int beamIndex
     // Match the unchanged radar shader: internal u is positive screen-left.
@@ -17,7 +18,7 @@ ColumnLayout {
     readonly property var beam: controller.state.beams[beamIndex]
     Canvas {
         id: plot
-        objectName: "txBeamspace"
+        objectName: root.objectPrefix + "Beamspace"
         Layout.fillWidth: true
         Layout.fillHeight: true
         Layout.minimumHeight: 240
@@ -56,7 +57,7 @@ ColumnLayout {
         }
         MouseArea {
             anchors.fill: parent
-            objectName: "txBeamDrag"
+            objectName: root.objectPrefix + "BeamDrag"
             preventStealing: true
             property int draggedBeam: -1
             function steer(x,y) {

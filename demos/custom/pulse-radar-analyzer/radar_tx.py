@@ -3,6 +3,7 @@
 import math
 import numpy as np
 import threading
+from contextlib import contextmanager
 
 from espargos import Antenna
 from espargos.board import EspargosHTTPStatusError
@@ -12,6 +13,30 @@ from espargos.iq_tx_control import _rpc, _wait, _waveform
 from espargos.steering import Beamspace
 from espargos.waveforms import IQSamples
 from espargos.iq_tx_rx_delay import TxRxDelayMeasurementError
+
+
+@contextmanager
+def calibration_receive_filters(pool):
+    """Match dormant TX-board RX filters for reciprocal pilot reception.
+
+    The reference master participates regardless of its radar role. Preserve
+    active RX filters and restore dormant settings even on failure. TX RF
+    filters and the reference-master selection are never changed.
+    """
+    configs = [board.iq.get_config() for board in pool.boards]
+    bandwidths = {c["filter_bw_mhz"] for c in configs if "iq_rx" in c["modes"]}
+    if len(bandwidths) != 1:
+        raise ValueError("Radar calibration requires matching RX filters across receiving boards")
+    bandwidth = next(iter(bandwidths))
+    changed = []
+    try:
+        for board, config in zip(pool.boards, configs):
+            if "iq_tx" in config["modes"] and "iq_rx" not in config["modes"] and config["filter_bw_mhz"] != bandwidth:
+                changed.append((board, config["filter_bw_mhz"]))
+                board.iq.set_config({"filter_bw_mhz": bandwidth})
+        yield
+    finally:
+        _map(lambda pair: pair[0].iq.set_config({"filter_bw_mhz": pair[1]}), changed)
 
 
 def air_path_delays(transmitters, receivers):

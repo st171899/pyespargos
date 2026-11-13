@@ -21,7 +21,7 @@ controls, waterfall renderer, and TX UI/controller/plot/waveform components.
 Python and QML imports resolve to these local copies. The radar still uses the
 repository's `espargos` library and installed Python/Qt dependencies.
 
-The copies were audited against upstream `f69d2f9` (6 November 2026).
+The copies were audited against upstream `f55d7f6` (13 November 2026).
 The upstream sources are:
 
 | Custom helper | Upstream source |
@@ -37,12 +37,12 @@ radar waveform controls and preview hooks, and
 `WaterfallImageProvider.set_frame` for native map textures. Preserve those
 additions when refreshing the copies.
 
-The latest upstream update changes only the shared library's UART transport:
-it clears stale receive data when connecting or activating the transport,
-closes the port after failed activation, and isolates failing stream/log
-callbacks. No common-helper API changed, so the custom copies require no
-code replacement. Radar accumulation settings, calibration, positive periodic
-range, complete-batch validation and counter-wrap handling remain intact.
+The latest upstream update omits empty transmitter lists during reciprocal
+calibration, fixing multi-array MIMO setups. The merged library retains our
+RX calibration helpers and their explicit pilot frequency. No common-helper
+API or upstream demo assets changed, so the custom copies require no code
+replacement. Radar trigger settings, manual RX steering, grouped apertures,
+calibration, and calibrated range displays remain intact.
 
 Both custom demos use the current `Pool.iq` callback interface and unwrapped
 `IQAccumCluster.chunk_index` display grid. The library merge adds controller

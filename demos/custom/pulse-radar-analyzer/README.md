@@ -643,3 +643,48 @@ requested time span and 75% of antenna profiles per board. Missing measurements
 are masked, not filled or assigned replacement timestamps. When processing falls
 behind, the display selects the newest usable batch rather than accumulating an
 unbounded queue of stale pictures.
+
+Doppler receive steering uses one coherent planar beam for every range/velocity
+cell. The left RX drawer contains a steering sphere with the same right-positive
+azimuth convention as the heatmap and TX editor. Dragging selects manual RX
+steering. Parallel mode follows applied TX beam 1. Converge mode aims RX at a
+point on that TX ray; offsets are TX-center minus RX-center in right/up/forward
+meters, assuming parallel array axes. Focus distance is measured from TX. Change
+these offsets when swapping apertures. The range–angle heatmap still scans its
+full angular field; it is not narrowed by the Doppler beam.
+
+For a TX center 0.5 m right of RX at equal depth, broadside TX and 20 m focus,
+RX points +1.432 degrees right. This is one fixed direction for the entire map,
+not a different parallax correction per range bin. Range and velocity remain
+equivalent monostatic values (half total propagation path and half path-rate);
+separated apertures do not generally measure true RX-radial velocity.
+
+Zero-Doppler suppression subtracts each antenna/range bin's Hann-weighted
+complex mean using only valid samples, then evaluates the timestamped slow-time
+spectrum. Exact zero velocity is suppressed. It does not remove arbitrary
+phase/amplitude jitter, clipping products, interference, or wideband noise.
+The Doppler reference is normalized to unit peak before matching so changing
+TX digital amplitude no longer rescales the received-power dBFS axis inversely.
+The generic SampleRadar API retains its legacy strongest-horizontal-direction
+behavior when no direction is supplied; this application's Doppler view always
+supplies its selected receive direction.
+
+Manual receive steering is the default. The sphere and numeric azimuth/elevation
+fields are at the top of the RX drawer in Doppler mode; no TX/RX placement is
+assumed. TX-relative convergence remains an optional mode with user-entered
+geometry. Historical test layouts are not application defaults.
+
+The Doppler range grid now starts with the real sample immediately before
+calibrated zero, so it has a small negative range and zero lies inside the map.
+Entering a lower range limit of 0 retains this sample. Rotation still preserves
+one full periodic sample set without duplication; the range–angle heatmap keeps
+its positive-range rotation. Doppler axes have nine labels each, plus an explicit
+zero-range line. These extra labels do not change physical resolution.
+
+Radar RX controls read settings from an actual receiving board, even when the
+first board is transmitting. The reference master remains in the calibration
+pool in either radar role. Reciprocal calibration temporarily matches dormant
+TX-board receive filters to the active RX filter, then restores them; it does
+not change TX RF filters or the reference-master selection. Plot and per-board
+selection changes wait for an in-progress render frame before resizing its
+receive aperture.
