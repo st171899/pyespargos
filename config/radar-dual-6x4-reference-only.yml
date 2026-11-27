@@ -1,0 +1,101 @@
+# Fifth-spargel provides the wired reference. Select TX/RX roles in the analyzer.
+# Each grid is viewed outward from behind the corresponding antennas.
+# Initial cable values follow the previous reference-only setup.
+combined-array:
+  boards:
+    fifth:
+      host: 10.42.0.80
+      reference-only: true
+    sixth:
+      host: 10.42.0.248
+      cable:
+        length: 4.0
+        velocity_factor: 0.76
+    seventh:
+      host: 10.42.0.212
+      cable:
+        length: 4.0
+        velocity_factor: 0.76
+    eighth:
+      host: 10.42.0.200
+      cable:
+        length: 4.0
+        velocity_factor: 0.76
+    second:
+      host: 10.42.0.204
+      cable:
+        length: 4.0
+        velocity_factor: 0.76
+    third:
+      host: 10.42.0.203
+      cable:
+        length: 4.0
+        velocity_factor: 0.76
+    first:
+      host: 10.42.0.35
+      cable:
+        length: 4.0
+        velocity_factor: 0.76
+  reference-master: fifth
+  primary-group: aperture-a
+  groups:
+    aperture-a:
+      boards:
+      - sixth
+      - seventh
+      - eighth
+      array:
+      - - sixth.1.0
+        - sixth.0.0
+        - seventh.1.0
+        - seventh.0.0
+        - eighth.1.0
+        - eighth.0.0
+      - - sixth.1.1
+        - sixth.0.1
+        - seventh.1.1
+        - seventh.0.1
+        - eighth.1.1
+        - eighth.0.1
+      - - sixth.1.2
+        - sixth.0.2
+        - seventh.1.2
+        - seventh.0.2
+        - eighth.1.2
+        - eighth.0.2
+      - - sixth.1.3
+        - sixth.0.3
+        - seventh.1.3
+        - seventh.0.3
+        - eighth.1.3
+        - eighth.0.3
+    aperture-b:
+      boards:
+      - second
+      - third
+      - first
+      array:
+      - - second.1.0
+        - second.0.0
+        - third.1.0
+        - third.0.0
+        - first.1.0
+        - first.0.0
+      - - second.1.1
+        - second.0.1
+        - third.1.1
+        - third.0.1
+        - first.1.1
+        - first.0.1
+      - - second.1.2
+        - second.0.2
+        - third.1.2
+        - third.0.2
+        - first.1.2
+        - first.0.2
+      - - second.1.3
+        - second.0.3
+        - third.1.3
+        - third.0.3
+        - first.1.3
+        - first.0.3

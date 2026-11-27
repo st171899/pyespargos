@@ -57,12 +57,9 @@ GridLayout {
 			{k: "quiet_threshold", l: "Quiet threshold", v: "0"}
 		]}
         ,{ name: "Radar", mode: "radar", fields: [
-            {k: "vector_chunks", l: "Vector (fixed 1)", v: "1"},
-            {k: "interval_chunks", l: "Profile spacing", v: "24"},
-            {k: "offset_chunks", l: "Offset chunks", v: "0"},
-            {k: "pulses", l: "Profiles / batch", v: "256"},
-            {k: "cycle_windows", l: "Windows / cycle", v: "3255"},
-            {k: "accumulation_chunks", l: "Chunks / sum (1–64)", v: "8"}
+            {k: "vector_chunks", l: "Vector chunks", v: "1"},
+            {k: "interval_chunks", l: "Pulse interval (chunks)", v: "24"},
+            {k: "pulses", l: "Batch size (pulses)", v: "256"}
         ]}
 	]
 	property var triggerValues: triggerModes[0].fields.map(d => d.v)

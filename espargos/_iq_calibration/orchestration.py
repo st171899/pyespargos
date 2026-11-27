@@ -2,7 +2,7 @@
 
 import numpy as np
 from ..calibration import Antenna, AntennaCorrection, Calibration, CalibrationGroup, CalibrationState
-from ..iq_packet import DECIM_TO_FS
+from ..iq_rx_stream import receive_sample_rate
 from .reference import _map
 from ..iq_tx_control import TXStatus, _rpc
 
@@ -45,7 +45,7 @@ def snapshot(pool, tx_result=None, method="rx", scope=None):
             pos = (bi, *board.revision.antenna_id_to_row_col(a))
             if mode == "iq_rx" and model is not None and epochs is not None:
                 center = configs[bi]["receivers"][a]["rf_freq_hz"]
-                rate = DECIM_TO_FS[configs[bi]["adc_decimation"]]
+                rate = receive_sample_rate(configs[bi])
                 if center != model.phase_reference_frequency or rate != pool.calibration_sample_rate:
                     continue
                 origin = None if pool._calibration_grid_origin is None else int(pool._calibration_grid_origin[pos])
@@ -60,7 +60,7 @@ def snapshot(pool, tx_result=None, method="rx", scope=None):
                     raise RuntimeError(f"{antenna}: configuration changed while publishing calibration")
                 state = CalibrationState.from_tx_status(board.host, sensor)
                 correction = tx_result["calibration"][bi]
-                tx.append(AntennaCorrection(state, np.deg2rad(correction["phase_deg"][a]), correction["delay_samples"][a] / 80e6))
+                tx.append(AntennaCorrection(state, np.deg2rad(correction["phase_deg"][a]), correction["delay_samples"][a] / state.sample_rate_hz))
     groups = tuple(CalibrationGroup(tuple(corrections)) for corrections in (rx, tx) if corrections)
     diagnostics = {k: v for k, v in (tx_result or {}).items() if k != "calibration" and not k.startswith("_")}
     result = Calibration(groups, {"method": method, **diagnostics})
@@ -72,8 +72,7 @@ def calibrate(pool, *, method="monitor", path="reference", scope=None, **kwargs)
 
     ``monitor`` needs a bidirectional RF path back to the master controller.
     ``reciprocity`` measures two-way sensor links; ``path`` can be ``reference``
-    (default), ``antenna_l`` or ``antenna_r``. For multi-board TX apertures, selected IQ RX sensors temporarily send
-    reciprocal pilots as helpers, then return to RX. Both methods require a shared
+    (default), ``antenna_l`` or ``antenna_r``. Both methods require a shared
     reference clock and forward RX reference. Each run uses one frequency.
     Returns a scoped :class:`Calibration`; corrections are already applied.
     """
@@ -90,9 +89,10 @@ def calibrate(pool, *, method="monitor", path="reference", scope=None, **kwargs)
 
         result = run(pool, pilot_output=path, scope=scope, **kwargs)
     try:
-        from ..iq_rx_refinement import calibrate_receivers
+        if result.get("_refine_rx"):
+            from ..iq_rx_refinement import calibrate_receivers
 
-        calibrate_receivers(pool, result["_center_hz"], scope=scope, **kwargs)
+            calibrate_receivers(pool, result["_center_hz"], scope=scope, **kwargs)
         result["path"] = path
         return snapshot(pool, result, method, scope)
     except Exception:

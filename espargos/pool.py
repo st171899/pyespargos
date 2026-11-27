@@ -6,6 +6,7 @@ from pathlib import Path
 from threading import RLock, Lock, Event, Thread, current_thread
 import time
 import math
+import socket
 import numpy as np
 import yaml
 
@@ -13,8 +14,7 @@ from .array_geometry import ArrayGeometry
 from .board import Board
 from . import board as board_module
 from .calibration import Antenna, Calibration
-from .wifi_transceiver import WiFiTransceiver
-from .iq_receiver import IQReceiver, DECIM_TO_FS
+from .iq_rx_stream import receive_sample_rate
 from .iq_transmitter import IQTransmitter
 from .iq_tx_control import _rpc, _wait
 
@@ -64,149 +64,41 @@ class AntennaSelection:
             raise ValueError("Selection contains no antennas")
         return AntennaSelection(owner, selected)
 
-    def configure(self, *, mode=None, frequency_hz=None, sample_rate_hz=None, rx_gain=None, gain_mode=None, rf_gain=None, bandwidth_mhz=None, output=None, channel=None, secondary_channel=None):
+    def configure(
+        self, *, mode=None, capture_path=None, bluetooth_filter_mode=None, frequency_hz=None, sample_rate_hz=None, rx_gain=None, gain_mode=None, rf_gain=None, bandwidth_mhz=None, output=None, channel=None, secondary_channel=None, boot_sync=None
+    ):
         """Update only selected antennas; mode changes do not calibrate or start TX.
 
-        RX sample rate and RX output routing are board-wide hardware controls:
-        select all eight antennas on an affected board to change those fields.
+        RX sample rate and RX output routing require all eight antennas on a
+        board. For triggered IQ RX, capture_path selects the WiFi or Bluetooth
+        receiver. On Bluetooth, bluetooth_filter_mode selects the centered or
+        below-LO response and bandwidth_mhz sets the filter width. Streaming
+        rates from 16 to 100 kSa/s use a fixed Bluetooth front end.
+        TX sample rate is shared by all transmitters: select every IQ TX
+        antenna on each affected board to change it.
         WiFi tuning uses channel/secondary_channel (or a channel-center frequency).
         WiFi gain controls remain available through board.wifi_rx.
         """
-        owner = self._pool
-        if mode not in (None, "wifi", "iq_rx", "iq_tx"):
-            raise ValueError("mode must be wifi, iq_rx or iq_tx")
-        if frequency_hz is not None and (not math.isfinite(frequency_hz) or frequency_hz <= 0):
-            raise ValueError("frequency_hz must be positive and finite")
-        rates = {v: k for k, v in DECIM_TO_FS.items()}
-        if sample_rate_hz is not None and sample_rate_hz not in rates:
-            raise ValueError(f"sample_rate_hz must be one of {tuple(rates)}")
-        routes = {"isolation": 0, "reference": 1, "antenna_r": 2, "antenna_l": 3}
-        if output is not None and output not in routes:
-            raise ValueError(f"output must be one of {tuple(routes)}")
-        with owner._lock:
-            owner.open()
-            plans = []
-            invalidated = set()
-            switched = False
-            for board in owner.boards:
-                ids = [a.antid for a in self.antennas if a.host == board.host]
-                if not ids:
-                    continue
-                config = board.iq.get_config()
-                modes = list(config["modes"])
-                before = modes.copy()
-                tx_state = _rpc(board, "get_iq_tx") if mode in ("iq_rx", "iq_tx") or owner.calibrations.groups else None
-                if mode is not None:
-                    for a in ids:
-                        modes[a] = mode
-                rx = [a for a in ids if modes[a] == "iq_rx"]
-                tx = [a for a in ids if modes[a] == "iq_tx"]
-                wifi = [a for a in ids if modes[a] == "wifi"]
-                if (rx_gain is not None or gain_mode is not None) and (tx or wifi):
-                    raise ValueError("rx_gain/gain_mode require an IQ RX selection")
-                if (rf_gain is not None or bandwidth_mhz is not None) and (rx or wifi):
-                    raise ValueError("rf_gain/bandwidth_mhz require an IQ TX selection")
-                if (channel is not None or secondary_channel is not None) and (rx or tx):
-                    raise ValueError("channel settings require a WiFi selection")
-                if sample_rate_hz is not None and (tx or wifi):
-                    raise ValueError("sample_rate_hz currently configures IQ RX only")
-                if (sample_rate_hz is not None or output is not None and (rx or wifi)) and len(ids) != 8:
-                    raise ValueError("RX sample rate and routing are board-wide; select all eight antennas")
-                iq = {"modes": modes} if mode is not None else {}
-                receiver = {}
-                if frequency_hz is not None:
-                    receiver["rf_freq_hz"] = frequency_hz
-                if rx_gain is not None:
-                    receiver.update(rx_gain=rx_gain, gain_mode=gain_mode or "manual")
-                elif gain_mode is not None:
-                    receiver["gain_mode"] = gain_mode
-                if receiver and rx:
-                    iq["receivers"] = [dict(antid=a, **receiver) for a in rx]
-                if mode == "iq_rx" and frequency_hz is None:
-                    updates = {r["antid"]: r for r in iq.get("receivers", [])}
-                    for a in rx:
-                        if before[a] == "iq_tx":
-                            updates.setdefault(a, {"antid": a})["rf_freq_hz"] = tx_state["sensors"][a]["frequency_hz"]
-                    if updates:
-                        iq["receivers"] = list(updates.values())
-                if sample_rate_hz is not None:
-                    iq["adc_decimation"] = rates[sample_rate_hz]
-                if output is not None and rx:
-                    iq["rf_switch"] = routes[output]
-                transmitters = []
-                for a in tx:
-                    settings = {k: v for k, v in dict(frequency_hz=frequency_hz, rf_gain=rf_gain, bandwidth_mhz=bandwidth_mhz, output=output).items() if v is not None}
-                    # A previously prepared waveform must not become audible
-                    # merely because an antenna changes into TX mode.
-                    if before[a] != "iq_tx":
-                        settings["amplitude"] = 0
-                        if before[a] == "iq_rx" and frequency_hz is None:
-                            settings["frequency_hz"] = config["receivers"][a]["rf_freq_hz"]
-                    if settings:
-                        transmitters.append(dict(antid=a, **settings))
-                channels = None
-                if wifi and any(v is not None for v in (frequency_hz, channel, secondary_channel)):
-                    primary = channel
-                    if frequency_hz is not None:
-                        frequencies = {i: (2484e6 if i == 14 else (2407 + 5 * i) * 1e6) for i in range(1, 15)}
-                        found = next((i for i, f in frequencies.items() if f == frequency_hz), None)
-                        if found is None or primary is not None and primary != found:
-                            raise ValueError("WiFi frequency must match the primary channel center")
-                        primary = found
-                    if primary is not None and (type(primary) is not int or not 1 <= primary <= 14):
-                        raise ValueError("WiFi channel must be 1–14")
-                    if secondary_channel not in (None, -1, 0, 1):
-                        raise ValueError("secondary_channel must be -1, 0 or 1")
-                    channels = board.wifi_rx.get_channel_overrides()
-                    if not channels["override_active"]:
-                        base = board.wifi_rx.get_config()
-                        channels = {"override_active": True, "channel-primary": [base["channel-primary"]] * 8, "channel-secondary": [base["channel-secondary"]] * 8}
-                    for a in wifi:
-                        if primary is not None:
-                            channels["channel-primary"][a] = primary
-                        if secondary_channel is not None:
-                            channels["channel-secondary"][a] = 2 if secondary_channel == -1 else secondary_channel
-                for a in ids:
-                    antenna = Antenna(board.host, a)
-                    switched |= before[a] != modes[a] and before[a] != "wifi" and modes[a] != "wifi"
-                    previous_frequency = tx_state["sensors"][a]["frequency_hz"] if before[a] == "iq_tx" and tx_state else config["receivers"][a]["rf_freq_hz"]
-                    if (before[a] != modes[a] and "wifi" in (before[a], modes[a])) or (frequency_hz is not None and frequency_hz != previous_frequency) or (sample_rate_hz is not None and rates[sample_rate_hz] != config["adc_decimation"]) or channels:
-                        invalidated.add(antenna)
-                plans.append((board, iq, transmitters, channels, bool(wifi)))
-            # All scope checks precede writes, including across multiple boards.
-            owner.calibrations = owner.calibrations.without(invalidated)
-            try:
-                for board, iq, transmitters, channels, wifi in plans:
-                    if transmitters:
-                        _rpc(board, "set_iq_tx", {"transmitters": transmitters})
-                    if iq:
-                        board.iq.set_config(iq)
-                    if mode is not None:
-                        _wait(board, lambda s, modes=iq["modes"]: all(x["applied_mode"] == modes[a] for a, x in enumerate(s["sensors"])), 10)
-                    if channels:
-                        board.wifi_rx.set_channel_overrides(channels)
-                    if wifi and output is not None:
-                        board.wifi_rx.set_rf_switch(routes[output])
-            except Exception:
-                owner.calibrations = owner.calibrations.without(self.antennas)
-                for board, *_ in plans:
-                    try:
-                        _rpc(board, "set_iq_tx", {"muted": True})
-                    except Exception:
-                        pass
-                raise
-            finally:
-                if owner._wifi is not None and any(mode is not None or p[3] for p in plans):
-                    owner._wifi.invalidate_calibration(antennas=self.antennas)
-                if mode is not None:
-                    owner._refresh_receivers()
-                if owner._tx is not None and not owner._tx.closed:
-                    owner._tx.read()
-            if switched and owner.calibrations.groups:
-                owner.refresh_calibration()
-        return self
+        from .configuration import configure
 
-    def calibrate_tx_rx_delay(self, *, path="reference", reference_delays_s=None, timeout=5.0, rx_gain=24):
+        return configure(
+            self,
+            mode=mode,
+            capture_path=capture_path,
+            bluetooth_filter_mode=bluetooth_filter_mode,
+            frequency_hz=frequency_hz,
+            sample_rate_hz=sample_rate_hz,
+            rx_gain=rx_gain,
+            gain_mode=gain_mode,
+            rf_gain=rf_gain,
+            bandwidth_mhz=bandwidth_mhz,
+            output=output,
+            channel=channel,
+            secondary_channel=secondary_channel,
+            boot_sync=boot_sync,
+        )
+
+    def calibrate_tx_rx_delay(self, *, path="reference", reference_delays_s=None, timeout=5.0, method="per_tx", rx_gain=24, max_probes=None):
         """Measure each IQ transmitter's delay relative to calibrated receivers.
 
         Temporarily receive calibration probes at 80 MSa/s, then restore the RX
@@ -215,19 +107,21 @@ class AntennaSelection:
         Reference-path delays come from board traces and configured cable lengths.
         For antenna paths, supply {(tx_antenna, rx_antenna): delay_seconds}.
         At least one calibrated IQ receiver and transmitter must be running.
-        ``rx_gain`` sets temporary probe gain in dB (0–76); application gain
-        is restored afterward. Increase it for weak sensor-to-sensor coupling.
+        The default "per_tx" measures each transmitter. Use "group" to infer
+        one common delay for internally delay-aligned TX and RX groups.
+        Group probing stops when independent transmitters agree and can use
+        a sparse mapping of known propagation paths. Probe receiver gain is
+        configurable via rx_gain and restored when measurement ends. Optionally
+        bound the number of transmitters tested in group mode with max_probes.
         """
         from ._iq_calibration.delay import measure
 
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout must be positive and finite")
-        if isinstance(rx_gain, bool) or not isinstance(rx_gain, (int, float)) or not math.isfinite(rx_gain) or rx_gain != int(rx_gain) or not 0 <= rx_gain <= 76:
-            raise ValueError("rx_gain must be an integer from 0 to 76 dB")
         owner = self._pool
         with owner._lock:
             owner.open()
-            return measure(owner, self.antennas, path, reference_delays_s, timeout, rx_gain=int(rx_gain))
+            return measure(owner, self.antennas, path, reference_delays_s, timeout, method=method, rx_gain=int(rx_gain), max_probes=max_probes)
 
     def start_transmission(self, *, amplitude=1.0):
         """Unmute selected IQ transmitters, scaling their prepared waveforms.
@@ -254,14 +148,19 @@ class AntennaSelection:
                 if not _rpc(board, "get_transmit_authorization")["authorized"]:
                     raise PermissionError(f"{board.host}: transmission is not authorized")
                 changes = [{"antid": a, "amplitude": amplitude if a in ids else 0} for a in range(8) if a in ids or state["muted"]]
-                plans.append((board, changes))
+                expected = {v["antid"]: v["amplitude"] for v in changes if state["sensors"][v["antid"]]["applied_mode"] == "iq_tx"}
+                plans.append((board, changes, expected))
             try:
-                for board, changes in plans:
+                for board, changes, expected in plans:
                     owner._iq_tx_boards.add(board)
                     _rpc(board, "set_iq_tx", {"transmitters": changes, "muted": False})
-                    _wait(board, lambda s, changes=changes: all(abs(s["sensors"][v["antid"]]["applied_amplitude"] - v["amplitude"]) < 1e-6 for v in changes if s["sensors"][v["antid"]]["applied_mode"] == "iq_tx"), 10)
+
+                    def applied(state):
+                        return all(state["sensors"][a].get("applied_mode") == "iq_tx" and abs(state["sensors"][a]["applied_amplitude"] - level) < 1e-6 for a, level in expected.items())
+
+                    _wait(board, applied, 10)
             except Exception:
-                for board, _ in plans:
+                for board, _, _ in plans:
                     try:
                         _rpc(board, "set_iq_tx", {"muted": True})
                     except Exception:
@@ -307,11 +206,16 @@ class AntennaSelection:
             owner._refresh_receivers(configs)
             selected = set(self.antennas)
             roles = {Antenna(b.host, a): c["modes"][a] for b, c in zip(owner.boards, configs) for a in range(8)}
+            if any(roles[a] == "ble" for a in selected):
+                raise ValueError("Use pool.ble.calibrate() for narrowband BLE phase calibration")
+            if any(roles[a] == "wifi_iq" for a in selected):
+                raise ValueError("Use pool.wifi_iq.calibrate() for WiFi IQ phase calibration")
             iq_selected = {a for a in selected if roles[a] != "wifi"}
             wifi_selected = selected - iq_selected
             # Validate every role before either IQ or WiFi acquisition starts.
             tx_states = [_rpc(b, "get_iq_tx") for b in owner.boards] if iq_selected else []
             keys = []
+            iq_rates = set()
             for bi, (board, config) in enumerate(zip(owner.boards, configs)):
                 for a in range(8):
                     antenna = Antenna(board.host, a)
@@ -319,6 +223,8 @@ class AntennaSelection:
                         direction = "tx" if roles[antenna] == "iq_tx" else "rx"
                         frequency = tx_states[bi]["sensors"][a]["frequency_hz"] if direction == "tx" else config["receivers"][a]["rf_freq_hz"]
                         keys.append((antenna, direction, frequency))
+                        if direction == "rx":
+                            iq_rates.add(receive_sample_rate(config))
             if wifi_selected:
                 from .csi_scoped_calibration import states
 
@@ -330,32 +236,14 @@ class AntennaSelection:
                 from ._iq_calibration.scope import CalibrationScope
                 from ._iq_calibration.orchestration import calibrate, snapshot
 
-                scope = CalibrationScope(owner.iq, iq_selected)
-                scope.check_sync(configs)
                 tx_selected = [a for a in iq_selected if roles[a] == "iq_tx"]
                 if tx_selected and tx_method == "reciprocity" and len(tx_selected) < 2:
                     raise ValueError("Reciprocity calibration requires at least two selected IQ transmitters")
-                centers, rates = set(), set()
-                for bi, a in scope.pairs:
-                    if configs[bi]["modes"][a] == "iq_rx":
-                        centers.add(configs[bi]["receivers"][a]["rf_freq_hz"])
-                        rates.add(configs[bi]["adc_decimation"])
-                    else:
-                        centers.add(tx_states[bi]["sensors"][a]["frequency_hz"])
-                if len(centers) != 1 or len(rates) > 1:
-                    details = []
-                    for bi in scope.active:
-                        grouped = {}
-                        for a in scope.ids[bi]:
-                            mode = configs[bi]["modes"][a]
-                            frequency = (configs[bi]["receivers"][a]["rf_freq_hz"] if mode == "iq_rx"
-                                         else tx_states[bi]["sensors"][a]["frequency_hz"])
-                            rate = DECIM_TO_FS.get(configs[bi]["adc_decimation"]) if mode == "iq_rx" else None
-                            grouped.setdefault((mode, frequency, rate), []).append(a)
-                        for (mode, frequency, rate), ids in grouped.items():
-                            sampling = f", RX {rate / 1e6:g} MSa/s" if rate is not None else ""
-                            details.append(f"{owner.boards[bi].host} sensors {ids}: {mode}, {frequency / 1e6:g} MHz{sampling}")
-                    raise ValueError("Selected IQ sensors require one frequency and RX sample rate; " + "; ".join(details))
+                centers = {frequency for antenna, _, frequency in keys if antenna in iq_selected}
+                if len(centers) != 1 or len(iq_rates) > 1:
+                    raise ValueError("Selected IQ sensors require one frequency and RX sample rate")
+                scope = CalibrationScope(owner.iq, iq_selected)
+                scope.check_sync(configs)
                 cables = dict(cable_lengths=owner._geometry.cables, cable_velocity_factors=owner._geometry.velocity_factors)
                 try:
                     if tx_selected:
@@ -367,8 +255,8 @@ class AntennaSelection:
                     owner.calibrations = owner.calibrations.without(iq_selected)
                     raise
                 result = result.merge(measured)
-                if owner._wifi is not None:
-                    owner._wifi.invalidate_calibration(antennas=iq_selected)
+                if owner._receivers.get("wifi") is not None:
+                    owner._receivers.get("wifi").invalidate_calibration(antennas=iq_selected)
             if wifi_selected:
                 from .csi_scoped_calibration import calibrate_full_array
 
@@ -403,9 +291,11 @@ class Pool(AntennaSelection):
     leaves transmission muted. Operations are blocking.
     """
 
-    def __init__(self, boards):
+    def __init__(self, boards, *, reference_controller=None):
         """Use Board objects or addresses, without requiring antenna geometry.
 
+        Use reference_controller for the address of a separate reference master
+        whose sensors are outside the aperture.
         Supplied Board objects are reused. This pool owns their lifetime once
         passed in, so do not share them between independently managed pools.
         """
@@ -413,17 +303,23 @@ class Pool(AntennaSelection):
         if any(not isinstance(b, (str, board_module.Board)) for b in items):
             raise TypeError("Pool expects Board objects or controller addresses")
         hosts = [b if isinstance(b, str) else b.host for b in items]
-        self._initialize(ArrayGeometry(hosts))
+        self._initialize(ArrayGeometry(hosts), reference_controller)
         self._provided = {b.host: b for b in items if not isinstance(b, str)}
 
-    def _initialize(self, geometry):
+    def _initialize(self, geometry, reference_controller):
         self._geometry = geometry
         self.hosts, self.names = list(geometry.hosts), list(geometry.names)
+        if reference_controller is not None and (not isinstance(reference_controller, str) or not reference_controller.strip() or reference_controller in self.hosts):
+            raise ValueError("reference_controller must be an address distinct from the measurement boards")
+        self.reference_controller_host = reference_controller
+        self.reference_controller = None
         self.boards = []
         self._provided = {}
         self._opened = False
-        self._iq = self._wifi = self._tx = None
+        self._receivers = {}
+        self._tx = None
         self._monitor = None
+        self._reference_stream_started = False
         self._iq_tx_boards = set()
         self._wifi_tx_boards = set()
         self._reference_boards = set()
@@ -441,13 +337,14 @@ class Pool(AntennaSelection):
         """Read the existing combined-array YAML format, or an equivalent dict.
 
         Optional host overrides follow the named board order in the file.
+        An optional reference_controller address beside boards names a dedicated master.
         Demo-specific YAML sections are ignored. No modes or TX are enabled.
         """
         data = yaml.safe_load(Path(config).read_text()) if isinstance(config, (str, Path)) else config
         data = data.get("combined-array", data)
         geometry = ArrayGeometry(hosts, config=data)
         pool = cls.__new__(cls)
-        pool._initialize(geometry)
+        pool._initialize(geometry, data.get("reference_controller"))
         return pool
 
     @property
@@ -469,12 +366,19 @@ class Pool(AntennaSelection):
             if self._opened:
                 return self
             try:
-                for host in self.hosts:
+                for name, host in zip(self.names, self.hosts):
+                    target = f"board {host}" if name == host else f"board {name} ({host})"
+                    operation = "connect to"
                     board = self._provided.get(host)
                     if board is None:
                         board = Board(host)
                     self.boards.append(board)
+                    operation = "start the sensor stream on"
                     board.start(transports=transports)
+                if self.reference_controller_host is not None:
+                    target = f"reference controller {self.reference_controller_host}"
+                    operation = "connect to"
+                    self.reference_controller = Board(self.reference_controller_host)
                 self._transports = transports
                 self._opened = True
             except Exception as error:
@@ -482,6 +386,14 @@ class Pool(AntennaSelection):
                     self.close()
                 except Exception as cleanup:
                     error.add_note(str(cleanup))
+                if isinstance(error, (OSError, board_module.EspargosStreamConnectionError)):
+                    reason = str(error) or type(error).__name__
+                    if isinstance(error, socket.gaierror):
+                        reason = f"hostname lookup failed: {reason}"
+                    message = f"Could not {operation} {target}: {reason}"
+                    if isinstance(error, TimeoutError):
+                        raise TimeoutError(message) from error
+                    raise ConnectionError(message) from error
                 raise
             return self
 
@@ -489,7 +401,10 @@ class Pool(AntennaSelection):
         """Restart shared streams after a device reboot or connection failure."""
         with self._lock:
             self.open()
-            for board in self.boards:
+            streams = list(self.boards)
+            if self.reference_controller is not None and self._reference_stream_started:
+                streams.append(self.reference_controller)
+            for board in streams:
                 board.stop()
                 board.start(transports=self._transports)
 
@@ -500,15 +415,18 @@ class Pool(AntennaSelection):
             self.calibrations = Calibration()
             for board in self.boards:
                 board.reboot()
+            if self.reference_controller is not None:
+                self.reference_controller.reboot()
 
     def _refresh_receivers(self, configs=None):
         """Snapshot operating roles outside the callback thread."""
-        if self._iq is None and self._wifi is None:
+        if not self._receivers:
             return
         if configs is None:
             configs = [b.iq.get_config() if b.api_version[0] >= 4 else {"modes": ["wifi"] * 8} for b in self.boards]
-        for receiver, mode in ((self._iq, "iq_rx"), (self._wifi, "wifi")):
-            if receiver is None:
+        for name, receiver in tuple(self._receivers.items()):
+            mode = self._receiver_factories[name][1]
+            if mode is None:
                 continue
             expected = np.zeros((len(self.boards), 2, 4), dtype=bool)
             for i, (board, config) in enumerate(zip(self.boards, configs)):
@@ -516,24 +434,69 @@ class Pool(AntennaSelection):
                     expected[i, *board.revision.antenna_id_to_row_col(antenna)] = role == mode
             receiver._expected = expected
 
+    _receiver_factories = {}
+    _receiver_factories_lock = RLock()
+
+    @staticmethod
+    def register_configuration(mode, planner):
+        """Register a read-only planner returning a prepared ConfigurationUpdate."""
+        from .configuration import register_configuration
+
+        register_configuration(mode, planner)
+
+    @classmethod
+    def register_receiver(cls, name, factory, *, sensor_mode=None):
+        """Register a lazy pool-owned receiver, like Board.register_capability.
+
+        The factory takes this Pool and returns a ClusterAssembler. The pool
+        owns processing and subscription cleanup. Registration never changes
+        hardware. sensor_mode optionally supplies the active-antenna mask.
+        """
+        if not isinstance(name, str) or not name.isidentifier() or name.startswith("_"):
+            raise ValueError("Receiver name must be a public Python identifier")
+        if not callable(factory):
+            raise TypeError("Receiver factory must be callable")
+        with cls._receiver_factories_lock:
+            previous = cls._receiver_factories.get(name)
+            entry = factory, sensor_mode
+            if previous is not None and previous != entry:
+                raise ValueError(f"Receiver {name!r} is already registered")
+            cls._receiver_factories[name] = entry
+
+    def get_receiver(self, name):
+        """Get a receiver without changing sensor modes or radio configuration."""
+        with self._lock:
+            with self._receiver_factories_lock:
+                entry = self._receiver_factories.get(name)
+            if entry is None:
+                raise KeyError(f"Unknown receiver {name!r}")
+            self.open()
+            if name not in self._receivers:
+                receiver = entry[0](self)
+                self._receivers[name] = receiver
+                try:
+                    self._refresh_receivers()
+                except Exception:
+                    self._receivers.pop(name)
+                    receiver._close()
+                    raise
+            return self._receivers[name]
+
     @property
     def iq(self):
-        with self._lock:
-            self.open()
-            if self._iq is None:
-                self._iq = IQReceiver(self, master_index=(self.names.index(self._geometry.reference_master)
-                    if self._geometry.reference_master is not None else None))
-                self._refresh_receivers()
-            return self._iq
+        return self.get_receiver("iq")
 
     @property
     def wifi(self):
-        with self._lock:
-            self.open()
-            if self._wifi is None:
-                self._wifi = WiFiTransceiver(self)
-                self._refresh_receivers()
-            return self._wifi
+        return self.get_receiver("wifi")
+
+    @property
+    def wifi_iq(self):
+        return self.get_receiver("wifi_iq")
+
+    @property
+    def ble(self):
+        return self.get_receiver("ble")
 
     @property
     def tx(self):
@@ -561,9 +524,16 @@ class Pool(AntennaSelection):
                 return self.calibrations
             return refresh(self, timeout)
 
+    def _open_monitor(self, board):
+        from .reference_monitor import ReferenceMonitor
+
+        if board is self.reference_controller:
+            board.start(transports=self._transports)
+            self._reference_stream_started = True
+        return ReferenceMonitor(board)
+
     def configure_monitor(self, config):
         """Configure the reference monitor on the master controller."""
-        from .reference_monitor import ReferenceMonitor
 
         with self._lock:
             self.open()
@@ -574,7 +544,7 @@ class Pool(AntennaSelection):
                     self._monitor.close()
                     self._monitor = None
                 return None
-            monitor = self._monitor or ReferenceMonitor(board)
+            monitor = self._monitor or self._open_monitor(board)
             try:
                 _rpc(board, "set_iq_monitor", {**config, "enabled": True})
             except Exception:
@@ -590,10 +560,10 @@ class Pool(AntennaSelection):
         return not self._processing_stop.is_set()
 
     def start_processing(self):
-        """Process CSI and IQ callbacks in one background thread.
+        """Process all instantiated receivers in one background thread.
 
         Receivers created later participate automatically. Callbacks should
-        return promptly, since a slow callback delays both receive paths.
+        return promptly, since a slow callback delays the other receive paths.
         """
         with self._lock:
             self.open()
@@ -625,7 +595,7 @@ class Pool(AntennaSelection):
 
     def _process(self):
         count = 0
-        for receiver in (self._wifi, self._iq):
+        for receiver in tuple(self._receivers.values()):
             if self._closed:
                 break
             if receiver is not None:
@@ -633,7 +603,7 @@ class Pool(AntennaSelection):
         return count
 
     def run(self, timeout=0.005):
-        """Process queued CSI and IQ once, for programs without a worker.
+        """Process all instantiated receivers once, for programs without a worker.
 
         Do not call this while background processing is active. A timeout
         bounds the wait for data, not the time spent executing callbacks.
@@ -685,11 +655,13 @@ class Pool(AntennaSelection):
             attempt(lambda b=b: b.wifi_tx.set_config({"active_by_antid": [False] * 8}))
         for b in self._reference_boards:
             attempt(b.iq.set_reference)
-        for pool in (self._iq, self._wifi):
+        for pool in tuple(self._receivers.values()):
             if pool is not None:
                 attempt(pool._close)
         for b in self.boards:
             attempt(b.close)
+        if self.reference_controller is not None:
+            attempt(self.reference_controller.close)
         for b in self._provided.values():
             if b not in self.boards:
                 attempt(b.close)

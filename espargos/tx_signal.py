@@ -1,27 +1,37 @@
-"""Signal assignments and spatial distributions for repeating IQ transmission."""
+"""Waveform sources, antenna assignments and steering for IQ transmission."""
 
 from dataclasses import dataclass, replace
 from contextlib import contextmanager
-import threading
+from types import MappingProxyType
 
 import numpy as np
 
 from .calibration import Antenna, CalibrationState
-from .steering import Beamspace, Weights
+from .steering import Beamspace, Weights, antenna_weight
 
+from .stream_sources import Stream
 from .waveforms import CW, IQSamples, Waveform, SAMPLE_RATE, _finite
 
 
 @dataclass(frozen=True)
 class _SignalSettings:
-    waveform: Waveform
+    waveform: Waveform | Stream
     amplitude: float
     antennas: tuple
     steering: object = None
+    delay_samples: object = None
+
+    def __post_init__(self):
+        delays = {a: _finite(value, "delay_samples") for a, value in (self.delay_samples or {}).items()}
+        if any(a not in self.antennas or abs(value) > 8192 for a, value in delays.items()):
+            raise ValueError("Delays must address this beam’s antennas and lie within ±8192 samples")
+        if isinstance(self.waveform, Stream) and any(delays.values()):
+            raise ValueError("Per-antenna sample delays require a looped waveform")
+        object.__setattr__(self, "delay_samples", MappingProxyType(delays))
 
 
 class TXSignal:
-    """An editable contribution to the selected antennas' replay buffers."""
+    """A repeating or streamed waveform assigned to a set of antennas."""
 
     def __init__(self, collection, settings):
         self._collection, self._settings = collection, settings
@@ -33,6 +43,19 @@ class TXSignal:
             if "antennas" in settings:
                 settings["antennas"] = self._collection._antennas(settings["antennas"])
             self._settings = replace(self._settings, **settings)
+
+    @property
+    def delay_samples(self):
+        """Cyclic delay per antenna, in playback samples. Omitted antennas use zero."""
+        return self._settings.delay_samples
+
+    @delay_samples.setter
+    def delay_samples(self, value):
+        self.update(delay_samples=value)
+
+    def open_stream(self):
+        """Open the writer for this beam using its configured source and steering."""
+        return self._collection.transmitter.open_stream(signal=self)
 
     def remove(self):
         with self._collection.transmitter.update():
@@ -71,7 +94,6 @@ class TXSignals:
     def __init__(self, transmitter):
         self.transmitter = transmitter
         self._items = []
-        self._lock = threading.RLock()
         self._editing = False
         self._samples = 1024
         self._targets = set()
@@ -85,6 +107,10 @@ class TXSignals:
     def __getitem__(self, index):
         return self._items[index]
 
+    def _assigned_to(self, antenna, *, loops_only=False):
+        """Return signals in the beam slot order used by this sensor."""
+        return tuple(signal for signal in self._items if antenna in signal.antennas and not (loops_only and isinstance(signal.waveform, Stream)))
+
     def _antennas(self, antennas):
         tx = self.transmitter
         available = {Antenna(b.host, a) for b in tx.boards for a in range(8)}
@@ -97,9 +123,9 @@ class TXSignals:
             raise ValueError("Select antennas belonging to this pool")
         return result
 
-    def add(self, *, waveform, amplitude=0.1, antennas=None, steering=None):
+    def add(self, *, waveform, amplitude=0.1, antennas=None, steering=None, delay_samples=None):
         with self.transmitter.update():
-            signal = TXSignal(self, _SignalSettings(waveform, amplitude, self._antennas(antennas), steering))
+            signal = TXSignal(self, _SignalSettings(waveform, amplitude, self._antennas(antennas), steering, delay_samples))
             self._items.append(signal)
         return signal
 
@@ -111,9 +137,11 @@ class TXSignals:
     def update(self, *, samples=None, start_sample=None):
         """Validate the complete configuration before sending any waveform commands."""
         tx = self.transmitter
-        with self._lock:
+        with tx.owner._lock:
             if tx.closed:
                 raise RuntimeError("Transmitter is closed")
+            if getattr(tx, "_stream", None) is not None and not tx._stream.closed:
+                raise RuntimeError("Close the stream before changing the stored beam scene")
             if self._editing:
                 if samples is not None or start_sample is not None:
                     raise ValueError("Set timing and replay length on the outer update")
@@ -131,6 +159,8 @@ class TXSignals:
                     raise ValueError("start_sample must be a nonnegative replay-buffer boundary below 2**53")
                 yield tx
                 plans, targets = self._compile()
+                for schedule in tuple(getattr(tx, "_schedules", ())):
+                    schedule.close()
                 tx._apply_signals(plans, start_sample)
                 self._targets = targets
             except BaseException:
@@ -152,8 +182,8 @@ class TXSignals:
             if not isinstance(signal.steering, Beamspace):
                 continue
             members = set(signal.antennas)
-            geometry = tx.owner._geometry
-            if geometry.groups:
+            geometry = getattr(tx.owner, "_geometry", None)
+            if geometry is not None and geometry.groups:
                 hosts = {a.host for a in members}
                 if not any(hosts <= {geometry.hosts[i] for i in g["boards"]} for g in geometry.groups.values()):
                     raise ValueError("A geometric transmit beam must stay within one physical aperture group")
@@ -168,24 +198,26 @@ class TXSignals:
     def _compile(self):
         tx = self.transmitter
         self._check_beam_calibration(preparing=True)
-        recipes, targets = {}, set()
+        targets = set()
+        if sum(isinstance(signal.waveform, Stream) for signal in self) > 1:
+            raise ValueError("Only one beam can have a live stream source")
         for signal in tx.signals:
             s = signal._settings
-            if not isinstance(s.waveform, Waveform):
-                raise TypeError("waveform must be a Waveform object")
+            if not isinstance(s.waveform, (Waveform, Stream)):
+                raise TypeError("waveform must be a Waveform or Stream")
             amplitude = _finite(s.amplitude, "amplitude")
             if not 0 <= amplitude <= 1:
                 raise ValueError("amplitude must lie between 0 and 1")
             if s.steering is not None and not isinstance(s.steering, (Beamspace, Weights)):
                 raise TypeError("steering must be Beamspace, Weights, or None")
-            recipes[signal] = {**s.waveform.recipe(self._samples), "amplitude": 1.0}
             targets.update(s.antennas)
         plans = []
         for i, board in enumerate(tx.boards):
+            rate = tx.states[i].get("sample_rate_hz", SAMPLE_RATE)
             groups = {}
             for a in range(8):
                 antenna = Antenna(board.host, a)
-                assigned = tuple(s for s in tx.signals if antenna in s.antennas)
+                assigned = self._assigned_to(antenna)
                 if not assigned and antenna not in self._targets:
                     continue
                 if tx.states[i]["modes"][a] != "iq_tx":
@@ -194,33 +226,46 @@ class TXSignals:
                     continue
                 if len(assigned) > 4:
                     raise ValueError(f"{antenna}: at most four signals can contribute to one sensor")
+                if any(isinstance(signal.waveform, Stream) for signal in assigned[1:]):
+                    raise ValueError(f"{antenna}: only the first assigned signal can use Stream")
                 groups.setdefault(assigned, []).append(a)
             board_plan = []
             for assigned, antennas in groups.items():
                 records = []
-                for slot, signal in enumerate(assigned):
+                total = np.zeros(8)
+                for signal in assigned:
                     s = signal._settings
-                    weights, delays = np.zeros(8, complex), np.zeros(8)
+                    weights = np.zeros(8, complex)
+                    delays = np.zeros(8)
                     for a in antennas:
                         antenna = Antenna(board.host, a)
-                        if isinstance(s.steering, Beamspace):
-                            position = None if tx.positions is None else tx.positions[i, a]
-                            weights[a], delays[a] = s.steering.coefficients(position, tx.states[i]["sensors"][a]["frequency_hz"], s.waveform)
-                        elif isinstance(s.steering, Weights):
-                            weights[a] = s.steering.values.get(antenna, 1)
-                            delays[a] = s.steering.delays_s.get(antenna, 0) * SAMPLE_RATE
-                        else:
-                            weights[a] = 1
+                        position = None if not isinstance(s.steering, Beamspace) or tx.positions is None else tx.positions[i, a]
+                        weights[a] = antenna_weight(
+                            s.steering,
+                            antenna,
+                            position,
+                            tx.states[i]["sensors"][a]["frequency_hz"],
+                            s.waveform,
+                        )
+                        delays[a] = s.delay_samples.get(antenna, 0.0)
+                        if isinstance(s.steering, Beamspace) and s.steering.squint:
+                            delays[a] += s.steering.propagation_delay(position) * rate
                     weights *= s.amplitude
-                    if np.any(abs(delays) > 8192):
-                        raise ValueError("Additional delays must fit within ±8192 samples")
-                    records.append((s.waveform, dict(waveform={**recipes[signal], "antennas": antennas}, real=weights.real.tolist(), imag=weights.imag.tolist(), delay_samples=delays.tolist())))
-                if records:
-                    total = sum(np.hypot(record["real"], record["imag"]) for _, record in records)
-                    if np.any(total > 1.000001):
-                        raise ValueError("Sum of signal amplitude × weight magnitude must not exceed 1 per sensor")
+                    total += np.abs(weights)
+                    if isinstance(s.waveform, Stream):
+                        if rate != 16_000_000 or self._samples > 2048:
+                            raise ValueError("Stream beams require 16 MSa/s playback and at most 2048 replay samples")
+                        recipe = {"type": "stream", "samples": self._samples}
+                    else:
+                        recipe = s.waveform.recipe(self._samples, sample_rate_hz=rate)
+                    record = dict(waveform={**recipe, "amplitude": 1.0, "antennas": antennas}, real=weights.real.tolist(), imag=weights.imag.tolist())
+                    if np.any(delays):
+                        record["delay_samples"] = delays.tolist()
+                    records.append((s.waveform, record))
+                if np.any(total > 1.000001):
+                    raise ValueError("Sum of signal amplitude × weight magnitude must not exceed 1 per sensor")
                 if not records:
-                    records = [(CW(), dict(waveform=dict(type="cw", frequency_hz=0, samples=self._samples, amplitude=0, antennas=antennas), real=[1.0] * 8, imag=[0.0] * 8, delay_samples=[0.0] * 8))]
+                    records = [(CW(), dict(waveform=dict(type="cw", frequency_hz=0, samples=self._samples, amplitude=0, antennas=antennas), real=[1.0] * 8, imag=[0.0] * 8))]
                 board_plan.append((antennas, records))
             plans.append(board_plan)
         return plans, targets

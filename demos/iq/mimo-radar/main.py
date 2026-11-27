@@ -3,10 +3,8 @@
 
 import os
 import math
-import copy
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
-from collections import deque
 import pathlib
 import queue
 import signal
@@ -22,8 +20,8 @@ import numpy as np
 from PyQt6 import QtCore, QtGui, QtQuick, QtQml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
-from demos.common.application import ESPARGOSApplication
-from espargos import Pool
+from demos.iq.common.application import ESPARGOSIQApplication
+from espargos.iq_packet import DECIM_TO_FS
 from espargos.calibration import CalibrationState
 from mimo_processing import MIMOProcessor, pilots, C, RATE, SAMPLES, INTERVAL, DOPPLER_WINDOWS, DOPPLER_OVERSAMPLING, SAMPLE_RATES, Sampling, render_maps
 
@@ -78,7 +76,7 @@ class RadarImages(QtQuick.QQuickImageProvider):
             return image, image.size()
 
 
-class MIMORadar(ESPARGOSApplication):
+class MIMORadar(ESPARGOSIQApplication):
     stateChanged = QtCore.pyqtSignal()
     frameChanged = QtCore.pyqtSignal()
     workerState = QtCore.pyqtSignal(str, bool, bool)
@@ -181,7 +179,6 @@ class MIMORadar(ESPARGOSApplication):
             super()._on_update_app_state(newcfg)
 
     def __init__(self, argv):
-        os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Material")
         super().__init__(argv)
         if os.environ.get("QT_QUICK_BACKEND") == "software":
             raise RuntimeError("The radar plots require Qt shaders. Unset QT_QUICK_BACKEND=software before starting the demo.")
@@ -190,6 +187,7 @@ class MIMORadar(ESPARGOSApplication):
         self._requested_settings = dict(config)
         self._apply_radar_settings(config)
 
+        self._setup_status = ""
         self._status = "Connecting…"
         self._running = False
         self._busy = True
@@ -215,9 +213,13 @@ class MIMORadar(ESPARGOSApplication):
         self.refresh_timer.timeout.connect(self._plot)
         self.refresh_timer.start(33)
 
+    def _calibration_message(self):
+        return self._setup_status
+
     @QtCore.pyqtSlot(str, bool, bool)
     def _state(self, status, running, busy):
         self._status, self._running, self._busy = status, running, busy
+        self._setup_status = status if busy else ""
         self.ready = not busy
         self.initComplete.emit()
         self.stateChanged.emit()
@@ -306,17 +308,19 @@ class MIMORadar(ESPARGOSApplication):
             return
         if name not in ("run", "calibrate"):
             return
-        if not self.worker.is_alive():
-            if name != "calibrate":
-                self._error("Calibrate RX + TX to restart the radar.")
-                return
+        restart = not self.worker.is_alive()
+        if name == "calibrate":
+            self._state("Preparing radar calibration…", False, True)
+        elif restart:
+            self._error("Calibrate RX + TX to restart the radar.")
+            return
+        else:
             self._busy = True
             self.stateChanged.emit()
+        if restart:
             self.worker = threading.Thread(target=self._work, name="mimo-radar")
             self.worker.start()
             return
-        self._busy = True
-        self.stateChanged.emit()
         self.commands.put((name, value))
 
     def _open_radar(self):
@@ -332,9 +336,9 @@ class MIMORadar(ESPARGOSApplication):
             self.workerState.emit(text, False, True)
 
         if self.args.config:
-            self._pool = Pool.from_config(self.initial_config)
+            self._pool = self._make_pool(layout=self.initial_config["combined-array"])
         else:
-            self._pool = Pool(self.args.single_array)
+            self._pool = self._make_pool(hosts=self.args.single_array)
         self._pool.open()
 
         # Keep reading packets during setup so they do not build up.
@@ -360,14 +364,18 @@ class MIMORadar(ESPARGOSApplication):
         self._index = tuple(np.array(rx_positions).T)
 
         status(f"Configuring two transmitters and {len(self._rx_antennas)} receivers…")
-        self._pool.configure(
-            mode="iq_rx",
-            frequency_hz=self._frequency,
-            sample_rate_hz=self._sampling.rate,
-            rx_gain=self._settings["rx_gain"],
-            output=("antenna_l", "antenna_r")[self._rx_feed],
+        self.request_mode(self._pool)
+        self._pool.select(antennas=self._rx_antennas).configure(mode="iq_rx", frequency_hz=self._frequency, rx_gain=self._settings["rx_gain"])
+        decimation = next(key for key, rate in DECIM_TO_FS.items() if rate == self._sampling.rate)
+        self._pool.iq.apply_config(
+            {
+                "capture_path": "wifi",
+                "adc_decimation": decimation,
+                "filter_bw_mhz": 0,
+                "rf_switch": (3, 2)[self._rx_feed],
+                "trigger": {"mode": "interval"},
+            }
         )
-        self._pool.iq.apply_config({"filter_bw_mhz": 0})
 
         self._transmitters = self._pool.select(antennas=self._tx_antennas)
         self._transmitters.configure(
@@ -383,14 +391,14 @@ class MIMORadar(ESPARGOSApplication):
 
         tx_method = self._settings["tx_calibration"]
         if tx_method == "auto":
-            tx_method = "reciprocity" if len(self._pool.hosts) > 1 else "monitor"
+            tx_method = self._default_tx_calibration(self._pool)
         status(f"Calibrating RX and TX through Reference ({tx_method})…")
         self._pool.calibrate(tx_method=tx_method)
 
         status("Measuring TX–RX timing through Reference…")
         self._timing = self._pool.calibrate_tx_rx_delay()
 
-        self._pool.iq.apply_config({"trigger": {"mode": "accumulate", "vector_chunks": 1, "interval_chunks": self._processor.interval_chunks}})
+        self._pool.iq.apply_config({"trigger": {"mode": "accumulate", "vector_chunks": 1, "interval_chunks": self._sampling.accumulation_chunks}})
         self._callback = self._pool.iq.add_accumulation_callback(self._capture)
         self._set_running(True)
 
@@ -404,8 +412,11 @@ class MIMORadar(ESPARGOSApplication):
         active = rx_calibration.merge(tx_calibration)
 
         self._timing = self._timing.for_calibration(active)
-        tx_corrections = np.stack([self._timing.response(antenna, self._frequency + self._processor.offsets) for antenna in self._tx_antennas])
-        self._timing_correction = np.repeat(tx_corrections, len(self._rx_antennas), axis=0)
+        frequencies = self._frequency + self._processor.offsets
+        tx_response = np.stack([self._timing.response(antenna, frequencies) for antenna in self._tx_antennas])
+        # Each tone belongs to just one TX. Fold its range-zero correction
+        # into the receiver equalizer once per calibration.
+        timing_response = np.sum(tx_response * self._processor.masks, axis=0)
 
         states = {c.state.antenna: c.state for g in rx_calibration.groups for c in g.corrections}
         if set(states) != set(self._rx_antennas):
@@ -413,7 +424,8 @@ class MIMORadar(ESPARGOSApplication):
 
         self._calibration = active
         self._epochs = np.array([states[a].epoch for a in self._rx_antennas], np.uint64)
-        self._correction = rx_calibration.response([states[a] for a in self._rx_antennas], self._frequency + self._processor.offsets)
+        rx_response = rx_calibration.response([states[a] for a in self._rx_antennas], frequencies)
+        self._correction = (rx_response * timing_response).astype(np.complex64)
 
     def _measure_range_response(self, timeout=5):
         """Measure the filter rolloff for the range-response correction."""
@@ -429,7 +441,7 @@ class MIMORadar(ESPARGOSApplication):
                 index, channels = self._next_frame(timeout=max(0, deadline - time.monotonic()))
                 captures.setdefault(index, channels)
         except queue.Empty as error:
-            raise RuntimeError("Timed out measuring the range response") from error
+            raise RuntimeError(f"Timed out measuring the range response: received {len(captures)}/32 usable windows from all {p.receiver_count} receivers") from error
 
         self._check_transmitters()
         p.set_range_response(np.mean(list(captures.values()), axis=0))
@@ -558,7 +570,7 @@ class MIMORadar(ESPARGOSApplication):
 
     def _next_frame(self, timeout=1):
         index, iq = self._captures.get(timeout=timeout)
-        channels = self._processor.channels(iq, self._correction) * self._timing_correction
+        channels = self._processor.channels(iq, self._correction)
         self._processor.push(channels, index)
         return index, channels
 
@@ -644,10 +656,10 @@ class MIMORadar(ESPARGOSApplication):
                         plot_times = [t for t in plot_times if now - t < 2]
 
                 if pending_plot is None and now - last_plot >= 0.05 and len(p.frames) == p.history:
-                    snapshot = copy.copy(p)
-                    snapshot.frames = deque(p.frames)
-                    pending_plot = plot_worker.submit(render_maps, snapshot)
-                    plot_valid = True
+                    window = p.capture_window()
+                    if window is not None:
+                        pending_plot = plot_worker.submit(render_maps, p.plot_config, p.range_weights, window)
+                        plot_valid = True
                     last_plot = now
 
                 if now - last_status >= 0.5:

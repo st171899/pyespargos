@@ -18,22 +18,7 @@ from .pilots import pilots
 from .monitor_fit import measure
 from ..sensor_calibration import compute_reference_path_delays
 from .reference import _map
-
-
-def _adjust_monitor_gain(monitor, board, timeout):
-    """Keep pilots above monitor quantization noise and below ADC clipping."""
-    for _ in range(6):
-        frames = monitor.collect(2, timeout)
-        peak = max(max(abs(z.real).max(), abs(z.imag).max()) for z in frames)
-        config = _rpc(board, "get_iq_monitor")
-        gain = config["gain"]
-        if 120 <= peak <= 400:
-            return
-        delta = int(np.clip(round(20 * np.log10(240 / max(peak, 1))), -12, 12))
-        adjusted = max(0, min(config["gain_max"], gain + delta))
-        if adjusted == gain:
-            return
-        _rpc(board, "set_iq_monitor", {"gain": adjusted})
+from . import tx_settings
 
 
 def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=None, timeout=10.0, scope=None):
@@ -43,7 +28,6 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
     arrays need at least two transmitters on one board to link pilot groups.
     Failures leave TX muted. The monitor's saved configuration is restored.
     """
-    from ..reference_monitor import ReferenceMonitor
 
     if pool._calibrating:
         raise RuntimeError("Calibration is already running")
@@ -51,8 +35,7 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
 
     scope = scope or CalibrationScope(pool)
     boards = pool.boards
-    saved_rx = _map(lambda b: b.iq.get_config(), boards)
-    saved_tx = _map(lambda b: _rpc(b, "get_iq_tx"), boards)
+    saved_rx, saved_tx = tx_settings.snapshot(boards)
     targets = [[a for a in scope.ids[bi] if c["modes"][a] == "iq_tx"] for bi, c in enumerate(saved_rx)]
     selected = [(bi, a) for bi, ants in enumerate(targets) for a in ants]
     if not selected:
@@ -61,6 +44,12 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
     length, center = sources[0]["samples"], sources[0]["frequency_hz"]
     if not length or any(s["samples"] != length or s["frequency_hz"] != center for s in sources):
         raise ValueError("Prepare transmitters with one common frequency and sample count")
+    rate = sources[0].get("sample_rate_hz", 80000000)
+    if any(s.get("sample_rate_hz", 80000000) != rate for s in sources):
+        raise ValueError("Transmitters must share a sample rate")
+    # Capture at the DAC clock: monitor subsampling would alias replay images
+    # into the pilots, with phase depending on the ADC's subsample alignment.
+    monitor_rate = 80000000
     active = [bi for bi, ants in enumerate(targets) if ants]
     base = next((bi for bi in active if len(targets[bi]) >= 2), active[0])
     if len(active) > 1 and len(targets[base]) < 2:
@@ -78,9 +67,10 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
         for values in steering[bi].values():
             values[a] = 0
     corrections = [copy.deepcopy(s["calibration"]) for s in saved_tx]
-    monitors = _map(lambda b: _rpc(b, "get_iq_monitor"), boards)
+    monitored_boards = list(dict.fromkeys([boards[i] for i in scope.active] + [pool.master_board]))
+    monitors = {b: _rpc(b, "get_iq_monitor") for b in monitored_boards}
     status = TXStatus(boards)
-    monitor = ReferenceMonitor(pool.master_board)
+    monitor = pool._owner._open_monitor(pool.master_board)
     prepared = set()
     success = False
     phase_error = delay_error = 0.0
@@ -101,14 +91,10 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
 
         def prepare(bi):
             b = boards[bi]
-            _rpc(b, "set_iq_monitor", {"enabled": False})
-            # The pilots span ±30 MHz, regardless of the user's waveform.
+            # The pilots span ±3/8 of the replay rate.
             # A narrower TX filter bends their phase enough to hide the origin.
             modes = scope.modes(bi, saved_rx[bi]["modes"])
-            payload = {"muted": True, "modes": modes}
-            if targets[bi]:
-                payload["transmitters"] = [{"antid": a, "rf_gain": {"a": 0, "b": 0}, "bandwidth_mhz": 60} for a in targets[bi]]
-            _rpc(b, "set_iq_tx", payload)
+            tx_settings.prepare_board(b, modes, targets[bi], bandwidth_mhz=60)
             wait_modes(bi, modes)
 
         _map(prepare, scope.active)
@@ -144,12 +130,12 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
             {
                 "enabled": True,
                 "frequency_hz": center,
-                "sample_rate_hz": 80000000,
+                "sample_rate_hz": monitor_rate,
                 "bandwidth_mhz": 60,
                 "gain_mode": "manual",
                 # Resolve the wideband pilots above monitor quantization noise.
                 "gain": 12,
-                "samples": 4096,
+                "samples": max(4096, min(length, 1024) * monitor_rate // rate),
                 "interval_us": 20000,
                 "offset_us": 0,
             },
@@ -169,14 +155,27 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
             for bi in active:
                 _rpc(boards[bi], "set_iq_tx", {"muted": False, "transmitters": [{"antid": a, "amplitude": int((bi, a) in emitting)} for a in targets[bi]]})
                 status.wait(boards[bi], lambda s, bi=bi: all(abs(s["sensors"][a]["applied_amplitude"] - int((bi, a) in emitting)) < 1e-6 for a in targets[bi]), timeout)
-            _adjust_monitor_gain(monitor, pool.master_board, timeout)
             index = next(j for j, (bi, a, _) in enumerate(group) if (bi, a) == reference)
             delays = np.array([path((bi, a)) for bi, a, _ in group])
             delays -= delays[index]
             for iteration in range(3):
-                phase, delay = measure(monitor, [models[slot] for _, _, slot in group], timeout)
+                # Dense pilots need enough ADC resolution per tone. Set gain from
+                # the received peak, leaving headroom when several TXs add together.
+                monitor_config = _rpc(pool.master_board, "get_iq_monitor")
+                gain = monitor_config["gain"]
+                for _ in range(10):
+                    captures = monitor.collect(3, timeout)
+                    peak = float(np.median([max(abs(z.real).max(), abs(z.imag).max()) for z in captures]))
+                    if 100 <= peak <= 400:
+                        break
+                    adjusted = int(np.clip(gain + (4 if peak < 100 else -4), 0, monitor_config["gain_max"]))
+                    if adjusted == gain:
+                        break
+                    gain = adjusted
+                    _rpc(pool.master_board, "set_iq_monitor", {"gain": gain})
+                phase, delay = measure(monitor, [models[slot] for _, _, slot in group], timeout, monitor_rate / rate)
                 phase = np.angle(np.exp(1j * (phase - phase[index] + 2 * np.pi * center * delays)))
-                delay = delay - delay[index] - 80e6 * delays
+                delay = delay - delay[index] - rate * delays
                 indices = [j for j, (bi, a, _) in enumerate(group) if (bi, a) in adjust]
                 pe = float(np.max(abs(np.rad2deg(phase[indices]))))
                 de = float(np.max(abs(delay[indices])))
@@ -224,16 +223,7 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
                 status.wait(b, lambda s: all(not x["enabled"] or abs(x["applied_amplitude"]) < 1e-8 for x in s["sensors"]), timeout)
                 if bi in prepared:
                     _waveform(b, {"type": "restore", "samples": length, "antennas": targets[bi]}, timeout, wait=status.wait)
-                _rpc(
-                    b,
-                    "set_iq_tx",
-                    {
-                        "muted": True,
-                        "calibration": corrections[bi] if success else saved_tx[bi]["calibration"],
-                        "steering": saved_tx[bi]["steering"],
-                        "transmitters": [{k: x[k] for k in ("antid", "frequency_hz", "rf_gain", "bandwidth_mhz", "output", "amplitude")} for x in saved_tx[bi]["sensors"]],
-                    },
-                )
+                tx_settings.restore_tx(b, saved_tx[bi], calibration=corrections[bi] if success else saved_tx[bi]["calibration"])
                 b.iq.set_config({**{k: saved_rx[bi][k] for k in ("modes", "rf_switch", "adc_decimation", "trigger")}, "receivers": [saved_rx[bi]["receivers"][a] for a in scope.ids[bi]]})
                 if success and targets[bi]:
                     restored = _rpc(b, "get_iq_tx")
@@ -245,14 +235,9 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
             pool.master_board.iq.set_reference()
         except Exception as error:
             errors.append(str(error))
-        for bi in scope.active:
-            b, c = boards[bi], monitors[bi]
+        for b, c in monitors.items():
             try:
-                _rpc(
-                    b,
-                    "set_iq_monitor",
-                    {k: c[k] for k in ("enabled", "gain_mode", "frequency_hz", "sample_rate_hz", "gain", "bandwidth_mhz", "samples", "interval_us", "offset_us")},
-                )
+                tx_settings.restore_monitor(b, c)
             except Exception as error:
                 errors.append(f"{b.host}: {error}")
         status.close()

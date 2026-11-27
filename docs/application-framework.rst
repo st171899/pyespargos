@@ -1,195 +1,151 @@
 The Common Demo Application Framework
-=======================================
+=====================================
 
-The Qt demos share application setup, settings drawers and plotting components
-from ``demos/common``, ``demos/wifi/common`` and ``demos/iq/common``.
-These components can also be used in new demos. Hardware control lives in the ``espargos`` library, while application-specific
-processing stays with each demo. Applications without a Qt interface can use :class:`.Pool` directly.
+.. warning::
 
-Choose an application class
------------------------------
+   Bluetooth, IQ transmit streaming and continuous IQ receive streaming are experimental and under development.
+   The associated demos are unstable, and the API will change without notice.
 
-Each application owns one ``self.pool``. Receive demos access its processing
-interface through ``self.receiver``. Drawers use the same connections.
+The WiFi and WiFi IQ cameras show the same scene from two different
+measurements. The WiFi camera reads CSI from the modem. The WiFi IQ camera
+estimates CSI from the packet waveform. Each has its own receiver controls,
+but both feed a CSI backlog into the same beamformer, camera overlay and QML
+window. When writing a new demo, start with the application that supplies
+your measurement. You can reuse its controls even if your plot looks nothing
+like a camera.
+
+The framework lives in the checkout under ``demos/``. For a recorder or
+another application without a Qt interface, use :class:`.Pool` directly.
+
+Choose a starting point
+-----------------------
 
 .. list-table::
    :header-rows: 1
-   :widths: 35 65
+   :widths: 27 43 30
 
-   * - Class
-     - Provides
-   * - ``ESPARGOSApplication``
-     - Command-line parsing, configuration, QML setup and shutdown hooks.
-   * - ``ESPARGOSCSIApplication``
-     - WiFi CSI reception through :attr:`pool.wifi <espargos.pool.Pool.wifi>`, calibration and the WiFi settings drawer.
-   * - ``ESPARGOSIQApplication``
-     - IQ reception through :attr:`pool.iq <espargos.pool.Pool.iq>` and a controller for the IQ settings drawer.
-   * - ``ESPARGOSTxApplication``
-     - IQ transmission controls, startup calibration and asynchronous hardware updates.
+   * - Measurement
+     - Application code
+     - Example in ``demos/``
+   * - Modem WiFi CSI
+     - ``ESPARGOSWiFiApplication`` in ``wifi/common/application.py``
+     - ``wifi/instantaneous-csi``
+   * - CSI from WiFi packet IQ
+     - ``ESPARGOSWiFiIQApplication`` in ``wifi_iq/common/application.py``
+     - ``wifi_iq/camera``, ``wifi_iq/instantaneous-csi``
+   * - BLE packet IQ
+     - ``ESPARGOSBluetoothApplication`` in ``ble/common/application.py``
+     - ``ble/phases-by-antenna``
+   * - Raw IQ receive, transmit, or both
+     - ``ESPARGOSIQApplication`` in ``iq/common/application.py``
+     - ``iq/signal-analyzer``, ``iq/transmit-beamforming``, ``iq/mimo-radar``
 
-The CSI classes are available from ``demos.wifi.common.application``. Import the IQ classes
-from ``demos.iq.common.application`` and the transmit-beamforming demo’s local
-``application.py``.
-These modules belong to the repository's demo code, so run your application
-from a checkout or include the common directory with it.
+Each application selects the controller profile on its sensing boards at
+startup. WiFi, WiFi IQ and Bluetooth demos also request the corresponding
+sensor mode. IQ demos share the ``iq`` controller profile and assign sensor
+roles for the measurement. For example, the MIMO radar assigns its two corner
+transmitters to ``iq_tx`` and its receiving antennas to ``iq_rx``.
+A dedicated reference controller is managed separately during calibration.
 
-Receive demos call ``initialize_pool()`` and then ``initialize_qml()``. CSI
-initialization can calibrate automatically. IQ reception starts processing,
-but its calibration is initiated through the IQ controller. The TX application
-starts connecting after QML loads and reports progress through ``txcontrol``.
+Packet backlog controls
+-----------------------
 
-The existing ``instantaneous-csi``, ``signal-analyzer`` and
-``transmit-beamforming`` demos show complete examples of these three paths.
+BLE, WiFi and WiFi IQ packet demos place **Packet backlog** at the top of
+the App drawer. Use **Packets** to set the window size. Demos with an age
+cutoff or a packet admission threshold also show **Max age** or **Min. antennas**.
+WiFi storage and format filters appear below these controls.
 
-Optional mixins
------------------
+Use ``common/BacklogWindowSettings.qml`` to bind these controls to a demo's
+existing settings. CSI demos use ``wifi/common/CSIBacklogSettings.qml``,
+which binds the packet count and storage filters to the CSI backlog.
 
-Mixins add features to a receive application. Put them before the application
-class in the inheritance list::
+A pool for the whole application
+--------------------------------
 
-   from demos.wifi.common.application import (
-       ESPARGOSCSIApplication, CSIBacklogMixin, SingleCSIFormatMixin,
-   )
+``ESPARGOSApplication`` reads the configuration and owns the Qt window and
+shutdown hooks. Receive demos call ``initialize_pool()`` to open the pool and
+set up their receiver. The receiver, settings drawer and backlog use the same
+board connections. When a demo needs antenna positions, ``CombinedArrayMixin``
+loads the layout and cable lengths. Pass ``-c FILE`` for an assembled array or
+``-s HOST`` for one board in its standard orientation.
 
-   class MyCSIApplication(CSIBacklogMixin, SingleCSIFormatMixin,
-                          ESPARGOSCSIApplication):
-       DEFAULT_CONFIG = {"show_phase": True}
+A controller can supply the reference without contributing any antennas.
+In a layout file, list the sensing boards under ``combined-array.boards``
+and give the master's address as ``combined-array.reference_controller``.
+For a demo that takes host addresses, supply the master separately. For
+example, this command measures CSI on two boards using a shared reference::
 
-``CSIBacklogMixin`` collects recent CSI in ``self.backlog`` and provides
-backlog-size, field and packet-filter settings. ``SingleCSIFormatMixin``
-selects the preamble format used by a visualization.
+   python demos/wifi/instantaneous-csi/main.py 192.168.1.3,192.168.1.4 \
+       -o pool.reference_controller=192.168.1.2 -o pool.calibration.per_board=false
 
-``CombinedArrayMixin`` loads antenna geometry and reference-cable properties
-into the pool. It adds ``-s HOST`` for a single board with the standard layout.
-``ESPARGOSTxApplication`` already includes this mixin. See
-:doc:`combined-arrays` for the layout format.
+The cameras and drawers count measurement boards. The WiFi IQ camera accepts
+one receiving board, which can have a separate reference controller. See
+:doc:`modes` for the SDK equivalent and :doc:`combined-arrays` for wiring.
 
-The two drawers
------------------
+CSI plots and cameras
+---------------------
 
-The shared QML window, ``Common.ESPARGOSApplication``, has optional left and
-right drawers. The left drawer normally contains radio and calibration
-controls, and the right contains display or application settings. Assign
-``receiverDrawerComponent`` and ``appDrawerComponent`` to provide them.
-Omitting either component hides its button.
+Both WiFi applications derive from ``CSIApplication``. Add ``CSIBacklogMixin``
+to keep recent packets in ``self.backlog`` and ``SingleCSIFormatMixin`` to
+read a training field with ``get_backlog_csi()``. Put the mixins before the
+receiver application in the inheritance list. The WiFi IQ receiver currently
+supplies the legacy long training field (L-LTF). The modem receiver also
+offers HT and HE formats.
 
-For example, a CSI window can use the shared WiFi drawer:
+The two camera entry points are ``wifi/camera/main.py`` and
+``wifi_iq/camera/main.py``. To change how both display CSI, edit
+``wifi/camera/backend.py`` or ``wifi/camera/CSIWindow.qml``. To change WiFi IQ
+acquisition or calibration, edit ``wifi_iq/common/``. Its drawer controls the
+channel, automatic or manual gain, antenna feed and shared trigger. Selecting a transmitter
+by MAC filters the backlog. Both instantaneous CSI demos share the plot code
+in ``wifi/common/instantaneous_csi.py`` and the same chart window.
 
-.. code-block:: qml
+For example, run the WiFi IQ camera on channel 5 with the video input disabled::
 
-   import QtQuick
-   import "../../common" as Common
-   import "../common" as WiFi
+   python demos/wifi_iq/camera/main.py -s 192.168.1.3 --no-camera \
+       -o wifi_iq.channel=5 -o wifi_iq.rx_gain=30
 
-   Common.ESPARGOSApplication {
-       receiverDrawerComponent: Component {
-           WiFi.WiFiTransceiverDrawer {}
-       }
-   }
+All four radio cameras use the video and overlay components in
+``demos/common/camera``. Their receiver-specific calculations stay with the
+corresponding WiFi, BLE or IQ demo.
 
-``initialize_qml()`` exposes the Python application as ``backend``, its
-application settings as ``appconfig``, and common settings as ``genericconfig``.
-Additional context objects can be passed in its ``context_props`` argument.
+Drawers and workers
+-------------------
 
-TX controls
--------------
+The shared QML window accepts ``receiverDrawerComponent`` on the left and
+``appDrawerComponent`` on the right. An omitted drawer has no button.
+``initialize_qml()`` exposes the application as ``backend`` and the settings
+as ``appconfig`` and ``genericconfig``. Pass additional objects in
+``context_props``. For example, both CSI cameras use the same window and each
+assigns a different receiver drawer in its own ``Main.qml``.
 
-``ESPARGOSTxApplication`` exposes ``txcontrol`` to QML. Its reusable components
-include ``Common.IQTxDrawer``, ``Common.IQTxWorkspace`` and
-``Common.IQTxMonitorSettings``. To use just the calibration controls in a
-custom drawer:
-
-.. code-block:: qml
-
-   Common.IQTxCalibrationSettings {
-       controller: txcontrol
-       Layout.fillWidth: true
-   }
-
-The controls select monitor-based or reciprocal calibration and, for the
-reciprocal method, the signal path. Calibration runs through
-:meth:`Pool.calibrate() <espargos.pool.Pool.calibrate>` on the controller's worker thread. Changing a selector
-sets the next calibration method without starting it.
-
-The TX application selects IQ TX on all sensors, calibrates, then starts
-transmission. Closing its window must call ``txcontrol.close()`` so the worker
-can mute the transmitters before quitting. The beamforming demo's QML shows
-this shutdown handler and its calibration progress dialog.
+* **BLE.** ``BLEController`` handles tuning, reference acquisition and restoring
+  receiver settings. ``ESPARGOSBluetoothApplication`` provides advertiser
+  selection and a ``process_cluster()`` hook. Slow display processing runs on a
+  worker that keeps the newest pending measurement per advertiser. The BLE
+  camera uses the same discovery and worker lifecycle for multi-advertiser beamforming.
+* **Raw IQ.** ``IQCaptureApplication`` selects receive roles and starts the receiver's processing worker.
+  Use ``create_iq_controller()`` for a drawer that controls capture and
+  synchronization. The signal analyzer uses the same time and spectrum displays
+  for triggered IQ and :doc:`iq-receive-streaming`.
+* **IQ transmission.** The beamforming demo exposes its worker as ``txcontrol``.
+  It connects after QML loads, prepares the sensors, calibrates and starts
+  playback. The window calls ``txcontrol.close()`` so the worker can mute the
+  transmitters before Qt exits. The default calibration method is monitor for
+  a standalone board and reciprocity for multiple boards or a dedicated
+  master. Use ``--tx-calibration`` to choose the method for your wiring.
 
 Configuration
----------------
+-------------
 
-The framework builds its initial configuration from defaults, then merges the
-YAML file passed with ``-c``, then applies ``-o KEY=VALUE`` overrides. Nested
-keys are merged, so a file only needs to contain the settings we want to change.
-Dedicated arguments such as ``-s``, ``-b`` and ``--lltf`` are processed afterward
-and can override the corresponding settings.
+Use ``DEFAULT_CONFIG`` for a demo's ``app`` settings. The framework merges
+defaults with the YAML file passed via ``-c``, then applies each dotted
+``-o KEY=VALUE`` override. Values use YAML types. Run a demo with ``--help`` to see its settings and defaults.
 
-Available sections depend on the application:
+For instance, to keep a longer history in a native CSI demo, use
+``-o backlog.size=64``. To turn off video, pass
+``-o app.camera.enable=false`` or use the equivalent YAML::
 
-* ``pool``: board addresses and, for CSI demos, WiFi and calibration settings.
-* ``combined-array``: board arrangement and reference-cable properties.
-* ``backlog``: CSI history size, stored fields and packet filters.
-* ``csi``: preamble-format selection.
-* ``generic``: shared UI settings such as ``kiosk_mode``.
-* ``app``: settings defined by the demo's ``DEFAULT_CONFIG``.
-
-Run a demo with ``--help`` to see its arguments and configuration defaults.
-TX waveform, steering and monitor controls are managed by ``txcontrol`` rather
-than the CSI ``pool`` configuration section.
-
-For example, this YAML file changes the CSI channel and backlog size:
-
-.. code-block:: yaml
-
-   pool:
-     channel: 6
-   backlog:
-     size: 64
-
-We can use dotted keys for a single run instead::
-
-   ./demos/wifi/instantaneous-csi/main.py 192.168.1.2 \
-       -o pool.channel=6 -o backlog.size=64
-
-Values are parsed as YAML: ``true`` is a boolean, ``64`` an integer, and
-``[a, b]`` a list. Repeat ``-o`` to set several keys. For combined arrays, use
-one of the supplied layouts and override individual settings as needed::
-
-   ./demos/wifi/phases-by-antenna/main.py \
-       -c config/aperture-kit-8x4.yml -o backlog.size=100
-
-Host arguments differ between demos. Receive demos may accept positional
-comma-separated hosts. The TX application requires either ``-s HOST`` or
-``-c FILE``::
-
-   ./demos/iq/transmit-beamforming/main.py \
-       -s 192.168.1.2 --tx-calibration monitor
-
-   ./demos/iq/transmit-beamforming/main.py \
-       -c config/aperture-kit-8x4.yml \
-       --tx-calibration reciprocity --calibration-path reference
-
-Without ``--tx-calibration``, the TX application uses the controller monitor
-for one board and reciprocity for multiple boards. See :doc:`calibration`
-for the RF connections each method requires.
-
-Demo layout
------------
-
-Each published demo has a ``main.py`` entry point and a ``Main.qml`` window.
-Keep its processing, shaders and application-specific controls beside them.
-Only components used across demos belong in the shared folders:
-
-* ``demos/common``: application shell, configuration and branding.
-* ``demos/wifi/common``: CSI application support and WiFi controls.
-* ``demos/iq/common``: IQ receive controls and waterfall rendering.
-
-Import Python helpers from their modules explicitly. This keeps camera and
-other optional dependencies out of demos that do not use them. Local
-experiments belong in ``demos/custom`` and are ignored by Git.
-
-Use ``Pool.configure()`` and ``Pool.calibrate()`` for radio configuration and
-calibration. Receiver-specific capture options and data callbacks remain on
-``pool.iq`` and ``pool.wifi``. Reference cable properties come from the pool’s
-array configuration.
+   app:
+     camera:
+       enable: false

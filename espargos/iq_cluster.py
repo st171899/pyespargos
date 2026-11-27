@@ -11,6 +11,7 @@ across arrays. An :class:`IQCluster`
 collects one such association key across the configured sensors.
 """
 
+from copy import copy
 import time
 
 import numpy as np
@@ -43,6 +44,8 @@ class IQCluster(SensorCluster):
     ):
         super().__init__(board_revisions)
         self.chunk_index = int(chunk_index)
+        self._board_generations = {}
+        self.signal_board_index: int | None = None
         self._gain_phase_enabled = bool(gain_phase_compensation)
         #: Set by the pool once the cluster's settle window has elapsed: no
         #: more chunks are expected (missing positions are genuine uplink
@@ -65,11 +68,30 @@ class IQCluster(SensorCluster):
         self._capture_chunk_offset = np.full(self.shape, 0xFFFFFFFF, dtype=np.uint32)
         self._capture_chunk_count = np.zeros(self.shape, dtype=np.uint32)
 
+    def _signal_board_view(self):
+        """Expose only the triggering board to its eight-sensor event assembler."""
+        if len(self.board_revisions) == 1:
+            return self
+        board = self.signal_board_index
+        view = copy(self)
+        view.board_revisions = self.board_revisions[board : board + 1]
+        view._shape = (1, *self.shape[1:])
+        # Every ndarray on an IQCluster is indexed by (board, row, column).
+        for name, value in vars(self).items():
+            if isinstance(value, np.ndarray):
+                setattr(view, name, value[board : board + 1])
+        return view
+
     def add_message(self, board_index: int, sensor_message: sensor.SensorMessage) -> bool:
         position = self.get_sensor_position(board_index, int(sensor_message.antenna_id))
         payload = sensor_message.payload
+        generation = int(getattr(payload, "config_generation", 0))
+        # Boards have independent counters. If a local edit splits this
+        # sample index, publish only a partial snapshot for this board.
+        if self._board_generations.setdefault(board_index, generation) != generation:
+            return False
         iq = payload.decode_iq()
-        adc_peak = max(np.max(np.abs(iq.real)), np.max(np.abs(iq.imag)))
+        adc_peak = max(np.abs(iq.real).max(), np.abs(iq.imag).max())
         rx_gain = payload.sample_rx_gain()
         # A rare dump chunk can consist entirely of samples stamped with the
         # DCO servo's out-of-table shadow slot.  There is then no trustworthy
@@ -78,19 +100,21 @@ class IQCluster(SensorCluster):
         # no correction to one chunk is preferable to killing the pool's
         # processing thread (and phase-only compensation is irrelevant to
         # single-channel consumers such as the WiFi packet receiver).
-        if self._gain_phase_enabled and np.all(rx_gain < RX_GAIN_TABLE_ENTRIES):
+        if self._gain_phase_enabled and getattr(payload, "capture_path", "wifi") == "wifi" and rx_gain.max(initial=0) < RX_GAIN_TABLE_ENTRIES:
             iq = gain_phase_calibration.apply(iq, rx_gain)
         if self._completion[position]:
             if np.array_equal(self._iq[position], iq):
                 return False
-            raise ClusterCollisionError(f"different IQ data for chunk index {self.chunk_index} at sensor position {position}")
+            raise ClusterCollisionError(
+                f"different IQ data for chunk {self.chunk_index} at {position}, " f"configuration {self._config_generation[position]} / {payload.config_generation}, " f"capture origin {self._fire_time_ns[position]} / {payload.fire_time_ns} ns"
+            )
         self._iq[position] = iq
         self._adc_peak[position] = adc_peak
         self._sample_rx_gain[position] = rx_gain
         self._flags[position] = int(getattr(payload, "flags", 0))
         self._sample_rate_hz[position] = int(getattr(payload, "sample_rate_hz", 0))
         self._center_freq_hz[position] = int(getattr(payload, "center_freq_hz", 0))
-        self._config_generation[position] = int(getattr(payload, "config_generation", 0))
+        self._config_generation[position] = generation
         self._sync_info[position] = int(getattr(payload, "sync_info", 0))
         self._fire_time_ns[position] = int(getattr(payload, "fire_time_ns", 0))
         self._dropped_chunks[position] = int(getattr(payload, "dropped_chunks", 0))

@@ -1,8 +1,18 @@
 pyespargos Documentation
 ========================
 
-This is the documentation of `pyespargos <https://github.com/ESPARGOS/pyespargos>`_, the python library for working with the ESPARGOS WiFi channel sounder.
-Please note that *pyespargos* is very early in its development, so the documentation will be updated and APIs are subject to change.
+.. warning::
+
+   Bluetooth, IQ transmit streaming and continuous IQ receive streaming are experimental and under development.
+   The associated demos are unstable, and the API will change without notice.
+
+Use `pyespargos <https://github.com/ESPARGOS/pyespargos>`_ to control ESPARGOS
+arrays from Python. The array can measure Wi-Fi channels, receive Bluetooth
+LE packets and capture or transmit radio waveforms.
+
+If this is your first array, start with :doc:`get-started`. Read
+:doc:`pool` when you need to select antennas or work with more than one
+board, and :doc:`calibration` if your measurements depend on phase or timing.
 
 Table of contents
 -----------------
@@ -12,12 +22,20 @@ Table of contents
    ESPARGOS Website <https://www.espargos.net>
    get-started
    pool
+   modes
    combined-arrays
    calibration
    wifi-reception
+   wifi-iq-reception
    wifi-transmission
+   ble-reception
+   ble-transmission
    iq-reception
+   iq-receive-streaming
    iq-transmission
+   iq-transmit-streaming
+   iq-beam-steering
    iq-radar
    application-framework
+   packet-decoders
    source/modules

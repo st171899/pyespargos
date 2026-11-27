@@ -194,7 +194,7 @@ Common.ESPARGOSApplication {
                 ]
                 currentValue: "manual"
                 ToolTip.visible: hovered
-                ToolTip.text: "Automatic subtracts the previous 16 raw-IQ chunks, retaining at most 0.4 seconds of history. Stationary targets fade; slow motion may also be attenuated. Zero Doppler subtracts the coherent IQ mean: up to 64 received chunks in Ping/time, angle of arrival, and range–angle, or the selected observation time in range–Doppler. Gaps do not reset the 64-chunk mean."
+                ToolTip.text: "Automatic subtracts the previous 16 raw-IQ chunks, retaining at most 0.4 seconds of history. Stationary targets fade and slow motion may be attenuated. Zero Doppler subtracts the coherent mean over each processed Radar observation in Angle and range–angle, over the selected observation in range–Doppler, or over up to 64 received chunks in the snapshot views."
             }
 
 			// Empty label slot to align the action button onto the right side column layout

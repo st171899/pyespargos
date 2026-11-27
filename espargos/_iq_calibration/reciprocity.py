@@ -16,6 +16,7 @@ The boards must share their sample clock and REF source.
 
 import copy
 from .reference import _map
+from . import tx_settings
 from .reciprocity_fit import DisconnectedLinks, additional_reference, fit_links, validate_links
 from ..iq_tx_control import CalibrationMeasurementError, TXStatus, _rpc, _wait, _waveform
 
@@ -24,11 +25,6 @@ import numpy as np
 
 
 from .capture import _Captures, _grid_origin
-
-
-def _transmitter_settings(state):
-    keys = ("antid", "frequency_hz", "rf_gain", "bandwidth_mhz", "output", "amplitude")
-    return [{key: sensor[key] for key in keys} for sensor in state["sensors"]]
 
 
 def _restore_pilots(board, board_index, pilots, saved_tx, timeout, wait):
@@ -53,10 +49,6 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
     Selected transmitters need a waveform with a common replay length and
     center frequency. Active receivers must use that frequency too. This
     preserves uploaded/synthesized waveforms, gain, steering and mute settings.
-    For multi-board apertures, selected IQ RX sensors join the reciprocal measurements
-    as temporary pilot helpers.
-    Cross-board helper links can connect TX sensors whose same-board REF paths
-    are isolated. Only the original TX selection receives TX corrections.
     On failure transmitters become silent receivers, and calibration is invalid.
 
     Returns per-board calibration dictionaries and link-fit residuals. The
@@ -75,12 +67,15 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
 
     scope = scope or CalibrationScope(pool)
     boards = pool.boards
-    saved_rx = _map(lambda b: b.iq.get_config(), boards)
-    saved_tx = _map(lambda b: _rpc(b, "get_iq_tx"), boards)
+    saved_rx, saved_tx = tx_settings.snapshot(boards)
     targets = [(bi, a) for bi, a in scope.pairs if saved_rx[bi]["modes"][a] == "iq_tx"]
     if len(targets) < 2:
         raise ValueError("Reciprocity calibration requires at least two selected IQ transmitters")
     source = [saved_tx[bi]["sensors"][a] for bi, a in targets]
+    if any(s.get("sample_rate_hz", 80000000) != 80000000 for s in source):
+        # Half-rate replay starts have an unresolved sample ambiguity after
+        # RX/TX transitions. A good reciprocal fit cannot detect the later jump.
+        raise ValueError("Reciprocity calibration requires 80 MSa/s; use tx_method='monitor' at 40 MSa/s")
     length = source[0]["samples"]
     center = source[0]["frequency_hz"]
     if not length or any(s["samples"] != length for s in source):
@@ -99,10 +94,10 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
     bins = np.array([k for k in range(-period * 3 // 16, period * 3 // 16 + 1) if abs(k) >= 8])
     owners = np.where(abs(bins) == period // 16 + 1, 0, abs(bins) % 8)
     frequencies = bins * 80e6 / period
-    # Keep selected transmitters first so the fitted reference remains a TX
-    # sensor. Receive-only boards must also send pilots: their reciprocal
-    # links bridge isolated splitter branches on the selected TX board.
-    helpers = receivers if len(boards) > 1 and len(targets) > 1 else []
+    # One TX board may have no usable same-board reciprocal REF links.
+    # Borrow receivers on other boards to bridge those links when needed.
+    tx_boards = {bi for bi, _ in targets}
+    helpers = [receiver for receiver in receivers if receiver[0] not in tx_boards] if len(tx_boards) == 1 else []
     participants = targets + helpers
     target_ids = [8 * bi + a for bi, a in participants]
     positions = [(bi, *boards[bi].revision.antenna_id_to_row_col(a)) for bi, a in participants]
@@ -121,19 +116,9 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
 
         def prepare(bi):
             b = boards[bi]
-            _rpc(b, "set_iq_monitor", {"enabled": False})
-            settings = {
-                "muted": True,
-                "modes": rx_modes[bi],
-                "calibration": initial_corrections[bi],
-                "steering": steering[bi],
-            }
-            transmitters = [{"antid": a, "frequency_hz": center, "rf_gain": {"a": 0, "b": 0}, "bandwidth_mhz": 40} for j, a in participants if j == bi]
-            transmitters += [{"antid": a, "amplitude": 0} for a, mode in enumerate(saved_rx[bi]["modes"]) if mode == "iq_tx" and a not in scope.ids[bi]]
-            # The firmware rejects empty transmitter lists on RX-only boards.
-            if transmitters:
-                settings["transmitters"] = transmitters
-            _rpc(b, "set_iq_tx", settings)
+            selected = [a for j, a in participants if j == bi]
+            silence = [a for a, mode in enumerate(saved_rx[bi]["modes"]) if mode == "iq_tx" and a not in scope.ids[bi]]
+            tx_settings.prepare_board(b, rx_modes[bi], selected, bandwidth_mhz=40, silence=silence, calibration=initial_corrections[bi], steering=steering[bi], frequency_hz=center if helpers else None)
 
         _map(prepare, scope.active)
         if rx_gain is None:
@@ -179,16 +164,7 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
             hubs.append(next((i for i, (bi, _) in enumerate(participants) if bi != participants[0][0]), 1))
         groups = [[i] for i in hubs]
         groups += [[i for i, (j, _) in enumerate(participants) if j == bi and i not in hubs] for bi in range(len(boards))]
-        # Firmware assigns comb slots by ascending antenna ID in its mask,
-        # not by our target/helper ordering (which puts selected TXs first).
         groups = [sorted(g, key=lambda i: participants[i][1]) for g in groups if g]
-
-        def receive_ready():
-            # RX mode status can precede completion of an engine restart after
-            # restoring capture settings. Fresh chunks from the current
-            # generation prove every buffer can safely change replay length.
-            generations = _map(lambda b: b.iq.get_config()["config_generation"], boards)
-            capture.collect(target_ids, 256, 1, timeout, {8 * bi + a: generations[bi] for bi, a in participants})
 
         def prepare_group(group, dense):
             bi = participants[group[0]][0]
@@ -206,15 +182,13 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
             )
 
         def prepare_pilots(bi):
-            # Controller configuration can precede the sensor role change.
-            # A length-changing pilot requires a stopped replay, including
-            # receive-only helpers with dormant user waveform buffers.
-            _wait(boards[bi], lambda s: all(s["sensors"][a]["applied_mode"] == "iq_rx" and not s["sensors"][a]["enabled"] for a in scope.ids[bi]), timeout)
             for group in groups:
                 if participants[group[0]][0] == bi:
                     prepare_group(group, group[0] in hubs)
 
-        receive_ready()
+        if helpers:
+            generations = _map(lambda b: b.iq.get_config()["config_generation"], boards)
+            capture.collect(target_ids, 256, 1, timeout, {8 * bi + a: generations[bi] for bi, a in participants})
         _map(prepare_pilots, scope.active)
 
         def measure(group, dense):
@@ -309,21 +283,13 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
         if any(q["phase_residual_deg"] > 5 or q["delay_residual_samples"] > 0.3 for q in (quality, checked)):
             raise CalibrationMeasurementError(f"Reciprocal calibration did not validate: {quality}")
 
-        receive_ready()
-
         def restore(pair):
             bi, b = pair
             capture.wait(b, lambda s: all(s["sensors"][a]["applied_mode"] == "iq_rx" for a in scope.ids[bi]), timeout)
-            _restore_pilots(b, bi, pilots, saved_tx, timeout, capture.wait)
-            _rpc(
-                b,
-                "set_iq_tx",
-                {
-                    "muted": True,
-                    "transmitters": _transmitter_settings(saved_tx[bi]),
-                    "steering": saved_tx[bi]["steering"],
-                },
-            )
+            ants = [a for j, a in pilots if j == bi]
+            if ants:
+                _restore_pilots(b, bi, pilots, saved_tx, timeout, capture.wait)
+            tx_settings.restore_tx(b, saved_tx[bi])
             s = saved_rx[bi]
             # Restore receiver preferences and roles atomically. Retuning a
             # still-receiving TX sensor to its saved RX frequency would lose
@@ -353,9 +319,6 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
             )
         )
         latency = np.array([((final[bi]["sensors"][a]["origin_ns"] - int(reference[i]) + length * 6.25) % (length * 12.5) - length * 6.25) / 12.5 for i, (bi, a) in enumerate(targets)])
-        # Helpers have returned to RX and have no TX replay origin to fit.
-        # Publish corrections and epoch checks only for the requested TXs.
-        phase = phase[: len(targets)]
         delay = delay[: len(targets)].copy()
         delay -= latency - latency[0]
         corrections = [copy.deepcopy(s["calibration"]) for s in saved_tx]
@@ -410,7 +373,7 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
 
             pool._calibration_sample_rate = DECIM_TO_FS[saved_rx[receivers[0][0]]["adc_decimation"]]
         success = True
-        return {"calibration": corrections, **quality, "_center_hz": center, "_tx_states": {(bi, a): (final[bi]["sensors"][a]["boot_id"], final[bi]["sensors"][a]["epoch"]) for bi, a in targets}}
+        return {"calibration": corrections, **quality, "_center_hz": center, "_refine_rx": bool(helpers), "_tx_states": {(bi, a): (final[bi]["sensors"][a]["boot_id"], final[bi]["sensors"][a]["epoch"]) for bi, a in targets}}
     finally:
         errors = []
         if not success:
@@ -427,15 +390,7 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
                     if ants:
                         _wait(b, lambda state: all(state["sensors"][a]["applied_mode"] == "iq_rx" for a in ants), timeout)
                         _restore_pilots(b, bi, pilots, saved_tx, timeout, _wait)
-                    _rpc(
-                        b,
-                        "set_iq_tx",
-                        {
-                            "muted": True,
-                            "transmitters": _transmitter_settings(saved_tx[bi]),
-                            "steering": saved_tx[bi]["steering"],
-                        },
-                    )
+                    tx_settings.restore_tx(b, saved_tx[bi])
                     b.iq.set_config({**{k: saved_rx[bi][k] for k in ("rf_switch", "adc_decimation", "trigger")}, "receivers": [saved_rx[bi]["receivers"][a] for a in scope.ids[bi]]})
                 except Exception as error:
                     errors.append(f"{b.host}: {error}")
@@ -446,24 +401,7 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
         for bi in scope.active:
             b, monitor = boards[bi], monitors[bi]
             try:
-                _rpc(
-                    b,
-                    "set_iq_monitor",
-                    {
-                        k: monitor[k]
-                        for k in (
-                            "enabled",
-                            "gain_mode",
-                            "frequency_hz",
-                            "sample_rate_hz",
-                            "gain",
-                            "bandwidth_mhz",
-                            "samples",
-                            "interval_us",
-                            "offset_us",
-                        )
-                    },
-                )
+                tx_settings.restore_monitor(b, monitor)
             except Exception as error:
                 errors.append(f"{b.host}: {error}")
         capture.close()

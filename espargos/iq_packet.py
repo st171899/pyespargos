@@ -2,6 +2,7 @@
 
 """Parse IQ-sampling chunk messages streamed by sensors in IQ mode."""
 
+import struct
 import zlib
 
 import numpy as np
@@ -33,6 +34,8 @@ IQ_SYNC_INFO_SEQ_MASK = 0x0000FFFF
 IQ_SYNC_INFO_GRID_SYNCED = 1 << 16
 IQ_SYNC_INFO_BOOT_SYNCED = 1 << 17
 IQ_SYNC_INFO_FIRE_TIME_VALID = 1 << 18
+IQ_ACCUM_FLAG_INT16 = 1 << 8
+IQ_ACCUM_FLAG_BATCHED = 1 << 9
 IQ_CHUNK_FLAG_SIGNAL_CAPTURE = 1 << 8
 IQ_CHUNK_FLAG_SIGNAL_FIRST = 1 << 9
 IQ_CHUNK_FLAG_SIGNAL_LAST = 1 << 10
@@ -57,7 +60,6 @@ class IQChunkPacket:
         self.type_header = int.from_bytes(pktbuf[0:4], byteorder="little")
         if self.type_header != IQ_CHUNK_TYPE_HEADER:
             raise ValueError("Unexpected IQ chunk type header")
-        hdr = np.frombuffer(pktbuf[4:72], dtype="<u4")
         (
             self.sequence,
             self.source_chunk_index,
@@ -65,8 +67,8 @@ class IQChunkPacket:
             self.adc_decimation,
             self.sample_rate_hz,
             self.center_freq_hz,
-            _rx_gain,
-            _gain_mode,
+            self.rx_gain,
+            self.gain_mode,
             self.config_generation,
             self.flags,
             self.dropped_chunks,
@@ -76,20 +78,20 @@ class IQChunkPacket:
             fire_lo,
             fire_hi,
             self.sync_info,
-        ) = (int(x) for x in hdr)
+        ) = struct.unpack_from("<17I", pktbuf, 4)
         # Signal mode reuses the old wake-pointer diagnostic word for the
         # event's explicit total length without changing the IQC2 wire size.
         self.capture_chunk_count = self.producer_wake_write_ptr if self.flags & IQ_CHUNK_FLAG_SIGNAL_CAPTURE else 0
         self.center_freq_mhz = self.center_freq_hz / 1e6
         self.fire_time_ns = (fire_hi << 32) | fire_lo
-        self.samples = np.frombuffer(pktbuf[72 : 72 + 4 * IQ_CHUNK_SAMPLE_WORDS], dtype="<u4").copy()
+        self.samples = np.frombuffer(pktbuf, dtype="<u4", count=IQ_CHUNK_SAMPLE_WORDS, offset=72).copy()
         self.crc32 = int.from_bytes(pktbuf[72 + 4 * IQ_CHUNK_SAMPLE_WORDS : 76 + 4 * IQ_CHUNK_SAMPLE_WORDS], byteorder="little")
         # The SPI uplink between sensor and controller has no line-level CRC;
         # rare bit errors DO occur (measured: lone corrupted samples looking
         # like high-amplitude one-sample spikes). The chunk CRC is computed on
         # the sensor at emission, so verify it here and drop bad chunks, same
         # as the serialized-CSI path does.
-        if zlib.crc32(bytes(pktbuf[: 72 + 4 * IQ_CHUNK_SAMPLE_WORDS])) != self.crc32:
+        if zlib.crc32(memoryview(pktbuf)[: 72 + 4 * IQ_CHUNK_SAMPLE_WORDS]) != self.crc32:
             raise ValueError("IQ chunk CRC mismatch (uplink corruption)")
 
     @property
@@ -104,20 +106,22 @@ class IQChunkPacket:
     def is_signal_last(self) -> bool:
         return bool(self.flags & IQ_CHUNK_FLAG_SIGNAL_LAST)
 
+    @property
+    def capture_path(self):
+        """Front end used for this capture."""
+        return "bluetooth" if self.adc_decimation == 0 else "wifi"
+
     def decode_iq(self):
         """Complex baseband samples. Each 32-bit dump word packs I in bits 0-9 and
         Q in bits 10-19 (both 10-bit signed two's complement); bits 20-31 carry
         rx_gain / AGC state."""
-        w = self.samples.astype(np.uint32)
-        i = (w & 0x3FF).astype(np.int32)
-        q = ((w >> 10) & 0x3FF).astype(np.int32)
-        i = np.where(i & 0x200, i - 0x400, i)
-        q = np.where(q & 0x200, q - 0x400, q)
-        # This dump tap's Q polarity is opposite to the conventional complex
-        # baseband orientation used by CSI: an RF tone above the LO otherwise
-        # appears at a negative baseband frequency. Conjugate at the interface
-        # boundary so CSI and IQ share one physical phase convention.
-        return (i - 1j * q).astype(np.complex64)
+        words = np.asarray(self.samples, dtype=np.uint32)
+        samples = np.empty(words.shape, dtype=np.complex64)
+        # Move the ten-bit sign bit to bit 31, then shift back with sign
+        # extension. Negate Q to match CSI's baseband orientation.
+        samples.real = (words << 22).view(np.int32) >> 22
+        samples.imag = -((words << 12).view(np.int32) >> 22)
+        return samples
 
     def sample_rx_gain(self):
         """Effective gain-table index stored alongside every ADC sample.
@@ -142,7 +146,7 @@ class IQChunkPacket:
 class IQAccumPacket:
     """One 256-sample section of an accumulated IQ vector (magic ``IQA1``).
 
-    The wire payload keeps exact signed int32 I/Q sums. :meth:`decode_iq`
+    The wire payload keeps exact signed 16-bit or 32-bit I/Q sums. :meth:`decode_iq`
     returns their count-normalized complex average by default, while
     :attr:`i_sum` and :attr:`q_sum` expose the lossless integer components.
     """
@@ -152,13 +156,8 @@ class IQAccumPacket:
     WIRE_BYTES = HEADER_BYTES + PAYLOAD_BYTES + 4
 
     def __init__(self, pktbuf):
-        if len(pktbuf) < self.HEADER_BYTES + 4:
+        if len(pktbuf) < self.HEADER_BYTES:
             raise ValueError("IQ accumulation packet too short")
-        packed16 = bool(int.from_bytes(pktbuf[64:68], "little") & 0x100)
-        self.PAYLOAD_BYTES = (4 if packed16 else 8) * IQ_CHUNK_SAMPLE_WORDS
-        self.WIRE_BYTES = self.HEADER_BYTES + self.PAYLOAD_BYTES + 4
-        if len(pktbuf) != self.WIRE_BYTES:
-            raise ValueError("IQ accumulation packet length mismatch")
         self.type_header = int.from_bytes(pktbuf[0:4], byteorder="little")
         if self.type_header != IQ_ACCUM_TYPE_HEADER:
             raise ValueError("Unexpected IQ accumulation type header")
@@ -199,20 +198,21 @@ class IQAccumPacket:
             raise ValueError("Actual accumulation count exceeds nominal count")
         self.center_freq_mhz = self.center_freq_hz / 1e6
         self.fire_time_ns = (fire_hi << 32) | fire_lo
-        sums = (
-            np.frombuffer(
-                pktbuf[self.HEADER_BYTES : self.HEADER_BYTES + self.PAYLOAD_BYTES],
-                dtype="<i2" if packed16 else "<i4",
-            )
-            .reshape(IQ_CHUNK_SAMPLE_WORDS, 2)
-            .copy()
-        )
+        dtype = np.dtype("<i2" if self.flags & IQ_ACCUM_FLAG_INT16 else "<i4")
+        components = 2 * IQ_CHUNK_SAMPLE_WORDS
+        crc_offset = self.HEADER_BYTES + components * dtype.itemsize
+        if len(pktbuf) < crc_offset + 4:
+            raise ValueError("IQ accumulation packet too short")
+        sums = np.frombuffer(pktbuf, dtype=dtype, offset=self.HEADER_BYTES, count=components).reshape(-1, 2).copy()
         self.i_sum = sums[:, 0]
         self.q_sum = sums[:, 1]
-        crc_offset = self.HEADER_BYTES + self.PAYLOAD_BYTES
         self.crc32 = int.from_bytes(pktbuf[crc_offset : crc_offset + 4], byteorder="little")
         if zlib.crc32(bytes(pktbuf[:crc_offset])) != self.crc32:
             raise ValueError("IQ accumulation CRC mismatch (uplink corruption)")
+
+    @property
+    def is_batched(self) -> bool:
+        return bool(self.flags & IQ_ACCUM_FLAG_BATCHED)
 
     @property
     def is_partial(self) -> bool:

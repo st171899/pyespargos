@@ -182,8 +182,10 @@ independent groups coherently, calibrate their union together.
 
 WiFi calibration can visit several channels in one call. Selected IQ sensors
 need one center frequency and RX sample rate. TX sensors also need prepared
-waveforms of equal replay length. Reciprocity requires at least two selected
-transmitters.
+waveforms of equal replay length and rate. Reciprocity requires at least two
+selected transmitters at 80 MSa/s. Below 80 MSa/s, use ``tx_method="monitor"``
+and recalibrate after any replay restart; timestamps alone do not resolve
+the replay start ambiguity.
 
 IQ calibration changes modes and tuning only within the selection. Shared
 reference and capture controls briefly interrupt normal reception and pause
@@ -335,10 +337,8 @@ Both 20 MHz and bonded 40 MHz WiFi channels are supported.
 .. figure:: _static/calibration-csi.svg
    :alt: Measured reference CSI phase before and after phase and delay calibration
 
-   We check the calibration with a separate reference capture on one eight-sensor
-   array, channel 6. We plot phase relative to sensor 0 at each frequency and
-   account for the modeled REF distribution delays. After correction, the
-   phase differences should approach zero.
+   Reference CSI phase relative to sensor 0, before and after correction
+   for sensor offsets and modeled reference distribution delays.
 
 IQ: measure and apply a calibration
 -----------------------------------
@@ -382,8 +382,10 @@ The lower-level :meth:`receiver.sync() <espargos.iq_receiver.IQReceiver.sync>`
 returns a :class:`SensorCalibration <espargos.sensor_calibration.SensorCalibration>`.
 Prefer the pool API for selections and mixed RX/TX roles.
 
-IQ tuning supports 2310–2640 MHz. Synchronization still needs a usable reference
-signal at the chosen frequency. Python does not import calibration from the
+IQ tuning accepts 2310–2640 MHz. Near the edges, individual sensors can lose
+frequency lock even when the reference signal is strong. If several attempts
+fail at the same antenna, try a center frequency closer to the 2.4 GHz WiFi
+band. Python does not import calibration from the
 web interface. See :doc:`iq-reception` for capture and trigger setup.
 
 For IQ transmission, we first configure sensor modes and source waveforms.
@@ -455,8 +457,53 @@ For an antenna path, supply its propagation delay explicitly::
                            for rx in rx_antennas},
    )
 
-Supply the known propagation delay for each TX/RX pair, such as distance
-divided by propagation speed. Ensure the direct path dominates reflections.
+Timing between already calibrated groups
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Suppose 32 transmitters already share a calibrated replay time origin and 32
+receivers share a calibrated capture time origin. The remaining quantity for
+range zero is the delay between these origins. A pilot measures that delay
+plus its propagation time. On an antenna path, use the **one-way** distance
+between the TX and RX antennas, even when the eventual application is radar.
+
+For example, given TX and RX selections from the same pool and known antenna
+positions in metres in a common coordinate system::
+
+   import math
+
+   link = pool.select(antennas=[*tx_group.antennas, *rx_group.antennas])
+   flight_times = {
+       (tx, rx): math.dist(position_m[tx], position_m[rx]) / 299_792_458
+       for tx in tx_group.antennas for rx in rx_group.antennas
+   }
+   timing = link.calibrate_tx_rx_delay(
+       path="antenna_r", reference_delays_s=flight_times, method="group",
+   )
+
+The default method (``"per_tx"``) probes each TX in turn with all selected
+receivers listening and returns an individual correction for each TX. Use it
+to check for residual timing differences between transmitters.
+With ``method="group"``, the within-group timing corrections must already be
+accurate enough for the intended measurement. The routine tries transmitters
+in random order without replacement. It checks two batches of captures for each
+path, subtracts the known flight times, and looks for agreement first among
+receivers and then among distinct transmitters. Each TX gets one vote. A
+strong reflection on a single link therefore cannot dominate by signal power.
+
+The measurement stops when three distinct transmitters (or all TXs for a
+group smaller than three) agree to within a quarter of an 80 MSa/s sample,
+about 3.1 ns. They must form a strict majority of the usable TX estimates.
+The same agreement window is used across usable receivers in each turn.
+Only paths listed in ``reference_delays_s`` are probed in group mode, so
+a sparse table of measured line-of-sight distances is sufficient.
+Missing captures, clipped links and isolated outliers can be skipped. If the
+remaining transmitters cannot supply enough matching observations, the
+measurement stops early with an error. The accepted delay applies to
+every selected transmitter, including those that were never probed. Over the
+air, choose paths where the direct signal is detectable. A reflection common
+to most measured paths can still bias the result. The measured delay is
+ambiguous modulo the repeating probe period. Group mode uses a common
+period that fits every candidate TX replay buffer.
 
 We can also remove the hardware delay directly from a channel spectrum::
 

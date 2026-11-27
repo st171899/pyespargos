@@ -85,35 +85,3 @@ class DopplerHistory:
         dt = self.stride * 256 / sample_rate
         velocity = -np.fft.fftshift(np.fft.fftfreq(2*count, dt)) * C / (2*frequency)
         return velocity[::-1], spectrum[::-1]
-
-
-def strongest_horizontal_power(samples, frequency, spacing, bins=256):
-    """Maximum uniform horizontal beam power for [velocity, row, column, delay].
-
-    Sum spatial correlation lags first to avoid materializing the large
-    velocity × row × beam × delay array. This is exactly the same steering
-    polynomial as beamforming.horizontal_power, including row power addition.
-    """
-    samples = np.asarray(samples)
-    columns = samples.shape[2]
-    directions = np.linspace(-1, 1, bins)
-    phase = 2*np.pi*frequency*spacing/C
-    weights = np.exp(-1j*phase*directions[:, None]*np.arange(1, columns))
-    real_dtype = samples.real.dtype
-    weights_real = np.ascontiguousarray(weights.real, dtype=real_dtype)
-    weights_imag = np.ascontiguousarray(weights.imag, dtype=real_dtype)
-    combined_weights = np.concatenate((2*weights_real, -2*weights_imag), axis=1)
-    result = np.empty((len(samples), samples.shape[-1]), np.float64)
-    for start in range(0, len(samples), 16):
-        block = samples[start:start+16]
-        diagonal = np.sum(abs(block)**2, axis=(1, 2))
-        if columns == 1:
-            result[start:start+16] = diagonal
-            continue
-        correlation = np.asarray([np.sum(block[:, :, lag:] * block[:, :, :-lag].conj(), axis=(1, 2)) for lag in range(1, columns)])
-        # One small matrix product evaluates the same steering polynomial.
-        # Keep all direction bins and channels; only the execution order changes.
-        components = np.concatenate((correlation.real, correlation.imag), axis=0)
-        power = diagonal[None] + (combined_weights @ components.reshape(2*(columns-1), -1)).reshape(bins, *diagonal.shape)
-        result[start:start+16] = np.maximum(power.max(axis=0), 0)
-    return result

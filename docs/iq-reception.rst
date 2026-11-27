@@ -1,6 +1,11 @@
 IQ Reception
 ============
 
+.. warning::
+
+   The Bluetooth capture path and continuous IQ receive streaming are experimental and under development.
+   The associated demos are unstable, and the API will change without notice.
+
 ESPARGOS can capture raw complex (I/Q) samples, synchronized across its
 antennas and boards. This uses an undocumented debug path in the ESP32 modem
 that bypasses WiFi packet processing. Read about our discovery in the `ESP32
@@ -50,13 +55,71 @@ that is ``(1, 2, 4, 256)``.
 and invokes their registered callbacks.
 Do not also call :meth:`run() <espargos.pool.Pool.run>` from your own loop while that thread is running.
 
+Capture paths
+-------------
+
+Both modem paths can capture an arbitrary RF waveform. The WiFi path is useful
+for wider signals. The Bluetooth path offers smaller analog bandwidths and can
+sample down to 1.6 MSa/s. Selecting it does not require a Bluetooth transmitter.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Capture path
+     - Complex sample rates (MSa/s)
+     - Approximate analog bandwidth (MHz)
+   * - WiFi
+     - 80, 40, 20, 10, 8, 4
+     - 13 to 54 in the 20 MHz channel configuration
+   * - Bluetooth
+     - 32, 16, 8, 4, 3.2, 1.6
+     - 1.2 to 8.3 in 64 steps
+
+For example, to capture a signal near 2467 MHz on all antennas::
+
+   pool.configure(mode="iq_rx", frequency_hz=2467e6, capture_path="bluetooth",
+                  sample_rate_hz=4e6, bandwidth_mhz=2.1)
+
+The Bluetooth filter uses the nearest available bandwidth setting. In the
+default centered mode, the setting is the approximate full width around
+the tuned frequency. Changing the capture rate alone does not narrow the
+analog filter.
+
+Set ``bluetooth_filter_mode="low_if"`` to select the band below the local
+oscillator. It appears at negative frequencies in the IQ samples.
+Continuous downsampling still selects frequencies around DC.
+
+For phase-coherent capture, select the rate and filter first,
+then call ``pool.calibrate()``. The SDK can reuse a live Bluetooth sample grid on a
+single board. To establish a new common grid it briefly uses the WiFi path,
+then measures Bluetooth phase and delay at the selected filter setting and
+receiver gains. Depending on the passband and gain, it uses either two
+independently tuned broadband references or four pilot tones.
+A gain edit retains calibration. The physical phase response can still change
+with gain, so calibrate at the intended operating gains for phase measurements.
+
 The Trigger Modes
 -----------------
 
 Set ``trigger`` to an object with a mode name and its settings. This replaces
 all trigger settings, using defaults for fields you leave out. Omit ``trigger``
 to keep the current settings. :meth:`pool.boards[0].iq.get_config()["trigger"] <espargos.board_iq.IQCapability.get_config>` returns the
-full applied configuration, including defaults.
+controller configuration, including defaults. To wait until every selected IQ
+receiver has applied a change, use ``board.iq.set_config_and_wait(settings)``.
+It returns the acknowledged generation, including for quiet triggers. A timeout
+identifies the unconfirmed sensors. Ordinary ``board.iq.set_config(settings)``
+returns when the controller accepts the write. For diagnostics,
+``board.iq.get_rx_status()`` reports the generation and age in milliseconds
+of each sensor's last acknowledgement, indexed by antenna ID. An unreported
+generation is null. The status also includes per-antenna boot IDs.
+Controller and sensor firmware with IQ configuration format 4 bind each timing
+anchor to its sensor's boot ID. Update both firmware images together. If a
+receiver restarts, it resumes free-running capture and needs a new reference
+measurement before it can rejoin the synchronized array.
+
+
+**Downsample** low-pass filters the input and delivers consecutive samples at a lower rate. See :doc:`iq-receive-streaming`
+for the supported sample rates and callback.
 
 **Interval** captures short bursts at regular intervals. Start here for general
 signal inspection. The example above captures four 256-sample chunks every
@@ -66,6 +129,9 @@ signal inspection. The example above captures four 256-sample chunks every
 on each sensor before transfer. Its main application is :doc:`iq-radar`, where
 coherent repetitions improve the visibility of weak reflections while reducing
 data traffic. See :ref:`iq-accumulate` below for its requirements and settings.
+
+**Batched accumulate** captures a sequence of closely spaced accumulated profiles
+on a common grid. See :ref:`iq-batched-accumulate` for the schedule and callback.
 
 **Signal** waits for a signal to cross a threshold, then captures the same
 event across all eight antennas. This is useful for short bursts such as WiFi
@@ -78,8 +144,10 @@ traffic. Use :meth:`add_signal_capture_callback() <espargos.iq_receiver.IQReceiv
    with a shared clock and reference connection. Their captures may therefore
    cover different events or different parts of the same signal.
 
-   Use a single-board :class:`Pool <espargos.pool.Pool>` for Signal capture. For synchronized captures
-   across multiple arrays, use Interval or Accumulate instead.
+   A multi-board :class:`Pool <espargos.pool.Pool>` acknowledges each board's
+   Signal events independently, including when consuming raw chunks. Use a
+   single-board pool for the complete-event callback. For synchronized captures
+   across boards, use Interval or Accumulate.
 
 For example:
 
@@ -113,6 +181,10 @@ can weaken or blur a signal instead of improving it. Radar with a shared TX/RX
 clock is the main use case. Unrelated transmissions generally do not meet
 these conditions.
 
+After moving sensors from another mode into IQ reception, call
+``pool.calibrate()`` before collecting array averages. A sensor that has not
+joined the sample grid can be present on the board but absent from the averages.
+
 Choose ``vector_chunks`` so that ``vector_chunks * 256`` received samples cover
 one waveform repetition, or an integer multiple of it. ``interval_chunks`` sets
 the output interval in units of 256 received samples. For example::
@@ -131,12 +203,42 @@ delivers :class:`IQAccumCluster <espargos.iq_accum_cluster.IQAccumCluster>` obje
 :attr:`iq <espargos.iq_accum_cluster.IQAccumCluster.iq>` contains the averages.
 By default, a callback receives a window only when all active receivers have
 accumulated matching source chunks. This keeps their measurements comparable
-when packets are lost or acquisition falls behind.
+when packets are lost or acquisition falls behind. At high input rates the
+firmware selects a common stride between repetitions so all sensors can drain
+their partial sums. Each packet reports the nominal and actual count per lane
+and a hash of the source chunks used.
 
 Longer averaging reduces uncorrelated noise, but also reduces the output rate
 and can suppress signals whose phase changes during the window, including
 reflections from moving targets. Choose the interval for the motion you need
 to observe. Use Interval mode when you need individual, unaveraged captures.
+
+.. _iq-batched-accumulate:
+
+Batched accumulation
+--------------------
+
+Use short profiles to observe changes between repetitions, with a gap between
+batches for readout. For example::
+
+   receiver.apply_config({"trigger": {
+       "mode": "batched_accumulate",
+       "profile_length_chunks": 4,
+       "profile_period_chunks": 24,
+       "profiles_per_batch": 256,
+       "batch_period_chunks": 24000,
+   }})
+   receiver.add_accumulation_callback(handle_average)
+
+This captures 256 profiles spaced 24 source chunks apart in each batch. Each
+callback delivers one profile of 1024 averaged complex samples per antenna.
+Set the batch period to zero for automatic scheduling. With an explicit period,
+divide the profile's ``source_chunk_start`` by the batch period using integer
+division to identify its batch on the current chunk grid. Check source indices
+for missing profiles before processing a batch. The fraction of input chunks
+represented for each antenna is available as ``profile.input_coverage``. It is
+the sum of its section counts divided by the profile period, counting missing
+sections as zero. This excludes inter-batch gaps.
 
 Signal Analyzer Demo
 --------------------

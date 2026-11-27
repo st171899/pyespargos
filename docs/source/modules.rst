@@ -1,6 +1,11 @@
 API Reference
 =============
 
+.. warning::
+
+   Bluetooth, IQ transmit streaming and continuous IQ receive streaming are experimental and under development.
+   The associated demos are unstable, and the API will change without notice.
+
 *The API is unstable at this early stage of development.*
 
 espargos.board
@@ -246,6 +251,18 @@ espargos.iq_transmitter
    Signal assignments for this transmitter. Add, edit or remove contributions
    to the selected antennas' replay buffers.
 
+espargos.iq_stream
+-------------------
+
+.. autoclass:: espargos.iq_stream.IQStream
+   :members: write, write_packet, start, finish, wait, status, close
+
+espargos.stream_sources
+-----------------------
+
+.. automodule:: espargos.stream_sources
+   :members: Stream, SingleCarrier, GFSK, SSBEncoder, psk31_symbols, ble_le1m_packet, ble_le2m_packet
+
 espargos.iq_packet
 ------------------
 
@@ -348,3 +365,78 @@ espargos.reference_monitor
    :members:
    :undoc-members:
    :show-inheritance:
+
+espargos.board_ble
+------------------
+
+.. automodule:: espargos.board_ble
+   :members:
+   :show-inheritance:
+
+espargos.ble_packet
+-------------------
+
+.. automodule:: espargos.ble_packet
+   :members:
+   :show-inheritance:
+
+espargos.ble_cluster
+--------------------
+
+.. automodule:: espargos.ble_cluster
+   :members:
+   :show-inheritance:
+
+espargos.ble_backlog
+-----------------------
+
+.. automodule:: espargos.ble_backlog
+   :members:
+   :undoc-members:
+
+espargos.ble_receiver
+---------------------
+
+.. automodule:: espargos.ble_receiver
+   :members:
+   :show-inheritance:
+
+espargos.ble_processing
+-----------------------
+
+.. automodule:: espargos.ble_processing
+   :members:
+   :show-inheritance:
+
+espargos.ble_calibration
+------------------------
+
+.. automodule:: espargos.ble_calibration
+   :members:
+   :show-inheritance:
+
+espargos.ble_phase_history module
+------------------------------------
+
+.. automodule:: espargos.ble_phase_history
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+espargos.ble_beamforming
+------------------------
+
+.. automodule:: espargos.ble_beamforming
+   :members:
+
+espargos.receiver_buffer
+------------------------
+
+.. automodule:: espargos.receiver_buffer
+   :members:
+
+espargos.configuration
+----------------------
+
+.. automodule:: espargos.configuration
+   :members:

@@ -16,6 +16,7 @@ import numpy as np
 import PyQt6.QtCore
 
 from demos.custom.common.application import ESPARGOSApplication
+from demos.custom.common.radar_trigger import demo_iq_config, set_iq_config
 
 from espargos import Pool, iq_tone
 from espargos.iq_cluster import CHUNK_SAMPLES
@@ -125,7 +126,7 @@ class IQController(PyQt6.QtCore.QObject):
         if self._reference_busy:
             return
         try:
-            config = json.loads(config_json)
+            config = demo_iq_config(json.loads(config_json))
             if self._config_operation is not None:
                 self._config_operation(config)
             else:
@@ -142,7 +143,17 @@ class IQController(PyQt6.QtCore.QObject):
                     radio["output"] = ("isolation", "reference", "antenna_r", "antenna_l")[capture.pop("rf_switch")]
                 if radio:
                     self.pool.configure(**radio)
-                if capture:
+                trigger = capture.get("trigger", {})
+                if trigger.get("mode") == "radar":
+                    capture.pop("trigger")
+                    if capture:
+                        self.receiver.apply_config(capture)
+                    errors = self.receiver._fanout(lambda board: set_iq_config(board, {"trigger": trigger}))
+                    failures = [f"{board.host}: {error}" for board, error in zip(self.receiver.boards, errors)
+                                if error is not None]
+                    if failures:
+                        raise RuntimeError("set_iq_control failed on " + "; ".join(failures))
+                elif capture:
                     self.receiver.apply_config(capture)
             self._check_calibration_config(config)
             self._correction_cache.clear()
@@ -153,7 +164,7 @@ class IQController(PyQt6.QtCore.QObject):
     @PyQt6.QtCore.pyqtSlot(result=str)
     def get_config_json(self):
         try:
-            config = self.receiver.get_config()
+            config = demo_iq_config(self.receiver.get_config())
             self._check_calibration_config(config)
             self.configChanged.emit(config)
             return json.dumps(config)

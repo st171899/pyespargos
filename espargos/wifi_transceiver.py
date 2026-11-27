@@ -6,6 +6,7 @@ Groups per-sensor CSI into packet clusters and matches them with TX reports.
 """
 
 from typing import Callable
+from contextlib import ExitStack
 import numpy as np
 import time
 
@@ -149,6 +150,13 @@ class WiFiTransceiver(ClusterAssembler):
         from .csi_scoped_calibration import states
 
         return states(self)
+
+    def modes_changed(self, board_index, before, after):
+        from .calibration import Antenna
+
+        changed = [Antenna(self.boards[board_index].host, a) for a, (old, new) in enumerate(zip(before, after)) if old != new and "wifi" in (old, new)]
+        if changed:
+            self.invalidate_calibration(antennas=changed)
 
     def invalidate_calibration(self, *, antennas=None):
         """Invalidate all WiFi corrections, or only the specified antennas."""
@@ -336,20 +344,34 @@ class WiFiTransceiver(ClusterAssembler):
             "WiFi channel overrides",
         )
 
-    def set_wifi_channel_overrides(self, settings: dict):
+    def set_wifi_channel_overrides(self, settings: dict, *, board_index=None, antennas=None):
         """
         Set per-sensor WiFi channel overrides on all boards in this pool and sanity-check that all boards end up with the same settings.
 
         This is forwarded to :meth:`pyespargos.board_wifi_rx.WiFiRxCapability.set_channel_overrides` for each board.
         For the expected JSON/dict format, refer to that method's documentation.
 
+        ``board_index`` optionally scopes the write to one board. ``antennas``
+        identifies the hardware IDs changed by a prepared per-sensor update.
+        Other entries in settings must retain their previous channel values.
+        Calibration is invalidated even when a write loses its reply.
+
         :param settings: Per-sensor WiFi channel override settings dict to apply to all boards.
         :raises EspargosUnexpectedResponseError: If any board returns an unexpected response.
         """
-        for b in self.boards:
-            b.wifi_rx.set_channel_overrides(settings)
-        _ = self.get_wifi_channel_overrides()
-        self._invalidate_association_timebase("per-sensor Wi-Fi channels changed")
+        from .calibration import Antenna
+
+        indices = range(len(self.boards)) if board_index is None else [board_index]
+        ids = tuple(range(8) if antennas is None else antennas)
+        if any(type(a) is not int or not 0 <= a < 8 for a in ids):
+            raise ValueError("Use hardware antenna IDs 0–7")
+        for bi in indices:
+            try:
+                self.boards[bi].wifi_rx.set_channel_overrides(settings)
+            finally:
+                self.invalidate_calibration(antennas=[Antenna(self.boards[bi].host, a) for a in ids])
+        if board_index is None:
+            _ = self.get_wifi_channel_overrides()
 
     def get_tx_configs(self) -> list[dict]:
         """
@@ -675,18 +697,27 @@ class WiFiTransceiver(ClusterAssembler):
         try:
             self.clear_mac_filter()
 
-            # Enable calibration mode
-            self._logger.info("Starting calibration")
-            self.set_rf_switch(sensor.RFSwitchState.SENSOR_RFSWITCH_REFERENCE)
+            with ExitStack() as restore:
+                from .controller_reference import prepare_local_wifi_references, prepare_packet_reference
 
-            # Run calibration for specified duration
-            start = time.monotonic()
-            while time.monotonic() - start < duration:
-                if run_in_thread:
-                    remaining = max(0.0, duration - (time.monotonic() - start))
-                    self._run(timeout=min(0.05, remaining))
+                if self._owner.reference_controller is not None:
+
+                    config = self.boards[0].wifi_rx.get_config()
+                    prepare_packet_reference(restore, self._owner.reference_controller, "wifi", config["channel-primary"], config["channel-secondary"])
                 else:
-                    time.sleep(0.01)
+                    prepare_local_wifi_references(restore, self.boards + self._reference_generator_boards)
+                # Enable calibration mode
+                self._logger.info("Starting calibration")
+                self.set_rf_switch(sensor.RFSwitchState.SENSOR_RFSWITCH_REFERENCE)
+
+                # Run calibration for specified duration
+                start = time.monotonic()
+                while time.monotonic() - start < duration:
+                    if run_in_thread:
+                        remaining = max(0.0, duration - (time.monotonic() - start))
+                        self._run(timeout=min(0.05, remaining))
+                    else:
+                        time.sleep(0.01)
         finally:
             # Disable calibration mode
             self._logger.info("Finished calibration")

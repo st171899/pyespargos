@@ -2,7 +2,7 @@
 combined-array:
   boards:
     myspargel:
-      host: 10.42.0.35
+      host: 10.42.0.80
       cable:
         length: 2.0
         velocity_factor: 0.76

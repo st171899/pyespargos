@@ -14,14 +14,26 @@ Multiple arrays can be combined into one larger phase-coherent aperture.
 With *pyespargos*, you can use ESPARGOS to
 
 * **measure WiFi channels**: ESPARGOS passively extracts channel state information (CSI) from received 802.11g/n/ax packets in real time, phase-coherent across all antennas and arrays. Supported formats are L-LTF, HT-LTF (20 and 40 MHz) and HE-LTF.
+* **receive Bluetooth LE**: discover advertisers, record packet IQ and estimate arrival direction from the same packet received across several antennas. See [BLE reception](docs/ble-reception.rst).
 * **capture raw I/Q samples**: ESPARGOS can record synchronized complex baseband samples from all antennas, bypassing WiFi decoding (see [ESP-SDR](https://espargos.net/espsdr/)). This is useful for non-WiFi signals and radar-like measurements.
-* **transmit** (requires transmit authorization): sensors can send WiFi packets on a schedule, or replay arbitrary I/Q waveforms with beam steering across the array.
+* **transmit** (requires transmit authorization): send WiFi packets on a schedule, replay stored IQ waveforms, or feed live samples and digital symbols into a beam. See [IQ Transmit Streaming](docs/iq-transmit-streaming.rst).
 
 The library handles device communication, clustering of measurements across sensors and boards, and phase/timing calibration, and provides array-processing utilities such as angle-of-arrival estimation.
 It also ships with a collection of demo applications, listed below.
 Full documentation, including runnable examples and the API reference, is available at [espargos.net/docs](https://espargos.net/docs/).
 
 <p align="center"><a href="https://espargos.net/espargos-one/"><img src="img/espargos-one-banner.svg" width="900" alt="ESPARGOS One: Digital Phased Array for 2.4 GHz"></a></p>
+
+## Release 0.2.0
+
+This release adds Bluetooth LE packet capture, WiFi IQ reception, continuous IQ
+receive streaming and IQ transmit streaming. These features are experimental
+and under development. Their demos are unstable and their APIs will change
+without notice.
+
+For these features, use the following ESPARGOS One firmware revisions together:
+[controller-firmware `0770317`](https://github.com/ESPARGOS/controller-firmware/commit/0770317359a175c21b9fca6eaaa17dae3db6d90f)
+and [sensor-firmware `fd96575`](https://github.com/ESPARGOS/sensor-firmware/commit/fd965752c99a1f442af3e00e764ad202cd46d179).
 
 ## Installation
 
@@ -42,23 +54,23 @@ Most Linux distributions ship with Python pre-installed. Verify by running:
 python3 --version
 ```
 
-If Python is not installed or the version is too old, install it using your package manager:
+Install Python and the build tools for the native packet decoder using your package manager:
 
 ```bash
 # Debian / Ubuntu / Raspberry Pi OS (Raspbian)
-sudo apt update && sudo apt install python3 python3-venv python3-pip
+sudo apt update && sudo apt install python3 python3-venv python3-pip python3-dev build-essential
 
 # Fedora
-sudo dnf install python3 python3-pip
+sudo dnf install python3 python3-pip python3-devel gcc
 
 # Arch Linux
-sudo pacman -S python python-pip
+sudo pacman -S python python-pip base-devel
 ```
 
 #### 2. Clone the repository
 
 ```bash
-git clone https://github.com/ESPARGOS/pyespargos.git
+git clone --recurse-submodules https://github.com/ESPARGOS/pyespargos.git
 ```
 
 #### 3. Create and activate a virtual environment
@@ -82,8 +94,10 @@ pip install -e .
 If you want to run the demo applications:
 
 ```bash
-pip install pyqt6 pyqt6-charts pyyaml matplotlib
+pip install -e ".[demos]"
 ```
+
+The [3D radiation pattern demo](demos/wifi/radiation-pattern-3d/README.md) also uses Qt Quick 3D and its Assimp asset importer to load the antenna model. The demo README lists the packages for system Qt installations.
 
 Demos such as `camera` and `azimuth-delay` use shaders, which are shipped in pre-compiled form (`.qsb` files) in this repository, so normally no additional steps are required. Only if these demos do not work should you re-compile the shaders yourself using the `compile_shader.sh` scripts, which requires the Qt Shader Baker (`qsb`):
 
@@ -121,12 +135,12 @@ If you don't have Python installed yet:
 python --version
 ```
 
-> **Tip:** You can also install Python from the Microsoft Store by searching for "Python".
+The native packet decoder requires Microsoft C++ Build Tools. In the Visual Studio Installer, select **Desktop development with C++**.
 
 #### 2. Clone the repository
 
 ```cmd
-git clone https://github.com/ESPARGOS/pyespargos.git
+git clone --recurse-submodules https://github.com/ESPARGOS/pyespargos.git
 ```
 
 #### 3. Create and activate a virtual environment
@@ -152,8 +166,10 @@ pip install -e .
 If you want to run the demo applications:
 
 ```cmd
-pip install pyqt6 pyqt6-charts pyyaml matplotlib
+pip install -e ".[demos]"
 ```
+
+The [3D radiation pattern demo](demos/wifi/radiation-pattern-3d/README.md) also uses Qt Quick 3D and its Assimp asset importer to load the antenna model. The demo README lists the packages for system Qt installations.
 
 Demos such as `camera` and `azimuth-delay` use shaders, which are shipped in pre-compiled form (`.qsb` files) in this repository, so normally no additional steps are required. Only if these demos do not work should you re-compile the shaders yourself using the `.bat` scripts, which requires Qt 6 so that `qsb.exe` (Qt Shader Baker) is available. The simplest option is to use the Qt Online Installer and install a desktop Qt 6 kit.
 
@@ -176,6 +192,9 @@ The recommended way to install Python on macOS is via [Homebrew](https://brew.sh
 # Install Homebrew (if not already installed)
 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
 
+# Install the command-line compiler tools for the native packet decoder
+xcode-select --install
+
 # Install Python
 brew install python
 ```
@@ -193,7 +212,7 @@ python3 --version
 #### 2. Clone the repository
 
 ```bash
-git clone https://github.com/ESPARGOS/pyespargos.git
+git clone --recurse-submodules https://github.com/ESPARGOS/pyespargos.git
 ```
 
 #### 3. Create and activate a virtual environment
@@ -217,8 +236,10 @@ pip install -e .
 If you want to run the demo applications:
 
 ```bash
-pip install pyqt6 pyqt6-charts pyyaml matplotlib
+pip install -e ".[demos]"
 ```
+
+The [3D radiation pattern demo](demos/wifi/radiation-pattern-3d/README.md) also uses Qt Quick 3D and its Assimp asset importer to load the antenna model. The demo README lists the packages for system Qt installations.
 
 Demos such as `camera` and `azimuth-delay` use shaders, which are shipped in pre-compiled form (`.qsb` files) in this repository, so normally no additional steps are required. Only if these demos do not work should you re-compile the shaders yourself using the `compile_shader.sh` scripts, which requires the Qt Shader Baker (`qsb`). One option is:
 
@@ -256,15 +277,17 @@ qsb --version
 </table>
 
 *pyespargos* comes with a selection of demo applications for testing ESPARGOS.
-Receive demos are built on a common application framework (`demos/common`) that provides:
-* A consistent command-line interface and YAML configuration support
-* A graphical pool management drawer for connecting to ESPARGOS devices
-* Selectable preamble formats (L-LTF, HT20, HT40)
-* Configurable CSI backlog settings
+The demos are organized by radio mode. Each application selects the controller
+profile and sensor roles it needs at startup.
 
-Demos are grouped by signal type: [`demos/wifi`](demos/wifi) for WiFi/CSI and
-[`demos/iq`](demos/iq) for raw IQ reception and transmission. Shared components
-are in `demos/common`. Use [`demos/custom`](demos/custom) for local experiments.
+* [WiFi](demos/wifi) measures CSI from the modem.
+* [WiFi IQ](demos/wifi_iq) estimates CSI from captured WiFi packet waveforms.
+* [Bluetooth](demos/ble) uses BLE packet IQ.
+* [IQ](demos/iq) supports raw sampling, transmission, and mixed TX/RX arrays.
+
+The demos share Qt controls, configuration and pool management in `demos/common`.
+See the [application framework guide](docs/application-framework.rst) when adding
+a demo. Use [demos/custom](demos/custom) for local experiments.
 
 Most demos support both single ESPARGOS arrays and combined multi-board setups via command-line arguments or YAML configuration files.
 

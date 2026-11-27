@@ -1,10 +1,9 @@
 """Shared TX command acknowledgement helpers."""
 
 import json
-import struct
 import threading
 import time
-import zlib
+from . import iq_stream_protocol, sensor_status
 from .board import EspargosHTTPStatusError
 
 
@@ -18,27 +17,26 @@ class _SensorTXError(RuntimeError):
         super().__init__(f"{board.host}, sensor {antenna}: waveform error {code}")
 
 
+def estimated_playback_sample(sensor):
+    """Project the last sensor clock reading to the time of the controller reply."""
+    age_ms = sensor["sample_age_ms"]
+    if age_ms > 2000:
+        raise RuntimeError("Sensor playback clock is stale")
+    return sensor["sample_position"] + age_ms * sensor["applied_sample_rate_hz"] // 1000
+
+
 def _rpc(board, path, payload=None):
-    # A busy controller can briefly lack memory to encode its JSON response.
-    # Reads and absolute settings can be repeated; scheduled waveform commands
-    # are deliberately left to _waveform's stricter retry rules.
-    retryable = payload is None or path in ("set_iq_tx", "set_iq_monitor")
-    for attempt in range(5):
-        try:
-            if payload is None:
-                return board.control.get_json(path)
-            result = board.control.post_json(path, payload)
-            return None if result == "ok" else json.loads(result)
-        except EspargosHTTPStatusError as error:
-            if path == "set_iq_tx" and error.status == 503 and error.body in ("not enough memory for JSON response", "not enough memory for TX status"):
-                # The controller has already applied this write. Retry reads only.
-                return _rpc(board, "get_iq_tx")
-            if retryable and error.status == 503 and attempt < 4:
-                time.sleep(0.1 * 2**attempt)
-                continue
-            if payload is not None:
-                error.add_note(f"{board.host}: {path} payload={json.dumps(payload, sort_keys=True)}")
-            raise
+    if payload is None:
+        return board.control.get_json(path)
+    try:
+        result = board.control.post_json(path, payload)
+    except EspargosHTTPStatusError as error:
+        # These errors occur while serializing status, after set_iq_tx has
+        # applied the settings. Read status again without repeating the write.
+        if path == "set_iq_tx" and error.status == 503 and error.body in ("not enough memory for JSON response", "not enough memory for TX status"):
+            return board.control.get_json("get_iq_tx")
+        raise
+    return None if result == "ok" else json.loads(result)
 
 
 def _wait(board, predicate, timeout):
@@ -83,86 +81,124 @@ class TXStatus:
 
     def __init__(self, boards):
         self.changed = threading.Condition()
+        self.clock = sensor_status.ReportClock()
+        self.stream_clock = sensor_status.ReportClock()
         self.status = {b: [None] * 8 for b in boards}
+        self.streams = {}
+        self.queues = {}
         self.subscriptions = []
+        report_types = (sensor_status.MAGIC, iq_stream_protocol.TXSTREAM_STATUS)
         try:
-            for b in boards:
-                self.subscriptions.append((b, b.subscribe_sensor_messages(0xA3F1720B, lambda m, b=b: self.receive_status(b, m))))
+            for board in boards:
+                subscription = board.subscribe_sensor_messages(report_types, lambda message, b=board: self.receive_status(b, message))
+                self.subscriptions.append((board, subscription))
         except Exception:
             self.close()
             raise
 
     def receive_status(self, board, message):
-        data = message.payload
-        offset, state = 4, None
-        while offset + 3 <= len(data):
-            tag, size = struct.unpack_from("<BH", data, offset)
-            start = offset
-            offset += 3
-            if offset + size > len(data):
-                return
-            if tag == 6 and size in (100, 108):
-                v = struct.unpack_from("<9I3f" + str((size - 48) // 4) + "I", data, offset)
-                if v[13] > 2:
-                    return
-                state = dict(
-                    zip(
-                        (
-                            "generation",
-                            "samples",
-                            "crc32",
-                            "error",
-                            "enabled",
-                            "clipped_samples",
-                            "update_us",
-                            "boot_id",
-                            "sequence",
-                            "phase_deg",
-                            "delay_samples",
-                            "applied_amplitude",
-                        ),
-                        v[:12],
-                    )
-                )
-                state.update(applied_mode=("wifi", "iq_rx", "iq_tx")[v[13]], epoch=v[15], origin_ns=(v[25] | v[26] << 32) if size == 108 else 0)
-            if tag == 255:
-                if size != 4 or offset + size != len(data) or zlib.crc32(data[:start]) != struct.unpack_from("<I", data, offset)[0]:
-                    return
-                if state is not None:
-                    with self.changed:
-                        old = self.status[board][message.antenna_id]
-                        if old and old["boot_id"] == state["boot_id"] and (state["sequence"] - old["sequence"]) % (1 << 32) >= (1 << 31):
-                            return
-                        self.status[board][message.antenna_id] = state
+        if int.from_bytes(message.payload[:4], "little") == iq_stream_protocol.TXSTREAM_STATUS:
+            report = iq_stream_protocol.decode_status(message)
+            if report is not None:
+                key = (board, report.antenna)
+                with self.changed:
+                    if self.stream_clock.accept(key, report):
+                        self.streams[key] = (time.monotonic(), report.state)
                         self.changed.notify_all()
+            return
+        report = sensor_status.decode(message)
+        if report is None:
+            return
+        a = report.antenna
+        key = (board, a)
+        with self.changed:
+            last_report = self.clock.latest.get(key)
+            if not self.clock.accept(key, report):
                 return
-            offset += size
+            rebooted = last_report is not None and last_report.boot_id != report.boot_id
+            previous = self.status[board][a]
+            if rebooted:
+                self.queues.pop(key, None)
+                self.status[board][a] = previous = None
+            mode = sensor_status.mode_name(report.mode) if report.mode is not None else None
+            if mode is not None and mode != "iq_tx":
+                self.queues.pop(key, None)
 
-    def wait(self, board, predicate, timeout):
+            previous_stream = self.stream_clock.latest.get(key)
+            stream_rebooted = previous_stream is not None and previous_stream.boot_id != report.boot_id
+            if (report.stream_session is not None or stream_rebooted) and self.stream_clock.accept(key, report):
+                if previous_stream is None or previous_stream.boot_id != report.boot_id or previous_stream.stream_session != report.stream_session:
+                    self.streams.pop(key, None)
+                    if report.stream_session == 0:
+                        self.streams[key] = (time.monotonic(), dict(session=0, state="closed", error=0, antid=a, boot_id=report.boot_id, available=True))
+
+            playback = sensor_status.playback_state(report)
+            queue = sensor_status.steering_state(report)
+            if queue and mode in (None, "iq_tx"):
+                cached = self.queues.get(key)
+                self.queues[key] = (report.boot_id, {**(cached[1] if cached else {}), **queue})
+            mode_changed = mode is not None and (previous or {}).get("applied_mode") != mode
+            if playback or queue or mode_changed:
+                state = dict(previous or {}, boot_id=report.boot_id, report_sequence=report.sequence)
+                if mode_changed:
+                    for field in tuple(state):
+                        if field.startswith("steer_"):
+                            del state[field]
+                    state["applied_mode"] = mode
+                    if mode != "iq_tx":
+                        state.update(enabled=False, sync_seq=0)
+                        for field in ("generation", "error", "samples"):
+                            state.setdefault(field, 0)
+                state.update(playback)
+                if key in self.queues:
+                    state.update(self.queues[key][1])
+                self.status[board][a] = state
+            self.changed.notify_all()
+
+    def wait(self, board, predicate, timeout, *, antennas=()):
         """Prefer streamed acknowledgements, recover dropped UDP status via HTTP.
+
+        For a long wait, pass the antennas being watched. As long as each of
+        them keeps reporting, the stream is sufficient to track progress.
 
         Never hold the collector lock during a control request: stream reception
         must remain able to make progress while that request is in flight.
         """
         deadline = time.monotonic() + timeout
         next_poll = min(deadline, time.monotonic() + 0.25)
-        state = None
+        previous = [None] * 8
+        fallback = [None] * 8
         while True:
             with self.changed:
-                sensors = self.status[board]
-                if all(s is not None for s in sensors):
-                    state = {"sensors": list(sensors)}
-                    if predicate(state):
-                        return state
-                left = next_poll - time.monotonic()
+                live = self.status[board]
+                sensors = [s if s is not None else old for s, old in zip(live, fallback)]
+                complete = all(s is not None for s in sensors)
+                if complete:
+                    state = {"sensors": sensors}
+                    try:
+                        if predicate(state):
+                            return state
+                    except KeyError:
+                        # A newly attached client may have only a position or queue update.
+                        complete = False
+                now = time.monotonic()
+                left = next_poll - now
                 if left > 0:
                     # Each sensor wakes us separately. Keep collecting streamed
                     # acknowledgements instead of fetching a full JSON status
                     # after every partial update (which strains controller RAM).
                     self.changed.wait(left)
                     continue
+                # Check outside the lock over HTTP only when a watched sensor
+                # goes quiet. Always make one final read at the timeout.
+                fresh = antennas and all(live[a] is not previous[a] for a in antennas)
+                previous = list(live)
+                if complete and fresh and now < deadline:
+                    next_poll = min(deadline, now + 0.25)
+                    continue
             # A missing stream packet does not mean the sensor rejected a command.
             state = _rpc(board, "get_iq_tx")
+            fallback = state["sensors"]
             if predicate(state):
                 return state
             if time.monotonic() >= deadline:

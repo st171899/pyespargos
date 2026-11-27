@@ -54,7 +54,7 @@ def calibrate_receivers(pool, center, timeout=10.0, rx_gain=None, cable_lengths=
     try:
         states = iq_reference._map(lambda b: _rpc(b, "get_iq_tx"), boards)
         iq_reference._map(lambda b: _rpc(b, "set_iq_tx", {"muted": True}), [boards[bi] for bi in scope.active])
-        external = boards[0].wifi_rx.get_config()["calib-source"] != 0
+        external = pool.master_board.wifi_rx.get_config()["calib-source"] != 0
         gain = rx_gain if rx_gain is not None else (iq_reference.REFERENCE_EXTERNAL_RX_GAIN if external else iq_reference.REFERENCE_RX_GAIN)
 
         def prepare(pair):
@@ -71,7 +71,7 @@ def calibrate_receivers(pool, center, timeout=10.0, rx_gain=None, cable_lengths=
                 )
 
         iq_reference._map(prepare, enumerate(boards))
-        boards[0].iq.set_reference("iq", center, iq_reference.REFERENCE_BACKOFF)
+        pool.master_board.iq.set_reference("iq", center, iq_reference.REFERENCE_BACKOFF)
         pool.clear_chunks()
         training = iq_reference.collect(pool, count=32, timeout=timeout, mask=mask)
         ref = int(np.flatnonzero(mask)[0])
@@ -90,7 +90,7 @@ def calibrate_receivers(pool, center, timeout=10.0, rx_gain=None, cable_lengths=
         # Accumulation emits no ordinary chunks; Signal may never fire.
         # Trigger-only changes do not restart the RX sample engines.
         iq_reference._map(lambda pair: restore(pair, trigger=False), enumerate(boards))
-        boards[0].iq.set_reference()
+        pool.master_board.iq.set_reference()
         pool.clear_chunks()
         epoch, grid = iq_reference.collect_origins(pool, mask=mask, timeout=timeout)
 
@@ -133,7 +133,7 @@ def calibrate_receivers(pool, center, timeout=10.0, rx_gain=None, cable_lengths=
         try:
             if not restored:
                 iq_reference._map(restore, enumerate(boards))
-            boards[0].iq.set_reference()
+            pool.master_board.iq.set_reference()
             if success:
                 iq_reference._map(lambda pair: _rpc(pair[1], "set_iq_tx", {"muted": states[pair[0]]["muted"]}), [(bi, boards[bi]) for bi in scope.active])
         except Exception:

@@ -1,0 +1,73 @@
+# The cabled master supplies reference signals over a control-only connection.
+# Set the radar TX/RX roles in the analyzer. Cable lengths describe the reference paths.
+# Fifth uses the 2 m value from its previous configuration. Update it if rewired.
+combined-array:
+  boards:
+    myspargel:
+      host: 10.42.0.35
+      reference-only: true
+    second:
+      host: 10.42.0.204
+      cable:
+        length: 4.0
+        velocity_factor: 0.76
+    third:
+      host: 10.42.0.203
+      cable:
+        length: 4.0
+        velocity_factor: 0.76
+    fourth:
+      host: 10.42.0.55
+      cable:
+        length: 4.0
+        velocity_factor: 0.76
+    fifth:
+      host: 10.42.0.80
+      cable:
+        length: 4.0
+        velocity_factor: 0.76
+  reference-master: myspargel
+  primary-group: array6x4
+  groups:
+    single:
+      boards:
+      - fifth
+      array:
+      - - fifth.0.0
+        - fifth.0.1
+        - fifth.0.2
+        - fifth.0.3
+      - - fifth.1.0
+        - fifth.1.1
+        - fifth.1.2
+        - fifth.1.3
+    array6x4:
+      boards:
+      - second
+      - third
+      - fourth
+      array:
+      - - second.1.0
+        - second.0.0
+        - third.1.0
+        - third.0.0
+        - fourth.1.0
+        - fourth.0.0
+      - - second.1.1
+        - second.0.1
+        - third.1.1
+        - third.0.1
+        - fourth.1.1
+        - fourth.0.1
+      - - second.1.2
+        - second.0.2
+        - third.1.2
+        - third.0.2
+        - fourth.1.2
+        - fourth.0.2
+      - - second.1.3
+        - second.0.3
+        - third.1.3
+        - third.0.3
+        - fourth.1.3
+        - fourth.0.3

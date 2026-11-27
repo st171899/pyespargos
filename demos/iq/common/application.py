@@ -19,10 +19,10 @@ from demos.common.application import ESPARGOSApplication
 
 from espargos import Pool, iq_tone
 from espargos.iq_cluster import CHUNK_SAMPLES
-from espargos.iq_packet import DECIM_TO_FS
+from espargos.iq_rx_stream import receive_sample_rate
 from espargos.iq_receiver import IQReceiver, iq_receiver_config
 
-__all__ = ["ESPARGOSIQApplication", "IQController"]
+__all__ = ["ESPARGOSIQApplication", "IQCaptureApplication", "IQController"]
 
 
 class IQController(PyQt6.QtCore.QObject):
@@ -37,6 +37,9 @@ class IQController(PyQt6.QtCore.QObject):
     # Tone state changed OUTSIDE the GUI tone controls (sync/calibration
     # disable the tone); GUI reloads its switch/fields from the controller.
     configChanged = PyQt6.QtCore.pyqtSignal(object)
+    configApplied = PyQt6.QtCore.pyqtSignal(dict)
+    configSnapshot = PyQt6.QtCore.pyqtSignal(str)
+    configFailed = PyQt6.QtCore.pyqtSignal(str)
     toneChanged = PyQt6.QtCore.pyqtSignal()
     calibrationChanged = PyQt6.QtCore.pyqtSignal()
     gainPhaseCompensationChanged = PyQt6.QtCore.pyqtSignal()
@@ -48,15 +51,13 @@ class IQController(PyQt6.QtCore.QObject):
         pool: Pool,
         logger=None,
         parent=None,
-        sync_operation=None,
-        config_operation=None,
+        *,
+        capture_config=None,
     ):
         super().__init__(parent)
         self.pool = pool
         self.receiver = pool.iq
-        self._sync_operation = sync_operation
-        self._config_operation = config_operation
-        self.calibration_guard = None
+        self._desired_capture = None if capture_config is None else dict(capture_config)
         self.logger = logger if logger is not None else logging.getLogger("pyespargos.iq_application")
         # GUI toggle: apply the fine calibration to displayed data
         self.apply_calibration = False
@@ -69,12 +70,28 @@ class IQController(PyQt6.QtCore.QObject):
         self._tone_busy = False
         self._reference_busy = False
         self._sync_needed = True
+        self._calibration_error = ""
+        self._config_state_lock = threading.Lock()
+        self._config_pending = None
+        self._config_worker = None
+        self._reading_config = False
+        self._io_workers = []
+        self._closing = False
+        self.receiver.add_stream_callback(self._observe_capture)
         self.receiver.add_callback(self._observe_capture)
         self.receiver.add_accumulation_callback(self._observe_capture)
+
+    @PyQt6.QtCore.pyqtProperty(int, constant=True)
+    def boardCount(self):
+        return len(self.pool.boards)
 
     @PyQt6.QtCore.pyqtProperty(bool, notify=referenceBusyChanged)
     def referenceBusy(self):
         return self._reference_busy
+
+    @PyQt6.QtCore.pyqtProperty(str, notify=calibrationChanged)
+    def calibrationError(self):
+        return self._calibration_error
 
     @PyQt6.QtCore.pyqtProperty(bool, notify=syncNeededChanged)
     def syncNeeded(self):
@@ -86,22 +103,25 @@ class IQController(PyQt6.QtCore.QObject):
             self.syncNeededChanged.emit()
 
     def _observe_capture(self, capture):
-        if not self._reference_busy:
-            valid = self.receiver.calibration_applies_to(capture)
-            if self.calibration_guard is not None:
-                valid = valid and self.calibration_guard()
-            self._set_sync_needed(not valid)
+        if not self._reference_busy and not self.receiver.calibration_applies_to(capture):
+            self._set_sync_needed(True)
 
     def _check_calibration_config(self, config):
         center = self.receiver.calibration_center_frequency
         rate = self.receiver.calibration_sample_rate
         frequencies = [r.get("rf_freq_hz", center) for r in config.get("receivers", [])]
         frequencies.append(config.get("rf_freq_hz", center))
-        if self.receiver.calibration is None or any(f != center for f in frequencies) or DECIM_TO_FS.get(config.get("adc_decimation"), rate) != rate:
+        capture_rate = rate
+        if config.get("trigger", {}).get("mode") == "downsample" or "adc_decimation" in config:
+            capture_rate = receive_sample_rate(config)
+        elif "bluetooth_sample_rate_hz" in config:
+            capture_rate = config["bluetooth_sample_rate_hz"]
+        calibration = self.receiver.calibration
+        if calibration is None or not np.all(np.isfinite(calibration.phase_offsets)) or any(f != center for f in frequencies) or capture_rate != rate:
             self._set_sync_needed(True)
 
     def _begin_reference(self):
-        if self._reference_busy:
+        if self._reference_busy or self._closing:
             return False
         self._reference_busy = True
         self._set_sync_needed(True)
@@ -112,6 +132,8 @@ class IQController(PyQt6.QtCore.QObject):
 
     def _end_reference(self, succeeded):
         self._correction_cache = {}
+        if succeeded:
+            self._calibration_error = ""
         self._set_sync_needed(not succeeded)
         self._reference_busy = False
         self.calibrationChanged.emit()
@@ -121,45 +143,112 @@ class IQController(PyQt6.QtCore.QObject):
     # ---- capture configuration ----
 
     @PyQt6.QtCore.pyqtSlot(str)
+    def queue_config_json(self, config_json):
+        """Coalesce interactive receiver edits without blocking video or QML."""
+        try:
+            config = json.loads(config_json)
+            if not isinstance(config, dict):
+                raise ValueError("Receiver configuration must be an object")
+        except (ValueError, TypeError) as error:
+            self.logger.error("Invalid receiver configuration: %s", error)
+            return
+        with self._config_state_lock:
+            if self._closing or self._reference_busy:
+                return
+            # Top-level patches merge, while a trigger replaces the whole
+            # trigger object so fields from an old mode cannot leak through.
+            self._config_pending = {**(self._config_pending or {}), **config}
+            if self._config_worker is None:
+                self._config_worker = threading.Thread(target=self._drain_config, daemon=True)
+                self._config_worker.start()
+
+    def _drain_config(self):
+        while True:
+            with self._config_state_lock:
+                config = self._config_pending
+                self._config_pending = None
+                if self._closing or config is None:
+                    self._config_worker = None
+                    return
+            self._apply_config(config)
+
+    def close(self):
+        """Finish owned I/O workers before the application closes the pool."""
+        with self._config_state_lock:
+            self._closing = True
+            self._config_pending = None
+            worker = self._config_worker
+            io_workers = tuple(self._io_workers)
+        with self._tone_state_lock:
+            self._tone_pending = None
+        if worker is not None:
+            worker.join()
+        for worker in io_workers:
+            worker.join()
+
+    def _start_io_worker(self, target):
+        with self._config_state_lock:
+            if self._closing:
+                return
+            self._io_workers = [worker for worker in self._io_workers if worker.is_alive()]
+            worker = threading.Thread(target=target, daemon=True)
+            self._io_workers.append(worker)
+            worker.start()
+
+    @PyQt6.QtCore.pyqtSlot(str)
     def apply_config_json(self, config_json):
-        if self._reference_busy:
+        if self._reference_busy or self._closing:
             return
         try:
             config = json.loads(config_json)
-            if self._config_operation is not None:
-                self._config_operation(config)
-            else:
-                capture = dict(config)
-                radio = {}
-                for source, target in (("rf_freq_hz", "frequency_hz"), ("rx_gain", "rx_gain"), ("gain_mode", "gain_mode")):
-                    if source in capture:
-                        radio[target] = capture.pop(source)
-                if isinstance(radio.get("gain_mode"), int):
-                    radio["gain_mode"] = ("auto", "manual", "expert")[radio["gain_mode"]]
-                if "adc_decimation" in capture:
-                    radio["sample_rate_hz"] = DECIM_TO_FS[capture.pop("adc_decimation")]
-                if "rf_switch" in capture:
-                    radio["output"] = ("isolation", "reference", "antenna_r", "antenna_l")[capture.pop("rf_switch")]
-                if radio:
-                    self.pool.configure(**radio)
-                if capture:
-                    self.receiver.apply_config(capture)
+        except (ValueError, TypeError) as error:
+            self.configFailed.emit(str(error))
+            return
+        self._apply_config(config)
+
+    def _apply_config(self, config):
+        try:
+            # The IQ API accepts one patch for tuning, gain, path and trigger.
+            # Apply coupled changes together so the sensors never briefly run
+            # a new trigger on the previous path or sample rate.
+            with self._reference_io_lock:
+                if self._closing:
+                    return
+                self.apply_capture_patch(config)
             self._check_calibration_config(config)
             self._correction_cache.clear()
+            self.configApplied.emit(config)
             self.configChanged.emit(config)
         except Exception as e:
             self.logger.error(f"set_iq_control failed: {e}")
+            self.configFailed.emit(str(e))
+            self.request_config()
 
-    @PyQt6.QtCore.pyqtSlot(result=str)
-    def get_config_json(self):
-        try:
-            config = self.receiver.get_config()
-            self._check_calibration_config(config)
-            self.configChanged.emit(config)
-            return json.dumps(config)
-        except Exception as e:
-            self.logger.error(f"get_iq_control failed: {e}")
-            return "{}"
+    @PyQt6.QtCore.pyqtSlot()
+    def request_config(self):
+        """Refresh the RX drawer without blocking Qt on a board request."""
+        with self._config_state_lock:
+            if self._closing or self._reading_config:
+                return
+            self._reading_config = True
+
+        def read():
+            try:
+                with self._reference_io_lock:
+                    if self._closing or self._reference_busy:
+                        return
+                    config = self.receiver.get_config()
+                self._check_calibration_config(config)
+                self.configChanged.emit(config)
+                self.configSnapshot.emit(json.dumps(config))
+            except Exception as error:
+                self.logger.warning("Could not read receiver settings: %s", error)
+                self.configFailed.emit(str(error))
+            finally:
+                with self._config_state_lock:
+                    self._reading_config = False
+
+        self._start_io_worker(read)
 
     @PyQt6.QtCore.pyqtProperty(bool, notify=gainPhaseCompensationChanged)
     def gain_phase_compensation(self):
@@ -175,27 +264,49 @@ class IQController(PyQt6.QtCore.QObject):
 
     # ---- combined synchronization and calibration ----
 
+    def apply_capture_patch(self, config):
+        """Apply and remember a receiver edit while the caller holds the I/O lock."""
+        self.receiver.apply_config(config)
+        if self._desired_capture is not None:
+            self._desired_capture.update(config)
+
+    def ensure_capture_mode(self):
+        """Called under the reference I/O lock before calibration or after reconnect."""
+        if all(mode == "iq_rx" for board in self.pool.boards for mode in board.iq.get_config()["modes"]):
+            return
+        if self._desired_capture is None:
+            raise RuntimeError("Receiver left IQ mode. Restart the IQ demo to restore its capture settings.")
+        self.pool.configure(mode="iq_rx")
+        self.receiver.apply_config(self._desired_capture)
+        self._set_sync_needed(True)
+
     @PyQt6.QtCore.pyqtSlot()
     def sync_async(self):
         if not self._begin_reference():
             return
 
+        # Finish edits accepted before the button press. Waiting on the GUI
+        # thread would freeze video during a slow receiver write.
+        with self._config_state_lock:
+            pending_edits = self._config_worker
+
         def run():
             succeeded = False
             try:
+                if pending_edits is not None:
+                    pending_edits.join()
                 with self._reference_io_lock:
-                    if self._sync_operation is None:
+                    if not self._closing:
+                        self.ensure_capture_mode()
                         self.pool.calibrate()
-                    else:
-                        self._sync_operation()
-                    succeeded = True
+                        succeeded = True
             except Exception as e:
-                self.logger.exception("sync/calibration failed")
+                self._calibration_error = str(e)
+                self.logger.error(f"sync/calibration failed: {e}")
             finally:
                 self._end_reference(succeeded)
 
-        self._reference_thread = threading.Thread(target=run, daemon=True, name="iq-calibration")
-        self._reference_thread.start()
+        self._start_io_worker(run)
 
     @PyQt6.QtCore.pyqtSlot(bool)
     def set_apply_calibration(self, enable):
@@ -207,12 +318,6 @@ class IQController(PyQt6.QtCore.QObject):
         """Per-fftshifted-bin correction for (board, firmware antenna id) at
         FFT size n, from the pool's stored calibration; None if not
         calibrated."""
-        if self._sync_needed:
-            return None
-        model = self.receiver.calibration
-        if model is not getattr(self, "_correction_model", None):
-            self._correction_cache.clear()
-            self._correction_model = model
         corrections = self._correction_cache.get(n)
         if corrections is None:
             corrections = self.receiver.cal_correction(n)
@@ -223,9 +328,8 @@ class IQController(PyQt6.QtCore.QObject):
         return corrections[board_index, row, col]
 
     def display_correction(self, board_index, antenna_id, n=CHUNK_SAMPLES):
-        """:meth:`cal_correction` gated by the apply-calibration GUI toggle —
-        what demos should use in their display paths."""
-        if not self.apply_calibration:
+        """Return a display correction while the current capture is calibrated."""
+        if not self.apply_calibration or self.syncNeeded:
             return None
         return self.cal_correction(board_index, antenna_id, n)
 
@@ -236,14 +340,14 @@ class IQController(PyQt6.QtCore.QObject):
         """Queue the latest Off/CW/noise request without blocking the GUI."""
         if mode not in ("off", "cw", "iq"):
             raise ValueError("Unknown reference mode")
-        if self._reference_busy:
+        if self._reference_busy or self._closing:
             return
         with self._tone_state_lock:
             self._tone_pending = (mode, float(freq_mhz), float(atten_db))
             if self._tone_busy:
                 return  # in-flight worker will pick up the latest
             self._tone_busy = True
-        threading.Thread(target=self._tone_drain, daemon=True).start()
+        self._start_io_worker(self._tone_drain)
 
     def _tone_drain(self):
         while True:
@@ -257,7 +361,7 @@ class IQController(PyQt6.QtCore.QObject):
                 # Finish an in-flight tone write before reference acquisition;
                 # discard queued edits once Sync or Calibrate has been clicked.
                 with self._reference_io_lock:
-                    if not self._reference_busy:
+                    if not self._reference_busy and not self._closing:
                         self._apply_tone_request(*request)
             except Exception as e:
                 self.logger.error(f"reference control failed: {e}")
@@ -293,6 +397,13 @@ class IQController(PyQt6.QtCore.QObject):
 
 
 class ESPARGOSIQApplication(ESPARGOSApplication):
+    """Shared controller profile for IQ capture, transmission and mixed-role demos."""
+
+    CONTROLLER_MODE = "iq"
+    SENSOR_MODE = None
+
+
+class IQCaptureApplication(ESPARGOSIQApplication):
     """
     ESPARGOS application whose sensing modality is raw synchronized IQ sampling.
 
@@ -305,18 +416,23 @@ class ESPARGOSIQApplication(ESPARGOSApplication):
     ``initComplete``) and expose it to QML for the shared IQ drawer.
     """
 
+    SENSOR_MODE = "iq_rx"
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         # Ctrl+C must take the regular shutdown path, which returns the array
         # to WiFi mode. Python only notices the signal while it executes, hence
         # the idle timer.
-        signal.signal(signal.SIGINT, lambda *_: self.quit())
+        # A Python signal can run inside a Qt video-frame callback. Calling
+        # quit() there synchronously emits aboutToQuit and can tear down the
+        # camera while its FFmpeg socket notifier is still delivering a frame.
+        signal.signal(signal.SIGINT, lambda *_: PyQt6.QtCore.QMetaObject.invokeMethod(self, "quit", PyQt6.QtCore.Qt.ConnectionType.QueuedConnection))
         self._interrupt_timer = PyQt6.QtCore.QTimer(self)
         self._interrupt_timer.timeout.connect(lambda: None)
         self._interrupt_timer.start(200)
 
     def _create_receiver(self, owner) -> IQReceiver:
-        owner.configure(mode="iq_rx")
+        self.request_mode(owner)
         return owner.iq
 
     def _calibrate_pool(self, calibrate: bool, additional_calibrate_args: dict) -> bool:
@@ -325,16 +441,30 @@ class ESPARGOSIQApplication(ESPARGOSApplication):
         self.pool.start_processing()
         return True
 
-    def create_iq_controller(self, sync_operation=None, config_operation=None) -> IQController:
+    @staticmethod
+    def restore_wifi(pool):
+        from demos.wifi.common.application import ESPARGOSWiFiApplication
+
+        ESPARGOSWiFiApplication.request_mode(pool)
+
+    def _calibration_message(self):
+        if any(c.referenceBusy for c in getattr(self, "_iq_controllers", ())):
+            return "Synchronizing receivers and measuring the reference…"
+        return ""
+
+    def create_iq_controller(self, *, capture_config=None) -> IQController:
         """Create the QML adapter for this application's pool."""
-        return IQController(self.pool, logger=self.logger, parent=self, sync_operation=sync_operation, config_operation=config_operation)
+        controller = IQController(self.pool, logger=self.logger, parent=self, capture_config=capture_config)
+        if not hasattr(self, "_iq_controllers"):
+            self._iq_controllers = []
+        controller.referenceBusyChanged.connect(self.progressChanged)
+        self._iq_controllers.append(controller)
+        return controller
 
     def onAboutToQuit(self):
-        if hasattr(self, "pool"):
-            controller = getattr(self, "iqcontrol", None)
-            worker = getattr(controller, "_reference_thread", None)
-            if worker is not None:
-                worker.join()
+        for controller in getattr(self, "_iq_controllers", []):
+            controller.close()
+        if getattr(self, "receiver", None) is not None:
             # No callback may outlive the Qt objects it updates. The common
             # application teardown stops the transport, but IQ applications
             # also own a separate cluster-processing worker.
@@ -342,7 +472,7 @@ class ESPARGOSIQApplication(ESPARGOSApplication):
             # Hand the array back to WiFi/CSI mode on exit (the firmware
             # force-disables a running reference tone on that transition).
             try:
-                self.pool.configure(mode="wifi")
+                self.restore_wifi(self.pool)
             except Exception as error:
                 self.logger.warning("Could not restore WiFi mode: %s", error)
         super().onAboutToQuit()

@@ -29,7 +29,7 @@ Usage: main.py <controller-host>[,<controller-host>,...]
 (tests live in the repository tests/ directory)
 """
 
-import argparse
+from collections import deque
 import pathlib
 import sys
 import threading
@@ -47,8 +47,8 @@ import PyQt6.QtCharts
 
 import espargos
 
-from espargos import CHUNK_SAMPLES, DECIM_TO_FS, IQAccumCluster, SENSOR_COUNT
-from demos.iq.common.application import ESPARGOSIQApplication
+from espargos import CHUNK_SAMPLES, DECIM_TO_FS, IQAccumCluster, IQStreamBlock, SENSOR_COUNT
+from demos.iq.common.application import IQCaptureApplication
 from demos.iq.common.iq_waterfall import WaterfallImageProvider, power_db_row
 
 DISPLAY_SETTLE_SECONDS = 0.2
@@ -70,7 +70,7 @@ def pool_complex_to_width(z, w):
     return z[..., (np.arange(w) * n) // w]
 
 
-class EspargosSignalAnalyzer(ESPARGOSIQApplication):
+class EspargosSignalAnalyzer(IQCaptureApplication):
     waterfallFrameReady = PyQt6.QtCore.pyqtSignal()
     displayModeChanged = PyQt6.QtCore.pyqtSignal()
     traceSampleCountChanged = PyQt6.QtCore.pyqtSignal()
@@ -83,8 +83,7 @@ class EspargosSignalAnalyzer(ESPARGOSIQApplication):
     }
 
     def __init__(self, argv):
-        parser = argparse.ArgumentParser(description="ESPARGOS Demo: live IQ signal analyzer", add_help=False)
-        super().__init__(argv, argparse_parent=parser)
+        super().__init__(argv)
 
         self.iqcontrol = None  # IQController QML adapter, created once the pool is up
         self.active_board = 0
@@ -95,10 +94,12 @@ class EspargosSignalAnalyzer(ESPARGOSIQApplication):
         self._display_config = {}
         self._display_schedule = None
         self._display_epoch = None
+        self._stream_epochs = deque(maxlen=8)
         self._display_epoch_time = -1.0
         self.display_mode = self.get_initial_config("app", "display_mode")
         self.fft_size = int(self.get_initial_config("app", "fft_size"))
         self.complete_only = bool(self.get_initial_config("app", "complete_only"))
+        self.display_chunk_samples = CHUNK_SAMPLES
         self.display_width = CHUNK_SAMPLES
         self._win = np.hanning(self.fft_size).astype(np.float32)
         self._fft_scale = max(float(np.sum(self._win)) * ADC_FULL_SCALE, 1.0)
@@ -214,6 +215,8 @@ class EspargosSignalAnalyzer(ESPARGOSIQApplication):
         if index == self.active_board or not hasattr(self, "pool") or not (0 <= index < len(self.receiver.boards)):
             return
         self.active_board = index
+        self._stream_epochs.clear()
+        self._display_epoch = None
         self.block_acc = {}
         self.last_display_block = -1
         self.block_time = {}
@@ -311,6 +314,7 @@ class EspargosSignalAnalyzer(ESPARGOSIQApplication):
             sample_rate_hz = self._spectrum_sample_rate_hz
             center_hz = self._spectrum_center_hz
             self._spectrum_consumed[antid] = generation
+        frequency_axis.setLabelFormat("%.3f" if sample_rate_hz < 1e6 else "%.1f")
         frequency_axis.setRange((center_hz - sample_rate_hz / 2) / 1e6, (center_hz + sample_rate_hz / 2) / 1e6)
         if not present:
             series.replace([])
@@ -371,10 +375,19 @@ class EspargosSignalAnalyzer(ESPARGOSIQApplication):
         positions = [revision.antenna_id_to_row_col(antenna_id) for antenna_id in range(SENSOR_COUNT)]
         sets = []
         for arrived, cluster in clusters:
-            if not np.any(cluster.completion[board]):
-                continue
-            if isinstance(cluster, IQAccumCluster):
-                epoch = ("accum", tuple(np.unique(cluster.config_generation[board][cluster.completion[board]])))
+            if isinstance(cluster, IQStreamBlock):
+                present = cluster.completion[board]
+                if not np.any(present) or (self.display_mode == "phase" and not cluster.synchronized):
+                    continue
+                generation = int(cluster.config_generation[board][present][0])
+                epoch = ("stream", generation, cluster.center_freq_hz, cluster.sample_rate_hz, cluster.sync_info)
+                # A delayed block can finish after blocks from the new tuning.
+                if not self._stream_epochs or epoch != self._stream_epochs[-1]:
+                    if epoch in self._stream_epochs:
+                        continue
+                    self._stream_epochs.append(epoch)
+            elif isinstance(cluster, IQAccumCluster):
+                epoch = ("accum", tuple(cluster.config_generation[board].flat))
             else:
                 present = cluster.completion
                 epoch = ("raw", int(cluster.sync_info[present][0]) & 0xFFFF, int(cluster.sample_rate_hz[present][0]), bool(cluster.flags[present][0] & 256))
@@ -387,13 +400,22 @@ class EspargosSignalAnalyzer(ESPARGOSIQApplication):
                 self.last_display_block = -1
                 sets.clear()
             self._display_epoch_time = arrived
+            if isinstance(cluster, IQStreamBlock):
+                self.display_chunk_samples = cluster.iq.shape[-1]
+                with self._sample_window_lock:
+                    self._spectrum_center_hz = cluster.center_freq_hz
+                    self._spectrum_sample_rate_hz = cluster.sample_rate_hz
+                per = {a: cluster.iq[board, r, c] for a, (r, c) in enumerate(positions) if present[r, c]}
+                sets.append((cluster.first_sample // self.display_chunk_samples, per))
+                continue
+            self.display_chunk_samples = CHUNK_SAMPLES
             if isinstance(cluster, IQAccumCluster):
                 completion = cluster.section_completion
                 sections = cluster.iq_sections
                 for lane in range(cluster.vector_chunks):
                     per = {antid: sections[board, row, col, lane] for antid, (row, col) in enumerate(positions) if completion[board, row, col, lane]}
                     if per:
-                        sets.append((cluster.chunk_index + lane, per))
+                        sets.append((cluster.source_chunk_start + lane, per))
             else:
                 completion = cluster.completion
                 iq = cluster.iq
@@ -421,16 +443,16 @@ class EspargosSignalAnalyzer(ESPARGOSIQApplication):
                     self._first_sets_logged = True
                     self.logger.info("first synchronized IQ chunk sets received, display running")
                 mode = self.display_mode
-                if mode == "spectrum":
+                if mode == "spectrum" and self._display_epoch[0] != "stream":
                     self._refresh_spectrum_config()
                 # Every display mode assembles consecutive chunks into FFT
                 # blocks, allowing partial clusters to arrive out of order.
-                self._render_block_rows(sets, mode)
+                self._render_block_rows(sets, mode, self.display_chunk_samples)
             except Exception as e:
                 print(f"render error: {e}", file=sys.stderr)
 
-    def _render_block_rows(self, sets, mode):
-        """Assemble fft_size/256 CONSECUTIVE chunks per sensor into one
+    def _render_block_rows(self, sets, mode, chunk_samples=CHUNK_SAMPLES):
+        """Assemble consecutive chunks per sensor into one
         display unit, a waterfall row or one time-domain trace window (blocks
         aligned to the synchronized index grid, so rows and traces line up in
         time across sensors; a sensor that did not deliver a block gets a
@@ -440,10 +462,15 @@ class EspargosSignalAnalyzer(ESPARGOSIQApplication):
         window joins adjacent chunks crossing a render tick. Retire blocks in
         index order, once only; late data cannot create duplicate grey rows.
         """
-        B = self.fft_size // CHUNK_SAMPLES
-        config = self._display_config
-        trigger = config.get("trigger", {})
-        schedule = tuple(trigger[k] for k in ("interval_chunks", "offset_chunks", "burst_chunks")) if trigger.get("mode") == "interval" else None
+        B = self.fft_size // chunk_samples
+        trigger = self._display_config.get("trigger", {})
+        if self._display_epoch and self._display_epoch[0] == "stream":
+            # A continuous recording has one FFT window at every row index.
+            schedule = (B, 0, B)
+        elif trigger.get("mode") == "interval":
+            schedule = tuple(trigger[k] for k in ("interval_chunks", "offset_chunks", "burst_chunks"))
+        else:
+            schedule = None
         if schedule != self._display_schedule:
             self._display_schedule = schedule
             self.block_acc.clear()
@@ -463,7 +490,7 @@ class EspargosSignalAnalyzer(ESPARGOSIQApplication):
             if now - self.block_time[b] < DISPLAY_SETTLE_SECONDS:
                 break
             ready.append(b)
-        if ready and schedule and len(schedule) == 3 and self.last_display_block >= 0:
+        if ready and schedule and self.last_display_block >= 0:
             period, phase, length = schedule
             if period > 0 and length > 0:
                 # Infer only scheduled Interval blocks, never the intentional
@@ -513,12 +540,12 @@ class EspargosSignalAnalyzer(ESPARGOSIQApplication):
             spectra = np.fft.fftshift(np.fft.fft(np.asarray(windows) * self._win, axis=-1), axes=-1)
             masks = np.asarray(masks)
             if mode == "phase":
-                spectra *= np.conj(spectra[:, :1]).copy()
                 if self.iqcontrol is not None:
                     for a in range(SENSOR_COUNT):
                         corr = self.iqcontrol.display_correction(self.active_board, a, self.fft_size)
                         if corr is not None:
                             spectra[:, a] *= corr
+                spectra *= np.conj(spectra[:, :1])
                 pooled = pool_complex_to_width(spectra, self.display_width)
                 pixels = (PHASE_MAPPER.cmap(PHASE_MAPPER.norm(np.angle(pooled))) * 255).astype(np.uint8)
                 masks &= masks[:, :1].copy()
@@ -574,13 +601,14 @@ class EspargosSignalAnalyzer(ESPARGOSIQApplication):
         # bounded settling window, independent of calibration/library consumers.
         self.receiver.add_callback(self._on_iq_cluster, callback_predicate=lambda cluster: True)
         self.receiver.add_accumulation_callback(self._on_iq_cluster, callback_predicate=lambda cluster: True)
+        self.receiver.add_stream_callback(self._on_iq_cluster, include_partial=True)
 
         self.iqcontrol.sync_async()
         self.start_render()
 
     def onAboutToQuit(self):
         self.render_running = False
-        super().onAboutToQuit()  # ESPARGOSIQApplication restores WiFi mode
+        super().onAboutToQuit()  # IQCaptureApplication restores WiFi mode
 
     # ---- entry point ----
 

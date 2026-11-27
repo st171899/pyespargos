@@ -2,25 +2,23 @@
 
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-from ..iq_packet import DECIM_TO_FS, IQChunkPacket, IQ_CHUNK_TYPE_HEADER, IQ_CHUNK_FLAG_REFERENCE, IQ_CHUNK_FLAG_REFERENCE_READY
+from ..board import EspargosHTTPStatusError
+from ..iq_packet import IQChunkPacket, IQ_CHUNK_TYPE_HEADER, IQ_CHUNK_FLAG_REFERENCE, IQ_CHUNK_FLAG_REFERENCE_READY
 
 REFERENCE = IQ_CHUNK_FLAG_REFERENCE
 READY = IQ_CHUNK_FLAG_REFERENCE_READY
 
 # Reduce antenna leakage, using a stronger wired reference for a clear onset.
+BLUETOOTH_TIMING_CENTER_HZ = 2440000000
 REFERENCE_RX_GAIN = 30
 REFERENCE_EXTERNAL_RX_GAIN = 42
 REFERENCE_THRESHOLD = 48
 REFERENCE_BACKOFF = 0
-
-
-class ReferenceOnsetError(RuntimeError):
-    """A threshold crossing did not capture the common broadband reference."""
 
 
 def _map(function, values):
@@ -41,10 +39,36 @@ def transfer_delay(timing_seconds, old_origin_ns, new_origin_ns, reference):
     return np.asarray(timing_seconds) + delta * 1e-9
 
 
+def _timing_samples(samples):
+    """Remove DC and dominant narrow carriers before estimating broadband delay."""
+    x = np.asarray(samples) - np.mean(samples)
+    n = len(x)
+    original = np.vdot(x, x).real
+    energy = original
+    if not energy:
+        return x
+    # Strip only lines accounting for >=10% of the remaining energy. A pair
+    # of carriers can yield a convincing but arbitrary lag after removing
+    # just the strongest. Bound the work even on a line-only recording.
+    for _ in range(5):
+        power = np.abs(np.fft.fft(x, 4 * n)) ** 2
+        peak = int(np.argmax(power))
+        if power[peak] < 0.1 * n * energy:
+            break
+        left, top, right = power.take([peak - 1, peak, peak + 1], mode="wrap")
+        delta = 0.5 * (left - right) / (left + right - 2 * top)
+        carrier = np.exp(2j * np.pi * (peak + delta) * np.arange(n) / len(power))
+        x = x - carrier * (np.vdot(carrier, x) / n)
+        energy = np.vdot(x, x).real
+        if energy < 0.01 * original:
+            raise RuntimeError("Reference snapshot contains insufficient broadband energy for timing")
+    return x
+
+
 def relative_lag(samples, reference, expected_lag=None):
     """Sample in ``samples`` coincident with reference[0], plus confidence."""
-    x = np.asarray(samples) - np.mean(samples)
-    y = np.asarray(reference) - np.mean(reference)
+    x = _timing_samples(samples)
+    y = _timing_samples(reference)
     n = len(y)
     lags = np.arange(-n + 1, len(x))
     cross = np.correlate(x, y, mode="full")
@@ -63,43 +87,86 @@ def relative_lag(samples, reference, expected_lag=None):
         ties = np.flatnonzero(score >= score[best] - 1e-5)
         best = ties[np.argmin(np.abs(lags[ties] - expected_lag))]
     if score[best] < 0.65:
-        raise ReferenceOnsetError(f"reference snapshots do not overlap coherently (correlation {score[best]:.3f})")
+        raise RuntimeError(f"reference snapshots do not overlap coherently (correlation {score[best]:.3f})")
     return int(lags[best]), float(score[best])
 
 
+def reference_gain(pool, gain):
+    if gain is not None:
+        return gain
+    external = pool.master_board.wifi_rx.get_config()["calib-source"] != 0
+    return REFERENCE_EXTERNAL_RX_GAIN if external else REFERENCE_RX_GAIN
+
+
 @contextmanager
-def reference_session(pool, center_hz=None, rx_gain=None, scope=None):
+def reference_session(pool, center_hz=None, rx_gain=None, scope=None, keep_bluetooth_epoch=False):
     if not pool._reference_lock.acquire(blocking=False):
         raise RuntimeError("Synchronization or calibration is already running")
     try:
-        with _reference_session(pool, center_hz, rx_gain, scope) as state:
-            yield state
+        board = pool.master_board
+        previous_mode = board.control.get_json("get_controller_mode")
+        with ExitStack() as cleanup:
+            if previous_mode["mode"] != "iq":
+                board.control.post_json("set_controller_mode", {"mode": "iq"})
+                cleanup.callback(board.control.post_json, "set_controller_mode", previous_mode)
+            else:
+                monitor = board.control.get_json("get_iq_monitor")
+                if monitor["enabled"]:
+                    board.control.post_json("set_iq_monitor", {"enabled": False})
+                    cleanup.callback(board.control.post_json, "set_iq_monitor", {"enabled": True})
+                reference = board.iq.get_reference()
+                if reference["mode"] != "off":
+                    if reference.get("gate_open") is False:
+                        cleanup.callback(board.control.command, "gate_iq_reference", {"open": False})
+                    settings = {k: reference[k] for k in ("mode", "freq_khz", "backoff_qdb", "cw_tuning") if k in reference}
+                    cleanup.callback(board.control.post_json, "set_iq_reference", settings)
+            with _reference_session(pool, center_hz, rx_gain, scope, keep_bluetooth_epoch) as state:
+                yield state
     finally:
         pool._reference_lock.release()
 
 
+def configure_timing_capture(scope, center, gain):
+    """Switch trigger and radio path together, including on a downsample retry."""
+    scope.apply_rx(
+        {
+            "mode": "iq",
+            "capture_path": "wifi",
+            "adc_source_sel": 15,
+            "loopback": 0,
+            "tx_tone_enable": 0,
+            "adc_decimation": 1,
+            "rf_switch": 1,
+            "gain_mode": "manual",
+            "rx_gain": gain,
+            "rf_freq_hz": center,
+            "trigger": {"mode": "interval", "interval_chunks": 16384, "burst_chunks": 1},
+        }
+    )
+
+
 @contextmanager
-def _reference_session(pool, center_hz=None, rx_gain=None, scope=None):
+def _reference_session(pool, center_hz=None, rx_gain=None, scope=None, keep_bluetooth_epoch=False):
     """Restore each board's settings on every exit, including failed acquisition."""
     from .scope import CalibrationScope
 
-    pool.validate_reference_roles()
     scope = scope or CalibrationScope(pool)
     saved = _map(lambda b: b.iq.get_config(), pool.boards)
     bi, a = scope.pairs[0]
     center = int(center_hz or saved[bi]["receivers"][a]["rf_freq_hz"])
-    fs = DECIM_TO_FS[saved[bi]["adc_decimation"]]
+    from ..iq_rx_stream import receive_sample_rate
+
+    fs = receive_sample_rate(saved[bi])
     if not 2310e6 <= center <= 2640e6:
         raise ValueError("Broadband reference requires a center frequency from 2310 to 2640 MHz")
-    if any(DECIM_TO_FS[saved[bi]["adc_decimation"]] != fs for bi in scope.active):
+    if any(receive_sample_rate(saved[bi]) != fs for bi in scope.active):
         raise ValueError("All boards must use the same IQ sample rate")
     if any(saved[bi]["receivers"][a]["rf_freq_hz"] != center for bi, a in scope.pairs) and center_hz is None:
         raise ValueError("All receivers must use the same center frequency")
-    if rx_gain is None:
-        # The external splitter/cables attenuate REF before it reaches the
-        # sensors. Keep the lower gain for a board's direct internal path.
-        external = pool.master_board.wifi_rx.get_config()["calib-source"] != 0
-        rx_gain = REFERENCE_EXTERNAL_RX_GAIN if external else REFERENCE_RX_GAIN
+    if any(saved[i].get("capture_path") != "bluetooth" and saved[i].get("loopback") for i in scope.active):
+        raise ValueError("Turn off internal loopback to calibrate against REF")
+    timing_center = BLUETOOTH_TIMING_CENTER_HZ if saved[bi].get("capture_path") == "bluetooth" else center
+    rx_gain = reference_gain(pool, rx_gain)
     from ..iq_tx_control import _rpc, _wait
 
     muted = {bi: _rpc(pool.boards[bi], "get_iq_tx")["muted"] for bi in scope.active}
@@ -109,7 +176,12 @@ def _reference_session(pool, center_hz=None, rx_gain=None, scope=None):
             _rpc(pool.boards[bi], "set_iq_tx", {"muted": True})
             _wait(pool.boards[bi], lambda state: all(not x["enabled"] or abs(x["applied_amplitude"]) < 1e-8 for x in state["sensors"]), 3)
         pool.master_board.iq.set_reference()
-        scope.apply_rx({"mode": "iq", "adc_decimation": 1, "rf_switch": 1, "gain_mode": "manual", "rx_gain": rx_gain, "rf_freq_hz": center, "trigger": {"mode": "interval", "interval_chunks": 16384, "burst_chunks": 1}})
+        if keep_bluetooth_epoch:
+            # The independent pilot measurements below require synchronized
+            # samples. Reuse the live PLL and ADC until a new grid is needed.
+            scope.apply_rx({"mode": "iq", "rf_switch": 1})
+        else:
+            configure_timing_capture(scope, timing_center, rx_gain)
         _map(lambda bi: _wait(pool.boards[bi], lambda state: all(state["sensors"][a]["applied_mode"] == "iq_rx" for a in scope.ids[bi]), 3), scope.active)
         yield center, fs
     finally:
@@ -121,7 +193,9 @@ def _reference_session(pool, center_hz=None, rx_gain=None, scope=None):
             def restore_board(pair):
                 bi, config = pair
                 board = pool.boards[bi]
-                restore = {k: config[k] for k in ("rf_switch", "trigger", "adc_decimation")}
+                restore = {k: config[k] for k in ("rf_switch", "trigger", "adc_decimation", "adc_source_sel", "loopback", "tx_tone_enable") if k in config}
+                if "capture_path" in config:
+                    restore["capture_path"] = config["capture_path"]
                 restore["receivers"] = [config["receivers"][a] for a in scope.ids[bi]]
                 # An explicitly requested calibration retune becomes the new operating frequency.
                 if center_hz is not None:
@@ -133,13 +207,59 @@ def _reference_session(pool, center_hz=None, rx_gain=None, scope=None):
 
             _map(restore_board, [(bi, saved[bi]) for bi in scope.active])
             pool._calibrating = False
-            if errors:
-                raise RuntimeError(f"Failed to restore receive settings: {errors}")
             for bi, was_muted in muted.items():
-                _rpc(pool.boards[bi], "set_iq_tx", {"muted": was_muted})
+                try:
+                    _rpc(pool.boards[bi], "set_iq_tx", {"muted": was_muted})
+                except Exception as error:
+                    errors.append(error)
+            if errors:
+                raise RuntimeError(f"Failed to restore reference session settings: {errors}") from errors[0]
 
 
-def acquire_grid(pool, center, timeout=3.0, scope=None, *, threshold=REFERENCE_THRESHOLD):
+class _ReferenceOnsetMismatch(RuntimeError):
+    """At least one receiver captured a different waveform at the trigger."""
+
+
+def acquire_grid(pool, center, timeout=3.0, scope=None):
+    """Acquire the wideband onset, then restore the operating receive filters.
+
+    The firmware onset qualifier distinguishes REF from WiFi by its energy
+    near the edges of the 36 MHz reference band. A narrow analog filter
+    prevents that qualifier from firing even when REF has ample amplitude.
+    Restore filters before collecting the fine phase/delay calibration so
+    that its response is measured in the user's operating configuration.
+    """
+    from .scope import CalibrationScope
+
+    scope = scope or CalibrationScope(pool)
+    changed = []
+    try:
+        for bi in scope.active:
+            board = pool.boards[bi]
+            bandwidth = board.iq.get_config().get("filter_bw_mhz", 0)
+            if 0 < bandwidth < 40:
+                changed.append((board, bandwidth))
+                board.iq.set_config({"filter_bw_mhz": 40})
+        try:
+            return _acquire_grid(pool, center, timeout, scope)
+        except _ReferenceOnsetMismatch as error:
+            # An antenna signal leaking through the RF switch can arm one
+            # receiver before the wired REF gate opens. Retry at a higher
+            # trigger level, keeping the same timing and validation criteria.
+            pool._logger.info("Retrying with a higher REF onset threshold: %s", error)
+            return _acquire_grid(pool, center, timeout, scope, threshold=2 * REFERENCE_THRESHOLD)
+    finally:
+        errors = []
+        for board, bandwidth in changed:
+            try:
+                board.iq.set_config({"filter_bw_mhz": bandwidth})
+            except Exception as error:
+                errors.append(error)
+        if errors:
+            raise RuntimeError(f"Failed to restore analog filters after synchronization: {errors}")
+
+
+def _acquire_grid(pool, center, timeout=3.0, scope=None, *, threshold=REFERENCE_THRESHOLD):
     """Capture one common RF onset without prior synchronization or Wi-Fi."""
     from .scope import CalibrationScope
 
@@ -148,7 +268,6 @@ def acquire_grid(pool, center, timeout=3.0, scope=None, *, threshold=REFERENCE_T
     ready, snapshots, generations = {}, {}, {}
     changed = threading.Condition()
     subscriptions = []
-    widened_filters = []
 
     def receive(board_index, message):
         try:
@@ -161,7 +280,7 @@ def acquire_grid(pool, center, timeout=3.0, scope=None, *, threshold=REFERENCE_T
         with changed:
             if p.flags & READY:
                 ready[key] = p.config_generation
-            else:
+            elif p.capture_chunk_offset < 4:
                 snapshots.setdefault((key, p.config_generation), {})[p.capture_chunk_offset] = p
             changed.notify_all()
 
@@ -181,23 +300,16 @@ def acquire_grid(pool, center, timeout=3.0, scope=None, *, threshold=REFERENCE_T
                 changed.wait(left)
 
     try:
-        # The gated broadband edge is not reliably detected through a narrow
-        # application LPF. Acquire the coarse grid at 40 MHz, then restore the
-        # requested filters before phase/delay fitting and independent validation.
-        for bi in scope.active:
-            board = pool.boards[bi]
-            bandwidth = board.iq.get_config().get("filter_bw_mhz", 0)
-            if 0 < bandwidth < 40:
-                widened_filters.append((board, bandwidth))
-                board.iq.set_config({"filter_bw_mhz": 40})
         for bi in scope.active:
             board = pool.boards[bi]
             subscriptions.append((board, board.subscribe_sensor_messages(IQ_CHUNK_TYPE_HEADER, lambda m, bi=bi: receive(bi, m))))
         pool.master_board.iq.set_reference("iq", center, REFERENCE_BACKOFF)
         pool.master_board.control.command("gate_iq_reference", {"open": False})
         scope.apply_rx({"adc_decimation": 1, "trigger": {"mode": "reference", "threshold": threshold}})
-        generations = dict(enumerate(_map(lambda b: b.iq.get_config()["config_generation"], pool.boards)))
+        configs = dict(zip(scope.active, _map(lambda i: pool.boards[i].iq.get_config(), scope.active)))
+        generations = {i: cfg["config_generation"] for i, cfg in configs.items()}
         wait(lambda: all(ready.get((bi, a)) == generations[bi] for bi, a in scope.pairs), "quiet REF readiness")
+        boots = {i: pool.boards[i].iq.get_rx_status()["boot_ids"] for i, cfg in configs.items() if cfg.get("format_version", 0) >= 4}
         pool.master_board.control.command("gate_iq_reference", {"open": True})
         wait(lambda: all(len(snapshots.get(((bi, a), generations[bi]), {})) == 4 for bi, a in scope.pairs), "reference onset snapshots")
         ref_bi, ref_a = scope.pairs[0]
@@ -210,13 +322,27 @@ def acquire_grid(pool, center, timeout=3.0, scope=None, *, threshold=REFERENCE_T
             for a in scope.ids[bi]:
                 packets = snapshots[((bi, a), generations[bi])]
                 samples = np.concatenate([packets[k].decode_iq() for k in range(4)])
-                lag, score = relative_lag(samples, reference, packets[0].producer_wake_write_ptr - ref_edge)
+                try:
+                    lag, score = relative_lag(samples, reference, packets[0].producer_wake_write_ptr - ref_edge)
+                except RuntimeError as error:
+                    raise _ReferenceOnsetMismatch(f"{pool.boards[bi].host} antenna {a} at {center / 1e6:g} MHz: {error}") from error
                 values[a] = packets[0].fire_time_ns + round(lag * 1e9 / 80e6)
                 scores.append(score)
             anchors.append(values)
         # One sequence names this grid across every board in the pool.
         pool._reference_sequence = (pool._reference_sequence + 1) & 0xFFFFFFFF or 1
-        _map(lambda pair: pair[0].iq.set_sync_anchor(pair[1], seq=pool._reference_sequence), zip([pool.boards[bi] for bi in scope.active], anchors))
+
+        def set_anchor(pair):
+            i, values = pair
+            expected = {"boot_ids": boots[i]} if i in boots else {}
+            try:
+                pool.boards[i].iq.set_sync_anchor(values, seq=pool._reference_sequence, **expected)
+            except EspargosHTTPStatusError as error:
+                if error.status != 409:
+                    raise
+                raise RuntimeError(f"{pool.boards[i].host}: receiver changed during reference acquisition") from error
+
+        _map(set_anchor, zip(scope.active, anchors))
         scope.apply_rx({"trigger": {"mode": "interval", "interval_chunks": 8192, "burst_chunks": 4}})
         pool.clear_chunks()
         pool._logger.info("Broadband onset correlation min %.3f", min(scores))
@@ -226,11 +352,8 @@ def acquire_grid(pool, center, timeout=3.0, scope=None, *, threshold=REFERENCE_T
         try:
             pool.master_board.control.command("gate_iq_reference", {"open": True})
         finally:
-            try:
-                for board, handle in subscriptions:
-                    board.unsubscribe_sensor_messages(handle)
-            finally:
-                _map(lambda pair: pair[0].iq.set_config({"filter_bw_mhz": pair[1]}), widened_filters)
+            for board, handle in subscriptions:
+                board.unsubscribe_sensor_messages(handle)
 
 
 def collect(pool, count=16, timeout=3.0, seqs=None, mask=None):
@@ -285,49 +408,6 @@ def collect(pool, count=16, timeout=3.0, seqs=None, mask=None):
             else:
                 pool._run(timeout=min(0.05, remaining))
         return clusters[:count]
-    finally:
-        pool.remove_callback(handle)
-
-
-def collect_origins(pool, mask, timeout=3.0):
-    """Read current RX epochs and grid origins without requiring overlap.
-
-    Restored capture schedules may select disjoint grid indices on different
-    boards. Timing metadata needs one current chunk per receiver, rather than
-    one common snapshot containing every receiver.
-    """
-    shape = (len(pool.boards), 2, 4)
-    selected = np.asarray(mask, dtype=bool)
-    if selected.shape != shape or not selected.any():
-        raise ValueError("Select at least one receiver in the pool")
-    generations = np.array(_map(lambda b: b.iq.get_config()["config_generation"], pool.boards))[:, None, None]
-    epochs = np.zeros(shape, dtype=np.uint64)
-    origins = np.zeros(shape, dtype=np.int64)
-    seen = np.zeros(shape, dtype=bool)
-    event = threading.Event()
-
-    def receive(cluster):
-        if event.is_set():
-            return
-        valid = selected & cluster.completion & (cluster.config_generation == generations) & ((cluster.sync_info & (1 << 16)) != 0)
-        epochs[valid] = cluster.fire_time_ns[valid]
-        origins[valid] = cluster.grid_origin_ns[valid]
-        seen[valid] = True
-        if np.all(seen[selected]):
-            event.set()
-
-    handle = pool.add_callback(receive, callback_predicate=lambda c: bool(np.any(c.completion[selected])))
-    try:
-        deadline = time.monotonic() + timeout
-        while not event.is_set():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise RuntimeError(f"Only {np.count_nonzero(seen & selected)}/{selected.sum()} receivers supplied current capture timing")
-            if pool.processing:
-                event.wait(remaining)
-            else:
-                pool._run(timeout=min(0.05, remaining))
-        return epochs, origins
     finally:
         pool.remove_callback(handle)
 

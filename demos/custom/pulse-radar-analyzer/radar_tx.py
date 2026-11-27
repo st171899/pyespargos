@@ -4,6 +4,7 @@ import math
 import numpy as np
 import threading
 from contextlib import contextmanager
+from demos.custom.common.radar_trigger import set_iq_config
 
 from espargos import Antenna
 from espargos.board import EspargosHTTPStatusError
@@ -103,11 +104,21 @@ def reset_radar_boards(pool, timeout=10):
 
 
 def calibrate_radar_timing(pool, transmitters, path, logger):
-    """Measure checked timing probes, adapting gain for weak or clipping paths."""
+    """Use independent agreeing probes to find range zero, with a per-TX fallback."""
     kwargs = {"path": path}
+    transmitters = set(transmitters)
     if path != "reference":
-        transmitters = set(transmitters)
         kwargs["reference_delays_s"] = air_path_delays(transmitters, set(pool.antennas) - transmitters)
+    if len(transmitters) > 3:
+        # Bound work before the fallback when the paths have no common peak.
+        try:
+            return pool.calibrate_tx_rx_delay(
+                **kwargs, method="group", rx_gain=24 if path == "reference" else 42, max_probes=8,
+            )
+        except TxRxDelayMeasurementError as error:
+            if error.reason != "group_disagreement":
+                raise
+            logger.info("Group range zero could not be established (%s); measuring each transmitter", error)
     gain, attempted = 24, set()
     while gain not in attempted:
         attempted.add(gain)
@@ -115,7 +126,7 @@ def calibrate_radar_timing(pool, transmitters, path, logger):
             return pool.calibrate_tx_rx_delay(**kwargs, rx_gain=gain)
         except TxRxDelayMeasurementError as error:
             if error.reason == "clipped":
-                next_gain = max(0, gain-6)
+                next_gain = max(0, gain - 6)
             elif error.reason in ("weak", "unstable"):
                 next_gain = 42
             else:
@@ -165,7 +176,7 @@ def configure_receivers(pool, config):
             pool.calibrations = pool.calibrations.without(invalid)
             pool.iq._calibration = None
         for board, payload in plans:
-            board.iq.set_config(payload)
+            set_iq_config(board, payload)
 
 
 class RadarTransmitter:
@@ -352,13 +363,13 @@ class RadarTransmitter:
         for a temporary pilot. The demo owns these inactive sources and prepares
         silence explicitly in RX; selected TX waveforms remain untouched.
         """
-        if self.args.tx_calibration != "reciprocity" or len(self.pool.boards) < 2 or len(self.selected) < 2:
+        if self.args.tx_calibration != "reciprocity" or len(self.pool.boards) < 2 or len(self.selected) < 2 or len({bi for bi, _ in self.selected}) != 1:
             return
 
         def prepare(pair):
             bi, board = pair
             antennas = self.receivers(bi)
-            if not antennas:
+            if not antennas or any(tx_bi == bi for tx_bi, _ in self.selected):
                 return
             saved_trigger = board.iq.get_config()["trigger"]
             # Accumulation emits different packets, and Signal can remain

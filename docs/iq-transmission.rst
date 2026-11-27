@@ -1,6 +1,11 @@
 IQ Transmission
 ===============
 
+.. warning::
+
+   IQ transmit streaming is experimental and under development.
+   The associated demos are unstable, and the API will change without notice.
+
 .. figure:: _static/iq-beams.svg
    :alt: One ESPARGOS array steering a sensing chirp left and a communications waveform right
    :align: center
@@ -19,7 +24,7 @@ IQ Transmission
    experimental and can produce high EIRP. Use this feature at your own risk.
 
 We can transmit repeating IQ waveforms from selected ESPARGOS sensors. Each
-sensor replays its buffer continuously at 80 MSa/s. A **signal** combines a
+sensor replays its buffer continuously at 80, 40, 32 or 16 MSa/s. A **signal** combines a
 waveform, an amplitude, an antenna selection and optional steering. We can
 steer it across an array as a beam, or send unrelated signals from individual
 antennas. Each antenna transmits the sum of the signals assigned to it.
@@ -52,21 +57,38 @@ Reference port:
        input("Transmitting. Press Enter to mute... ")
        pool.stop_transmission()
 
-Without an explicit antenna selection, a signal uses the sensors currently
-in IQ TX mode. That selection stays with the signal until we change it.
-Without steering, all selected antennas use unit weights and zero additional
-delay. Calibration corrections still apply.
+By default a signal uses the sensors currently in IQ TX mode. It keeps that
+antenna selection until you change it. Each antenna starts with unit weight
+and retains its calibration corrections.
 
-The default replay length is 1024 samples. We can set :attr:`tx.samples <espargos.iq_transmitter.IQTransmitter.samples>` to a power
-of two from 256 to 8192. All signals share this length and the 80 MSa/s sample
-rate. The replay period is ``tx.samples / 80e6``, independent of the receive
-capture interval. Changing the length can invalidate calibration.
+The default loop contains 1024 samples. Set :attr:`tx.samples <espargos.iq_transmitter.IQTransmitter.samples>`
+to a power of two from 256 to 8192. The signals on an array share the loop
+length and playback rate. The default rate is 80 MSa/s. For example, call
+``pool.configure(sample_rate_hz=16_000_000)`` with the sensors in IQ TX mode
+to select 16 MSa/s. On a board with both transmitters and receivers, include
+every active transmitter in the selection. The receivers keep their own rate.
+Changing the TX rate mutes the array. Reapply the signals and calibrate
+before starting transmission again.
+
+The replay period is ``tx.samples / sample_rate_hz``, independent of the receive
+capture interval. At 8192 samples it is 102.4, 204.8, 256 or 512 µs at
+80, 40, 32 or 16 MSa/s respectively. Changing the length can also invalidate
+calibration. Waveform frequencies and durations retain their physical units at every
+rate. Raw IQ sample arrays are played at the selected rate without resampling.
+Below 80 MSa/s, use ``pool.calibrate(tx_method="monitor")``. Reciprocal
+calibration and reuse of calibration across replay restarts require 80 MSa/s:
+the slower replay start has a sample ambiguity that its timestamp does not
+resolve. The monitor measures the final running transmitters directly.
+
+To send a live waveform or a sequence of symbols from your computer, see
+:doc:`iq-transmit-streaming`.
 
 An individual array can also use ``tx_method="monitor"`` for calibration.
 See :doc:`calibration` for the two methods and their requirements.
 
 To transmit through an antenna feed, configure ``output="antenna_r"`` or
-``"antenna_l"`` instead. ``"isolation"`` selects neither antenna nor Reference.
+``"antenna_l"`` instead. ``"isolated"`` disconnects both antennas and Reference.
+The legacy spelling ``"isolation"`` is also accepted by ``configure()``.
 Stopping transmission replaces the samples with silence while replay keeps
 running, preserving calibration timing. Closing the pool also stops TX.
 
@@ -101,7 +123,9 @@ radio configuration.
      - :class:`IQSamples(complex_samples) <espargos.waveforms.IQSamples>` or :meth:`IQSamples.from_file("signal.npy") <espargos.waveforms.IQSamples.from_file>`
 
 Two tones have equal amplitude. Their offsets are independent and measured
-relative to the radio's center frequency, each within ±40 MHz.
+relative to the radio's center frequency, each within half the selected sample
+rate (for example, ±8 MHz at 16 MSa/s). The examples above use
+the default 80 MSa/s rate.
 
 We can replace a signal's waveform directly::
 
@@ -109,7 +133,8 @@ We can replace a signal's waveform directly::
 
    tone.waveform = LFM(duration_s=0.4e-6, delay_s=1e-6)
 
-Chirp duration and delay must use whole samples, in steps of 12.5 ns, and fit
+Chirp duration and delay must use whole samples (12.5 ns at 80 MSa/s,
+25 ns at 40 MSa/s, 31.25 ns at 32 MSa/s, 62.5 ns at 16 MSa/s) and fit
 inside the replay buffer. The remainder of the buffer is silent.
 
 :class:`IQSamples <espargos.waveforms.IQSamples>` copies a one-dimensional complex array and quantizes it once.
@@ -138,9 +163,11 @@ file::
    np.save("chirp.npy", iq)
 
 The result is a complex NumPy array in full-scale units, before signal
-amplitude, steering and calibration. Synthesis follows the sensor's frequency
+amplitude, steering and calibration. Pass ``sample_rate_hz=40e6`` to
+``synthesize`` for a 40 MSa/s offline preview (the default is 80 MSa/s).
+Synthesis follows the sensor's frequency
 rounding and sample quantization. Tone and chirp frequencies are rounded to
-multiples of ``80e6 / samples``. Noise and QPSK use the same seeded sequence as
+multiples of ``sample_rate_hz / samples``. Noise and QPSK use the same seeded sequence as
 the sensor. :meth:`IQSamples.synthesize() <espargos.waveforms.Waveform.synthesize>` returns the quantized uploaded samples.
 
 .. figure:: _static/iq-lfm.svg
@@ -165,35 +192,22 @@ We create a beam by giving a signal a :class:`Beamspace <espargos.steering.Beams
        amplitude=0.05,
        steering=Beamspace(azimuth_deg=20, elevation_deg=0),
    )
-   beam.steering = Beamspace(azimuth_deg=-15, elevation_deg=5, squint=True)
+   beam.steering = Beamspace(azimuth_deg=-15, elevation_deg=5)
 
 Angles are in degrees, viewed outward from the array. Zero azimuth and
 elevation point straight out from its face (broadside).
 
-By default, steering uses phase shifts. For a wideband signal, this can make
-different frequencies point in slightly different directions, an effect called
-*beam squint*. Set ``squint=True`` to compensate for it: the sensors also apply
-small time delays based on the antenna positions, including fractions of a
-sample, to keep the frequencies pointing in the same direction.
+The array steers each beam with phase shifts at the transmit frequency. For a CW
+signal, the SDK includes the tone offset when calculating the phase.
 
-Beam squint is usually negligible when the signal bandwidth is small compared
-with the carrier frequency. It matters more at wider bandwidths, with larger
-arrays that form narrower beams, and when steering farther from broadside.
-See Analog Devices' `explanation of beam squint
-<https://www.analog.com/en/resources/analog-dialogue/articles/phased-array-antenna-patterns-part2.html>`_
-for illustrations and the underlying calculations. For a CW signal without
-squint correction, the library computes phase weights at the tone's actual
-frequency: carrier plus offset.
-
-Sensors cache their source waveforms. Changing steering or amplitude reuses
-the source rather than uploading or synthesizing it again. Changing a delay
-also updates the delayed waveform.
+You can change a beam’s direction or amplitude without uploading its waveform again.
 
 We can add several signals with different waveforms and directions. The
 library does not divide amplitudes by the number of signals. Each sensor
-supports up to four contributions, and the sum of their amplitude-weight
-magnitudes must not exceed one. Requests exceeding these limits raise an
-error rather than silently rescaling the signals.
+supports up to four contributions, including the optional live stream.
+Only the first signal assigned to a sensor can use ``Stream``.
+The sum of the amplitude-weight magnitudes must not exceed one. The library
+raises an error if either limit is exceeded.
 
 Beamspace steering across boards requires their antenna positions, a shared
 clock and reference distribution. For a combined aperture, load its layout::
@@ -202,6 +216,8 @@ clock and reference distribution. For a combined aperture, load its layout::
        pool.configure(mode="iq_tx", frequency_hz=2380e6)
        tx = pool.tx
        # Add signals, calibrate and start as above.
+
+For rapid, timed changes of direction, see :doc:`iq-beam-steering`.
 
 Independent antenna signals and custom weights
 -----------------------------------------------
@@ -233,22 +249,24 @@ For custom spatial weights, we use :class:`Weights <espargos.steering.Weights>` 
 
    signal.steering = Weights(
        {antenna_a: 1.0, antenna_b: 0.5j},
-       delays_s={antenna_b: 12.5e-9},
    )
 
-Unspecified antennas use unit weight and zero delay. We apply these weights and delays in addition to the calibration corrections.
-They do not replace calibration. Starting a geometric beam requires valid TX
+To shift a looped waveform in time on individual antennas, set
+``signal.delay_samples = {antenna_b: 1.5}``. Here antenna B plays the
+waveform 1.5 samples later, wrapping at the end of the loop. The delay is
+relative to the calibrated timing and uses the selected playback rate.
+Other antennas use zero delay. Scheduled steering preserves these delays.
+
+Unspecified antennas use unit weight. Each sensor applies its weight after calibration. Starting a geometric beam requires valid TX
 corrections with a common reference for its antennas. Independently calibrated
 groups must be calibrated together before using them in the same beam.
 Waveforms can still be prepared before calibration. Explicit
 :class:`Weights <espargos.steering.Weights>` leave phase alignment to the caller.
 
-:class:`Beamspace <espargos.steering.Beamspace>` uses the planar layout and fixed antenna spacing represented by
-:meth:`Pool.from_config() <espargos.pool.Pool.from_config>`. For other spacings or orientations, calculate weights
-and delays from the physical antenna coordinates and pass them through
-:class:`Weights <espargos.steering.Weights>`. The application also uses those coordinates for receive
-beamforming. Antenna selection and waveform generation do not require a
-particular array geometry; calibration uses the reference-path cable model.
+:class:`Beamspace <espargos.steering.Beamspace>` uses the antenna positions
+from :meth:`Pool.from_config() <espargos.pool.Pool.from_config>`. For a custom
+geometry, calculate one complex weight per antenna and pass the mapping to
+:class:`Weights <espargos.steering.Weights>`.
 
 Updating and removing signals
 ------------------------------

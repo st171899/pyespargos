@@ -743,7 +743,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
 
     @PyQt6.QtCore.pyqtProperty(int, notify=traceSampleCountChanged)
     def traceSampleCount(self):
-        return self.fft_size
+        return CHUNK_SAMPLES if self._display_config.get("trigger", {}).get("mode") == "radar" else self.fft_size
 
     @PyQt6.QtCore.pyqtProperty(float, constant=True)
     def adcFullScale(self):
@@ -1117,9 +1117,9 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         window joins adjacent chunks crossing a render tick. Retire blocks in
         index order, once only; late data cannot create duplicate grey rows.
         """
-        B = self.fft_size // CHUNK_SAMPLES
         config = self._display_config
         trigger = config.get("trigger", {})
+        B = 1 if trigger.get("mode") == "radar" else self.fft_size // CHUNK_SAMPLES
         schedule = tuple(trigger[k] for k in ("interval_chunks", "offset_chunks", "burst_chunks")) if trigger.get("mode") == "interval" else None
         if schedule != self._display_schedule:
             self._display_schedule = schedule
@@ -1197,11 +1197,15 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             window = np.zeros((SENSOR_COUNT, self.fft_size), dtype=np.complex64)
             for a in range(SENSOR_COUNT):
                 if present[a]:
-                    window[a] = np.concatenate([block[a][k] for k in range(B)])
+                    values = np.concatenate([block[a][k] for k in range(B)])
+                    window[a, :values.size] = values
             windows.append(window)
             masks.append(present)
         if windows:
-            spectra = np.fft.fftshift(np.fft.fft(np.asarray(windows) * self._win, axis=-1), axes=-1)
+            length = B * CHUNK_SAMPLES
+            taper = self._win if length == self.fft_size else np.pad(np.hanning(length), (0, self.fft_size-length))
+            scale = max(float(np.sum(taper)) * ADC_FULL_SCALE, 1.0)
+            spectra = np.fft.fftshift(np.fft.fft(np.asarray(windows) * taper, axis=-1), axes=-1)
             masks = np.asarray(masks)
             if mode == "phase":
                 spectra *= np.conj(spectra[:, :1]).copy()
@@ -1214,7 +1218,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 pixels = (PHASE_MAPPER.cmap(PHASE_MAPPER.norm(np.angle(pooled))) * 255).astype(np.uint8)
                 masks &= masks[:, :1].copy()
             else:
-                db = 20 * np.log10(np.maximum(np.abs(spectra) / self._fft_scale, 1e-12))
+                db = 20 * np.log10(np.maximum(np.abs(spectra) / scale, 1e-12))
                 pixels = power_db_row(db, self.display_width, DB_MIN, DB_MAX)
             pixels[~masks] = self._placeholder_row()
             for a in range(SENSOR_COUNT):
@@ -1271,6 +1275,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
 
     def _update_display_config(self, config):
         self._display_config = {**self._display_config, **config}
+        self.traceSampleCountChanged.emit()
 
     def _start_iq_gui(self):
         """After the framework pool is up: expose the pool's QML adapter,

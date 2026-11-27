@@ -185,10 +185,22 @@ The ESPARGOS TX/RX display worker targets **25 Hz (40 ms)**. Power and
 relative-phase waterfalls, time/ping I/Q charts, and constellations refresh at
 that rate when new complete display data is available. Angle estimates are
 computed on those worker updates; the angle curve refreshes at **10 Hz
-(100 ms)**. Range–azimuth maps have a **100 ms minimum processing interval**
-(typically 120 ms between updates on the 40 ms worker clock). Range–Doppler
-maps process only new data or changed settings. The ESPARGOS variant computes
-maps in one separate process, with one observation in flight and a 40 ms
+(100 ms)**. Outside the firmware Radar trigger mode, range–azimuth maps have
+a **100 ms minimum processing interval**. In Radar trigger mode, Range–azimuth
+and Angle process each available observation. With TX active, calibrated
+receivers, and a waveform period that fits the acquired chunk, these views
+range-match each verified pulse and coherently average within Doppler bins.
+Missing pulses keep their original time slots. The heatmap takes the strongest
+Doppler power per range and look direction, as in the MIMO demo. The map
+includes the close-range direct-path return when clutter removal is off.
+The Angle view estimates azimuth and elevation at the most prominent return
+relative to the Doppler background at that range. Enable **Zero Doppler**
+clutter removal to suppress direct leakage and stationary echoes. When a burst
+cannot support coherent processing, the spatial views use the available
+snapshots.
+
+Range–Doppler maps process only new data or changed settings. The ESPARGOS
+variant computes maps in one separate process, with one observation in flight and a 40 ms
 minimum rest after each search. Their actual rate depends on history, reference
 length and grid size. Hidden chart timers stop.
 The receive queue also settles clusters for 200 ms; non-Doppler displays wait
@@ -299,16 +311,13 @@ sampling-rate setting does not change the DAC clock or create a digital IQ
 interface to an external simulator.
 The center frequency remains within 2310–2640 MHz for broadband calibration.
 Calibration defaults to reciprocity via the reference path. Choosing monitor
-calibration selects the required reference path automatically. Reciprocity uses
-both boards' IQ sensors for temporary pilots, including sensors assigned to RX.
-This supplies cross-board reciprocal links even when only `espargostx` is selected
-for transmission. Helpers return to their receive roles afterward, and transmit
-corrections apply only to the selected TX sensors. A final broadband RX
-measurement then fits the receivers' current phase and delay after all role
-switches, without restarting the calibrated transmitters. RX corrections are
-bound to the actual capture epochs after restoring the capture rate and trigger;
-TX replay epochs and origins are verified unchanged. Pilot measurements use the
-chosen calibration path; the default reference path keeps them off the antennas.
+calibration selects the required reference path automatically. The library runs
+broadband reference sync and checks the phase/delay fit against an independent
+capture. For a single TX board in a multi-board array, RX sensors on other
+boards also send temporary reciprocal pilots. This provides paths across
+splitter branches and is followed by a final phase and delay measurement on
+the restored RX sensors. Corrections are bound to current capture epochs.
+Pilot measurements use the selected calibration path.
 
 All TX settings are available in the tab. The earlier TX command-line options
 remain optional initial values for scripted launches, including
@@ -386,12 +395,13 @@ The timing measurement subtracts modeled cable and board-trace propagation
 delays, using the YAML cable lengths and velocity factors. It restores the
 prepared chirps, replay length, RX gain, capture settings, and RF routing.
 
-Timing starts at 24 dB RX gain. A weak or inconsistent timing probe is retried
-at 42 dB to handle low-level coupling across splitter output ports, especially
-when every receiver is on a separate board from every transmitter. Both the
-peak-quality threshold and the independent-capture consistency check still
-apply; clipped captures and unrelated configuration errors are not retried.
-A failed higher-gain measurement leaves TX muted and reports the error.
+With more than three calibrated transmitters, the analyzer first uses the library’s
+group timing method. It accepts a common range zero once at least three
+transmitters agree within a quarter of an 80 MSa/s sample (3.125 ns), using
+independent captures to validate the contributing links. If the group cannot
+agree within eight probes, the analyzer measures each transmitter. Per-transmitter timing starts
+at 24 dB RX gain, retries weak or unstable probes at 42 dB, and reduces gain
+for clipped captures. A failed measurement leaves TX muted.
 
 The timing path can be selected independently of array phase calibration in
 the Transmitter sidebar or with `--timing-path`. Optional `antenna_r`/`antenna_l`
@@ -624,6 +634,12 @@ at nonzero elevation the projection differs. TX/RX bearings can also differ
 for separated apertures. The configured antenna geometry must match mounting.
 
 ### Radar reception and batch latency
+
+The Receive drawer keeps the **Radar**, **Vector chunks**, **Pulse interval
+(chunks)** and **Batch size (pulses)** names across controller versions. On
+current firmware these settings select batched accumulation. The sensor reports
+its actual batch cadence and source repetition pattern, which the analyzer
+uses to assemble observations and calculate Doppler.
 
 The custom ESPARGOS analyzer uses a bounded UDP reader/reassembly process per
 board. This keeps kernel sockets draining while Python assembles observations

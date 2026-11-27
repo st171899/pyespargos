@@ -66,7 +66,6 @@ Drawer {
 				bottomPadding: 8
 			}
 
-            RadarRxSteering { visible: backend.dopplerMode }
 
 			Common.IQSettings {
 				id: iqSettings

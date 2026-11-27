@@ -14,6 +14,11 @@ from .iq_packet import IQ_CHUNK_SAMPLE_WORDS
 
 __all__ = ["IQAccumCluster"]
 
+_GAIN_PHASE_FACTORS = gain_phase_calibration.apply(
+    np.ones(iq_packet.RX_GAIN_TABLE_ENTRIES, dtype=np.complex64),
+    np.arange(iq_packet.RX_GAIN_TABLE_ENTRIES),
+)
+
 
 class IQAccumCluster(SensorCluster):
     """All vector sections and sensors for one accumulation window.
@@ -31,6 +36,7 @@ class IQAccumCluster(SensorCluster):
 
     def __init__(self, first_packet, board_revisions, gain_phase_compensation=False):
         super().__init__(board_revisions)
+        self.is_batched = bool(first_packet.flags & iq_packet.IQ_ACCUM_FLAG_BATCHED)
         self.window_index = int(first_packet.window_index)
         self.source_chunk_start = int(first_packet.source_chunk_start)
         # IQReceiver replaces this with the unwrapped common grid index.
@@ -40,6 +46,7 @@ class IQAccumCluster(SensorCluster):
         self.vector_chunks = int(first_packet.vector_chunks)
         self.nominal_chunks = int(first_packet.nominal_chunks)
         self.config_generation = np.zeros(self.shape, dtype=np.uint32)
+        self._board_generation = [None] * len(self.board_revisions)
         self.adc_decimation = int(first_packet.adc_decimation)
         self.sample_rate_hz = int(first_packet.sample_rate_hz)
         self.center_freq_hz = int(first_packet.center_freq_hz)
@@ -77,12 +84,12 @@ class IQAccumCluster(SensorCluster):
             raise ClusterCollisionError("inconsistent IQ accumulation window metadata " f"from board {board_index}, antenna {int(sensor_message.antenna_id)} " f"({'; '.join(mismatches)})")
         # Each controller has its own generation counter, so only lanes on the
         # same board must agree. Different boards can share a synchronized window.
-        section_present = np.any(self._section_completion[board_index], axis=-1)
-        generations = self.config_generation[board_index][section_present]
-        if generations.size and int(generations[0]) != int(payload.config_generation):
+        generation = int(payload.config_generation)
+        previous_generation = self._board_generation[board_index]
+        if previous_generation is not None and previous_generation != generation:
             # A settings change can split a window across generations. Keep
             # the newer one, including when UDP delivers old packets late.
-            delta = (int(payload.config_generation) - int(generations[0])) & 0xFFFFFFFF
+            delta = (generation - previous_generation) & 0xFFFFFFFF
             if delta >= 0x80000000:
                 return False
             self._completion[board_index] = False
@@ -95,20 +102,21 @@ class IQAccumCluster(SensorCluster):
             self._deadline_aborts[board_index] = 0
             self._fire_time_ns[board_index] = 0
             self.config_generation[board_index] = 0
+            self._board_generation[board_index] = None
         lane = int(payload.vector_chunk_index)
         position = self.get_sensor_position(board_index, int(sensor_message.antenna_id))
         slot = position + (lane,)
         iq = payload.decode_iq()
         adc_peak = max(np.max(np.abs(iq.real)), np.max(np.abs(iq.imag)))
-        if self._gain_phase_enabled:
-            rx_gain = payload.sample_rx_gain()
+        if self._gain_phase_enabled and self.adc_decimation != 0:
+            rx_gain = int(getattr(payload, "rx_gain", 0)) & 0x7F
             # The scalar wire gain is sampled from the live AGC register and
             # can transiently read the DC-offset servo's shadow slot (see
             # iq_packet.RX_GAIN_TABLE_ENTRIES). The forced entry it aliases is
             # not recoverable here, so leave such a window uncorrected rather
             # than failing the whole processing thread.
-            if np.all(rx_gain < iq_packet.RX_GAIN_TABLE_ENTRIES):
-                iq = gain_phase_calibration.apply(iq, rx_gain)
+            if rx_gain < len(_GAIN_PHASE_FACTORS):
+                iq *= _GAIN_PHASE_FACTORS[rx_gain]
         if self._section_completion[slot]:
             if (
                 np.array_equal(self._sections[slot], iq, equal_nan=True)
@@ -120,7 +128,8 @@ class IQAccumCluster(SensorCluster):
             raise ClusterCollisionError("different IQ accumulation data for an existing section")
         self._adc_peak[slot] = adc_peak
         self._sections[slot] = iq
-        self.config_generation[position] = int(payload.config_generation)
+        self._board_generation[board_index] = generation
+        self.config_generation[position] = generation
         self._counts[slot] = int(payload.accumulated_chunks)
         self._coverage_hashes[slot] = int(payload.coverage_hash)
         self._flags[slot] = int(payload.flags)
@@ -131,7 +140,7 @@ class IQAccumCluster(SensorCluster):
         self.gain_mode[slot] = int(getattr(payload, "gain_mode", 0))
         self.dropped_windows[slot] = int(getattr(payload, "dropped_windows", 0))
         self._section_completion[slot] = True
-        if np.all(self._section_completion[position]):
+        if self.vector_chunks == 1 or self._section_completion[position].all():
             self._mark_sensor_position_complete(position)
         return True
 
@@ -186,6 +195,12 @@ class IQAccumCluster(SensorCluster):
     @property
     def section_completion(self):
         return self._section_completion
+
+    @property
+    def input_coverage(self):
+        """Fraction of the source window accumulated per antenna, counting missing sections as zero."""
+        window_chunks = (self.source_chunk_end - self.source_chunk_start) & 0xFFFFFFFF
+        return np.maximum(self._counts, 0).sum(axis=-1) / window_chunks
 
     @property
     def coverage_consistent(self):

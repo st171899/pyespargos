@@ -3,6 +3,7 @@ import json
 
 from PyQt6.QtCore import pyqtSlot
 from demos.custom.common.iq_application import IQController
+from demos.custom.common.radar_trigger import demo_iq_config
 
 
 class RadarIQController(IQController):
@@ -10,7 +11,7 @@ class RadarIQController(IQController):
     def get_config_json(self):
         try:
             for board in self.pool.boards:
-                config = board.iq.get_config()
+                config = demo_iq_config(board.iq.get_config())
                 ids = {a for a, mode in enumerate(config["modes"]) if mode == "iq_rx"}
                 if not ids:
                     continue

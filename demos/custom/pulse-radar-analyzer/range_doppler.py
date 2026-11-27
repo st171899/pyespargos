@@ -10,8 +10,8 @@ from functools import lru_cache
 import numpy as np
 import time
 
-from doppler import C, strongest_horizontal_power
-from receive_beam import fixed_beam_power
+from doppler import C
+from radar_batch import coverage_fingerprint, source_group
 
 
 @dataclass
@@ -33,6 +33,29 @@ def accumulation_response(frequency_hz, count, step_seconds):
     """Complex response of an M-term normalized boxcar, stable at comb peaks."""
     cycles = np.remainder(np.asarray(frequency_hz) * step_seconds + 0.5, 1.0) - 0.5
     return np.exp(1j*np.pi*(count-1)*cycles) * np.sinc(count*cycles) / np.sinc(cycles)
+
+
+def accumulation_center(count, step, skip):
+    if not skip:
+        return (count - 1) * step / 2
+    groups, tail = divmod(count, skip - 1)
+    skipped = (skip - 1) * groups * (groups - 1) // 2 + groups * tail
+    return ((count - 1) / 2 + skipped / count) * step
+
+
+def _accumulation_response(frequencies, count, step_seconds, skip):
+    if not skip:
+        return accumulation_response(frequencies, count, step_seconds)
+    groups, tail = divmod(count, skip - 1)
+    response = np.zeros_like(frequencies, dtype=np.complex128)
+    if groups:
+        response += groups * (skip - 1) * accumulation_response(
+            frequencies, groups, skip * step_seconds) * accumulation_response(
+            frequencies, skip - 1, step_seconds)
+    if tail:
+        response += tail * np.exp(2j*np.pi*frequencies * groups * skip * step_seconds) * accumulation_response(
+            frequencies, tail, step_seconds)
+    return response / count
 
 
 def minimal_replay(reference):
@@ -62,7 +85,9 @@ def accumulation_layout(source_start, source_end, vector, nominal, lane, coverag
         return None
     if nominal*vector == span:
         return lane, vector  # Full coverage has no missing source positions.
-    steps = {vector}
+    steps = {vector * stride for stride in range(1, 129)
+             if (span // vector + stride - 1) // stride == nominal}
+    steps.add(vector)
     if span % nominal == 0:
         steps.add(span//nominal)
     for step in sorted(steps):
@@ -83,6 +108,15 @@ def accumulation_layout(source_start, source_end, vector, nominal, lane, coverag
             if fingerprint == int(coverage_hash):
                 return source_offset, step
     return None
+
+
+def unbatched_accumulation_skip(start, end, vector, count, fingerprint):
+    """Ordinary 20 MSa/s accumulation omits every fourth input in long one-lane windows."""
+    span = (int(end) - int(start)) & 0xffffffff
+    if vector == 1 and span >= 256 and count == span - span // 4:
+        if coverage_fingerprint(int(start), span, count, 1, 4) == fingerprint:
+            return 4
+    return 0
 
 
 @lru_cache(maxsize=32)
@@ -175,7 +209,7 @@ class SampleRadar:
         self.records.clear()
         self.channels = 8
 
-    def append(self, index, traces, *, count=1, step=0, capture=None, partial=False):
+    def append(self, index, traces, *, count=1, step=0, capture=None, partial=False, skip=0):
         if self.records and index < next(iter(self.records)) and len(self.records) >= self.size:
             return False
         channels = max([self.channels] + [int(a)+1 for a in traces])
@@ -195,8 +229,8 @@ class SampleRadar:
         if not valid.any():
             return False
         if index in self.records:
-            old_data, old_valid, old_count, old_step, old_capture, old_partial = self.records[index]
-            if (count, step, capture) != (old_count, old_step, old_capture):
+            old_data, old_valid, old_count, old_step, old_capture, old_skip, old_partial = self.records[index]
+            if (count, step, capture, skip) != (old_count, old_step, old_capture, old_skip):
                 return False
             added = valid & ~old_valid
             if not added.any():
@@ -205,7 +239,7 @@ class SampleRadar:
             valid = valid | old_valid
             partial = partial or old_partial
         reorder = bool(self.records) and index < next(reversed(self.records))
-        self.records[int(index)] = (data, valid, max(1, int(count)), int(step), capture, bool(partial))
+        self.records[int(index)] = (data, valid, max(1, int(count)), int(step), capture, int(skip), bool(partial))
         if reorder:
             self.records = OrderedDict(sorted(self.records.items()))
         while len(self.records) > self.size:
@@ -218,9 +252,9 @@ class SampleRadar:
         if not records:
             return 0.0
         latest = records[-1][0]*256
-        spans = [(i*256+(r[2]-1)*r[3]/2, i*256+(r[2]-1)*r[3]/2+256)
-                 for i, r in records if max_age <= 0 or latest-i*256 <= max_age*sample_rate]
-        return (max(b for a, b in spans)-min(a for a, b in spans))/sample_rate
+        centers = [i * 256 + accumulation_center(r[2], r[3], r[5])
+                   for i, r in records if max_age <= 0 or latest-i*256 <= max_age*sample_rate]
+        return (max(centers) - min(centers) + 256) / sample_rate
 
     def alias_spacing(self, sample_rate, frequency, max_age=0):
         """Observed burst/window cadence, not a guaranteed unambiguous band.
@@ -261,18 +295,18 @@ class SampleRadar:
         run, previous, previous_capture = 0, None, None
         first = records[0][0]*256
         end = first
-        for index, (data, valid, count, step, capture, partial) in records:
+        for index, (data, valid, count, step, capture, skip, partial) in records:
             if previous is not None and (index != previous+1 or capture != previous_capture):
                 run += 1
             group = run if mode == 'bursts' else 0
             previous, previous_capture = index, capture
             start = index*256
-            end = max(end, start+256+(count-1)*step)
+            end = max(end, start + 256 + source_group(count - 1, skip) * step)
             offset = 0
             while offset < 256:
                 pulse, phase = divmod(start+offset, period)
                 length = min(period-phase, 256-offset)
-                key = (group, count, step, pulse)
+                key = (group, count, step, pulse, skip)
                 if key not in rows:
                     if (len(rows)+1)*self.channels*period > 8_388_608:
                         raise ValueError("Replay/history combination is too large; reduce history chunks/lanes or replay length.")
@@ -285,7 +319,7 @@ class SampleRadar:
         data = np.asarray([rows[k][0] for k in keys])
         valid = np.asarray([rows[k][1] for k in keys])
         times = np.asarray([k[3]*period-first for k in keys], np.float64)
-        centers = times+np.asarray([(k[1]-1)*k[2]/2 for k in keys])
+        centers = times + np.asarray([accumulation_center(k[1], k[2], k[4]) for k in keys])
         weight = valid.astype(np.float32)
         coherent = 0.0
         for group in sorted(set(k[0] for k in keys)):
@@ -296,10 +330,9 @@ class SampleRadar:
         partial = sum(int(r[-1]) for _, r in records)
         return keys, data, weight, times/sample_rate, (end-first)/sample_rate, coherent, int(sum(r[1].sum() for _, r in records)), partial
 
-    def maps(self, reference, sample_rate, frequency, velocities, delays, geometry,
-             *, mode='coherent', window='hann', suppress=False, max_age=0,
-             spacing_m=0.06, cancelled=None, direction=None):
-        """Range match once per pulse, then combine matched-filter slow-time phases.
+    def maps(self, reference, sample_rate, frequency, velocities, delays,
+             *, mode='coherent', window='hann', suppress=False, max_age=0, cancelled=None):
+        """Transform slow time per antenna and sum linear power across antennas.
 
         Every acquired chunk/verified averaged lane contributes. Pulses split
         across chunks are joined; multiple pulses per chunk stay separate.
@@ -307,8 +340,8 @@ class SampleRadar:
         """
         if self._worker is not None:
             return self._worker.maps(self,
-                (reference, sample_rate, frequency, velocities, delays, geometry),
-                dict(mode=mode, window=window, suppress=suppress, max_age=max_age, spacing_m=spacing_m, direction=direction),
+                (reference, sample_rate, frequency, velocities, delays),
+                dict(mode=mode, window=window, suppress=suppress, max_age=max_age),
                 cancelled)
         if mode not in ('coherent','bursts') or window not in ('hann','rectangular'):
             raise ValueError('Unknown Doppler strategy or time window')
@@ -323,7 +356,6 @@ class SampleRadar:
         if cancelled is not None and cancelled():
             return None
         period = len(reference)
-        geometry = np.asarray(geometry,int)
         velocities = np.asarray(velocities,np.float64)
         frequencies = -2*frequency*velocities/C
         delays,inverse = np.unique(np.asarray(delays,int)%period,return_inverse=True)
@@ -336,65 +368,81 @@ class SampleRadar:
         # partial raw chunks still use the exact per-delay energy calculation.
         whole = valid.all(axis=-1)
         empty = ~valid.any(axis=-1)
+        reference_energy = float(np.vdot(reference, reference).real)
         if np.all(whole | empty):
-            energy = np.broadcast_to(whole[:, :, None] * float(np.vdot(reference, reference).real),
-                                     correlations.shape).copy()
+            energy = whole[:, :, None] * reference_energy
         else:
             energy = np.maximum(np.fft.ifft(np.fft.fft(valid)*np.fft.fft(abs(reference)**2).conj()).real,0)[:,:,delays]
-        energy[energy < max(float(np.vdot(reference,reference).real)*1e-7,1e-12)] = 0
+        energy[energy < max(reference_energy*1e-7,1e-12)] = 0
         correlations = np.where(energy > 0,correlations,0)
-        centers = times+(period-1)/(2*sample_rate)+np.asarray([(k[1]-1)*k[2]/(2*sample_rate) for k in keys])
+        centers = times + (period - 1) / (2 * sample_rate) + np.asarray([
+            accumulation_center(k[1], k[2], k[4]) / sample_rate for k in keys])
         output = np.zeros((len(velocities),len(delays)),np.float64)
         total_weight = np.zeros(len(delays),np.float64)
         response_min,aligned = 1.,True
         groups = sorted(set(k[0] for k in keys))
         for group in groups:
-            members = np.asarray([k[0]==group for k in keys])
-            ids = np.flatnonzero(members)
+            ids = slice(None) if len(groups) == 1 else np.flatnonzero([k[0]==group for k in keys])
             t = centers[ids]
-            taper = np.ones(len(ids))
-            if window == 'hann' and len(ids)>1:
+            taper = np.ones(len(t))
+            if window == 'hann' and len(t)>1:
                 span = t.max()-t.min()+period/sample_rate
                 taper = np.sin(np.pi*(t-t.min()+period/(2*sample_rate))/span)**2
             coverage = energy[ids]*taper[:,None,None]
             denominator = coverage.sum(axis=0)
             values = correlations[ids].astype(np.complex64)
             if suppress:
-                mean = np.divide((values*taper[:,None,None]).sum(axis=0),denominator,
-                    out=np.zeros_like(denominator,dtype=np.complex128),where=denominator>1e-12)
+                summed = (values*taper[:,None,None]).sum(axis=0)
+                mean = np.divide(summed, denominator, out=np.zeros_like(summed),
+                                 where=denominator>1e-12)
                 values = values-mean[None]*energy[ids]
             weighted = (values*taper[:,None,None]).astype(np.complex64)
-            numerator = np.zeros((len(velocities),self.channels,len(delays)),np.complex128)
-            integrations = sorted(set((keys[i][1],keys[i][2]) for i in ids))
-            for count,step in integrations:
-                local = np.asarray([keys[i][1:3]==(count,step) for i in ids])
+            numerator = None
+            group_keys = keys if isinstance(ids, slice) else [keys[i] for i in ids]
+            integrations = sorted({(k[1], k[2], k[4]) for k in group_keys})
+            for count, step, skip in integrations:
+                local = slice(None) if len(integrations) == 1 else np.asarray([
+                    (k[1], k[2], k[4]) == (count, step, skip) for k in group_keys])
                 spectrum = slow_time_spectrum(weighted[local],t[local],frequencies,
                     sample_rate,period,cancelled)
                 if spectrum is None:
                     return None
                 if count>1 and step%period==0:
-                    response = accumulation_response(frequencies,count,step/sample_rate)
+                    response = _accumulation_response(frequencies, count, step / sample_rate, skip)
                     response_min = min(response_min,float(np.min(abs(response)**2)))
-                    # Align only the boxcar sign about its centroid, without
+                    # Align averaging phases about their centroids, without
                     # amplifying attenuated/noisy samples or filling nulls.
-                    centered = (response*np.exp(-1j*np.pi*frequencies*(count-1)*step/sample_rate)).real
-                    spectrum *= np.where(abs(response)>1e-6,np.sign(centered),0)[:,None,None]
+                    valid_response = abs(response) > 1e-6
+                    if len(integrations) == 1:
+                        spectrum[~valid_response] = 0
+                    else:
+                        centered = response * np.exp(-2j*np.pi*frequencies *
+                            accumulation_center(count, step, skip) / sample_rate)
+                        rotation = np.divide(centered.conj(), abs(centered),
+                            out=np.zeros_like(centered), where=valid_response)
+                        spectrum *= rotation[:, None, None]
                 elif count>1:
                     aligned = False  # Averaging mixes different waveform phases.
-                numerator += spectrum
-            amplitude = np.divide(numerator,denominator[None],out=np.zeros_like(numerator),where=denominator[None]>1e-12)
+                if numerator is None:
+                    numerator = spectrum
+                else:
+                    numerator += spectrum
+            # Normalize each antenna for its own valid samples. Reduce squared
+            # magnitude directly, without allocating amplitude or power cubes.
+            inverse_energy = np.divide(1., denominator, out=np.zeros_like(denominator),
+                                       where=denominator > 1e-12)
+            norm2 = np.broadcast_to(inverse_energy**2, numerator.shape[1:])
+            power = np.einsum('vad,vad,ad->vd', numerator.real, numerator.real, norm2)
+            power += np.einsum('vad,vad,ad->vd', numerator.imag, numerator.imag, norm2)
             if suppress:
-                amplitude[np.isclose(frequencies,0,atol=1e-12)] = 0
-            spatial = np.zeros((len(velocities),*geometry.shape,len(delays)),np.complex64)
-            for row,col in np.ndindex(geometry.shape):
-                antenna = geometry[row,col]
-                if antenna>=0:
-                    spatial[:,row,col] = amplitude[:,antenna]
-            power = (strongest_horizontal_power(spatial,frequency,spacing_m) if direction is None
-                     else fixed_beam_power(spatial,frequency,spacing_m,direction))
+                power[np.isclose(frequencies,0,atol=1e-12)] = 0
+            if len(groups) == 1:
+                output = power
+                break
             group_weight = denominator.sum(axis=0)
             output += power*group_weight[None]
             total_weight += group_weight
-        output = np.divide(output,total_weight[None],out=np.zeros_like(output),where=total_weight[None]>0)
+        if len(groups) > 1:
+            np.divide(output,total_weight[None],out=output,where=total_weight[None]>0)
         return RadarResult(velocities,output[:,inverse],aperture,coherent,samples,len(groups),
                            period,response_min,partial,pulses=len(keys),averaging_aligned=aligned)
