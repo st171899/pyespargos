@@ -33,19 +33,21 @@ from demos.custom.common.application import CombinedArrayMixin
 
 from espargos import CHUNK_SAMPLES, DECIM_TO_FS, IQAccumCluster, SENSOR_COUNT
 from espargos._iq_calibration.reciprocity_fit import DisconnectedLinks
+from espargos.iq_receiver import IQCalibrationError
 from espargos.iq_tx_control import CalibrationMeasurementError
 from demos.custom.common.iq_application import ESPARGOSIQApplication
 from demos.custom.common.iq_waterfall import WaterfallImageProvider, power_db_row
-from radar_tx import RadarTransmitter, configure_receivers, calibrate_radar_timing, reset_radar_boards, calibration_receive_filters
+from radar_tx import RadarTransmitter, configure_receivers, calibrate_radar_timing, reset_radar_boards
 from radar_reference import ReferenceOnlyRadarPool
+from radar_transport import install_radar_transport
 from beamforming import (AZIMUTH_DEG, ELEVATION_DEG, planar_power, horizontal_power,
                          horizontal_mean_power, pulse_spectrum, range_angle_power)
 from clutter import RollingClutter
 from doppler import DopplerHistory
 from range_doppler import SampleRadar, minimal_replay, accumulation_layout, unbatched_accumulation_skip
 from range_origin import range_origin, range_indices
-from radar_batch import IQ_ACCUM_SKIP_LAST, RadarBatchGate, show_batch_message, source_group
-from radar_receiver import configure_radar_maintenance
+from radar_batch import IQ_ACCUM_SKIP_LAST, RadarBatchGate, show_batch_message
+from radar_receiver import install_radar_maintenance
 from radar_rx_controller import RadarIQController
 from radar_signal import resample_replay
 from radar_signal import chirp_reference, local_geometry, matched_filter_peaks
@@ -73,6 +75,37 @@ def pool_complex_to_width(z, w):
         edges = (np.arange(w) * n) // w
         return np.add.reduceat(z, edges, axis=-1)
     return z[..., (np.arange(w) * n) // w]
+
+
+def burst_relative_phase(windows, present, reference_id, fft_size, taper, corrections, width):
+    """Average simultaneous cross spectra over one Radar acquisition."""
+    cross = np.zeros((present.shape[1], fft_size), np.complex64)
+    pairs = present & present[:, reference_id : reference_id + 1]
+    for start in range(0, len(windows), 32):
+        end = start + 32
+        # Limit working memory for long bursts and zero-padded displays.
+        spectra = fft.fftshift(fft.fft(np.asarray(windows[start:end]) * taper, n=fft_size, axis=-1), axes=-1)
+        reference = spectra[:, reference_id : reference_id + 1]
+        cross += np.sum(np.where(pairs[start:end, :, None], spectra * reference.conj(), 0), axis=0)
+    cross *= corrections * corrections[reference_id].conj()
+    return pool_complex_to_width(cross, width)[None], pairs.any(axis=0, keepdims=True)
+
+
+def interval_waterfall_block(index, schedule, chunks):
+    """Locate an FFT row relative to the firmware's scheduled burst start."""
+    period, offset, length = schedule
+    wrap = 1 << 24
+    wire_index = index % wrap
+    offset %= period
+    if wire_index < offset:
+        return None
+    within_burst = (wire_index - offset) % period
+    if within_burst >= length:
+        return None
+    slot = within_burst % chunks
+    start = index - slot
+    count = min(chunks, length - within_burst + slot, wrap - wire_index + slot)
+    return start, slot, count
 
 
 def spatial_samples(traces, geometry):
@@ -125,11 +158,12 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
     dopplerFrameChanged = PyQt6.QtCore.pyqtSignal()
     radarConfigChanged = PyQt6.QtCore.pyqtSignal()
     radarStatusChanged = PyQt6.QtCore.pyqtSignal()
+    captureStatusChanged = PyQt6.QtCore.pyqtSignal()
 
     PING_TX_DEFAULTS = {
         "chirp_frames": 16,
         "bandwidth_hz": 40e6,
-        "fs_hz": 80e6,
+        "fs_hz": 40e6,
         "pings_per_256": 1,
         "tx_gain_db": 0,
     }
@@ -169,7 +203,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         parser.add_argument("--tx-calibration", choices=("monitor", "reciprocity"), default="reciprocity")
         parser.add_argument("--calibration-path", choices=("reference", "antenna_l", "antenna_r"),
                             help="Reciprocity uses the TX antenna port by default, or antenna_r for non-antenna TX outputs")
-        parser.add_argument("--timing-path", choices=("reference", "antenna_l", "antenna_r"), default="reference", help="TX/RX range-zero calibration path (reference network by default)")
+        parser.add_argument("--timing-path", choices=("reference", "antenna_l", "antenna_r"), help="Range-zero path (uses the TX antenna on a reference-only setup by default)")
         super().__init__(argv, argparse_parent=parser)
         self._render_state_lock = threading.RLock()
         self.radar_tx = None
@@ -181,12 +215,22 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         self._calibrated_tx_setup = None
         self._tx_calibration_valid = False
         self._radar_timing = None
+        self._timing_path_used = None
         self._tx_status = "Select transmit sensors, then apply and start."
         if self.args.calibration_path is None:
             self.args.calibration_path = ("reference" if self.args.tx_calibration == "monitor"
                                           else self._reciprocity_antenna_path(self.args.tx_output))
+        if self.args.timing_path is None:
+            array = self.get_initial_config("combined-array") or {}
+            master = array.get("boards", {}).get(array.get("reference-master"), {})
+            self.args.timing_path = self._reciprocity_antenna_path(self.args.tx_output) if master.get("reference-only") else "reference"
         self._tx_settings = {key: getattr(self.args, key) for key in ("frequency_mhz", "tx_gain_a", "tx_gain_b", "tx_bandwidth", "tx_output", "tx_azimuth", "tx_elevation", "tx_squint", "tx_calibration", "calibration_path", "timing_path")}
         self._tx_settings.update({key: self.get_initial_config("app", key) for key in self.PING_TX_DEFAULTS})
+        from radar_waveform import TX_SAMPLE_RATES
+        legacy_bandwidth = self.get_explicit_initial_config("app", "bandwidth_hz")
+        if self.get_explicit_initial_config("app", "fs_hz") is None and legacy_bandwidth in TX_SAMPLE_RATES:
+            self._tx_settings["fs_hz"] = legacy_bandwidth
+        self._tx_settings["bandwidth_hz"] = self._tx_settings["fs_hz"]
         self._tx_settings["tx_sensors"] = list(self.args.tx_sensors)
         self._tx_settings.update(waveform_editor=False, samples=256)
         self._live_tx_pending = False
@@ -250,11 +294,10 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         self._radar_delay_size = 256
         self._radar_last_render_time = 0.0
         self._doppler = DopplerHistory(int(self.appconfig.get("doppler_history") or 64), uniform=False)
-        self._doppler_indices = {}
         self._sample_radar = SampleRadar(1024, offload=True)
         self._radar_batch_gate = RadarBatchGate(allow_partial_array=True, allow_partial_single=True)
         self._radar_capture_meta = {}
-        self._doppler_info = "Waiting for IQ and a transmit reference."
+        self._accumulation_status = ""
         self._doppler_velocity = np.zeros(0)
         self._doppler_last_render = 0.0
         self._doppler_dirty = True
@@ -295,12 +338,16 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             self.initial_config["pool"]["hosts"] = self.pool.hosts
         else:
             additional_calibrate_args = super()._prepare_pool_init(additional_calibrate_args)
+        install_radar_transport(self.pool)
         return additional_calibrate_args
 
     def _create_receiver(self, owner):
+        self.request_mode(owner)
         self.radar_tx = RadarTransmitter(owner, self.args)
         self.radar_tx.configure()
-        return owner.iq
+        receiver = owner.iq
+        install_radar_maintenance(receiver)
+        return receiver
 
     def _array_groups(self):
         return getattr(getattr(getattr(self, "pool", None), "_geometry", None), "groups", {})
@@ -348,7 +395,6 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         members = {f"{self.pool.names[b]}.{a}" for b in EspargosPulseRadarAnalyzer._array_groups(self)[name]["boards"] for a in range(8)}
         tokens = members if selected else tokens - members
         self._tx_settings["tx_sensors"] = sorted(tokens)
-        self._check_tx_settings_calibration()
         self.txStateChanged.emit()
 
     def _ensure_receive_board(self):
@@ -363,10 +409,10 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         with self._render_state_lock:
             self._radar_last_valid_frame = None
             self._radar_batch_quality = None
+            self._accumulation_status = ""
             self._doppler.clear()
             self._sample_radar.clear()
             self._radar_capture_meta.clear()
-            self._doppler_indices.clear()
             self._doppler_dirty = True
             self._display_epoch = None
             self._display_epoch_time = -1.0
@@ -435,6 +481,8 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 self._doppler_velocity = np.zeros(0)
                 self.display_mode = mode
                 self._clear_receive_selection()
+                if self.iqcontrol is not None:
+                    self.iqcontrol.get_config_json()
                 self.block_acc.clear()
                 self.block_time.clear()
                 self.last_display_block = -1
@@ -661,18 +709,13 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         self._doppler_last_render = now
         self._doppler_dirty = False
         if self._tx_waveform is None:
-            self._show_doppler_error("Start ping transmission to calculate range and Doppler. Raw IQ without a transmit reference is not a range–velocity measurement.")
+            self._show_doppler_error("Start TX to measure range and Doppler.")
             return
         self._render_sample_radar()
         self._doppler_last_render = time.monotonic()  # Rest between expensive frames.
 
-    @PyQt6.QtCore.pyqtProperty(str, notify=radarConfigChanged)
-    def dopplerProcessingInfo(self):
-        return self._doppler_info
-
     def _show_doppler_error(self, message):
-        self._doppler_info = message
-        self._radar_status = "Doppler search needs different settings."
+        self._radar_status = message
         floor = np.empty((self.delaySize, self.angleSize, 4), np.uint8)
         floor[:] = (68, 1, 84, 255)
         self.radarConfigChanged.emit()
@@ -681,11 +724,8 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
 
     def _render_sample_radar(self):
         if not self._sample_radar.records:
-            self._doppler_info = getattr(self, "_doppler_rejection", None) or "Waiting for sample-timestamp data."
             # Keep the previous texture while the next observation fills.
-            self.radarConfigChanged.emit()
-            self._radar_status = ("Holding previous frame; accumulated coverage was rejected."
-                                  if getattr(self, "_doppler_rejection", None) else "Waiting for valid IQ chunks.")
+            self._radar_status = getattr(self, "_doppler_rejection", None) or "Waiting for valid IQ."
             self.radarStatusChanged.emit()
             return
         cfg = self._reference_ping_config()
@@ -738,46 +778,36 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         self._doppler_velocity = velocity
         self._radar_angle_size, self._radar_delay_size = bins, hi-lo
         dv = espargos.constants.SPEED_OF_LIGHT/(2*frequency*max(result.coherent_s, 1/rate))
-        step = float(velocity[1]-velocity[0])
-        coverage = sum(np.count_nonzero(record[1]) for record in self._sample_radar.records.values()) / max(1, int(self._display_config.get("trigger", {}).get("pulses", len(self._sample_radar.records)))*len(self._rx_sensor_ids())*CHUNK_SAMPLES)
-        self._radar_status = f"Pulse Doppler · Power sum · {rx_antennas} RX antennas · {coverage:.0%} coverage · {result.pulses} matched pulses · {result.aperture_s*1000:.4g} ms acquired · Δv ≈ {dv:.4g} m/s · grid {step:.4g} m/s"
-        if quality is not None:
-            estimate = "Range only · velocity unavailable" if range_only else f"Δv ≈ {dv:.4g} m/s · grid {step:.4g} m/s"
-            self._radar_status = f"{quality[0]} · {result.aperture_s*1000:.4g} ms acquired · {estimate}"
+        capture = quality[0] if quality is not None else getattr(self, "_accumulation_status", "")
+        if not capture:
+            capture = f"Arrived: {result.pulses} pulses"
+        range_info = EspargosPulseRadarAnalyzer._range_plot_info(self, len(reference))
         aliases = self._sample_radar.alias_spacing(rate, frequency, max_age)
-        details = (f"Capture-gap aliases ≈ {aliases:.4g} m/s apart; no guaranteed unambiguous band."
-                   if aliases is not None else "No guaranteed unambiguous band from these captures.")
-        if trigger.get("mode") == "radar":
-            count = int(getattr(self, "_radar_actual_count", trigger.get("accumulation_chunks", 8)))
+        if quality is not None and quality[1]:
             pri = int(trigger["interval_chunks"]) * CHUNK_SAMPLES / rate
-            observation_s = int(trigger["pulses"]) * pri
-            stride = int(getattr(self, "_radar_actual_stride", 1))
-            vector = int(trigger.get("vector_chunks", 1))
-            skip = getattr(self, "_radar_actual_skip", 0)
-            last_group = source_group(count - 1, skip) if skip else (count - 1) * stride
-            span_us = (last_group * vector + 1) * CHUNK_SAMPLES / rate * 1e6
-            coverage_fraction = count*vector/int(trigger["interval_chunks"])
-            vmax = espargos.constants.SPEED_OF_LIGHT / (4 * frequency * pri)
-            range_period = len(reference) * self.radarMetersPerSample
-            bandwidth = min(rate, float(cfg.get("bandwidth_hz", rate)))
-            dr = espargos.constants.SPEED_OF_LIGHT / (2 * max(bandwidth, 1))
-            details = (f"PRI {pri*1e6:.4g} µs · {count} chunks/sum · {coverage_fraction:.0%} accumulated · aperture {span_us:.4g} µs"
-                       f" · nominal band ±{vmax:.4g} m/s · requested observation {observation_s:.4g} s"
-                       f" · ΔR ≈ {dr:.4g} m · periodic range {range_period:.4g} m"
-                       f" · max averaging loss {-10*np.log10(max(result.minimum_response, 1e-12)):.2g} dB")
-            if quality is not None and quality[1] > 1:
-                details += f" · received pulse grid aliases every {2*vmax/quality[1]:.4g} m/s"
-        if not range_only and step > dv:
-            details += " Narrow limits for a finer grid."
-        if result.minimum_response < 1e-6:
-            details += " Averaging nulls hide some velocities."
-        if not result.averaging_aligned:
-            details += " Averaging mixes waveform phases."
-        self._doppler_info = details
+            aliases = espargos.constants.SPEED_OF_LIGHT / (2 * frequency * pri * quality[1])
+        velocity_info = "Velocity unavailable" if range_only else f"Δv ≈ {dv:.4g} m/s"
+        if not range_only and aliases is not None:
+            velocity_info += f" · velocity aliases every {aliases:.4g} m/s"
+        self._radar_status = f"{capture}\n{range_info} · {velocity_info}"
         self.radarConfigChanged.emit()
         self.radarStatusChanged.emit()
         self._radar_last_valid_frame = time.monotonic()
         publish_map(self, pixels, True)
+
+    def _range_plot_info(self, period):
+        rate = self._spectrum_sample_rate_hz
+        alias = period * espargos.constants.SPEED_OF_LIGHT / (2 * rate)
+        config = self._reference_ping_config()
+        if config.get("waveform_editor"):
+            return f"Range aliases every {alias:.4g} m"
+        tx_args = getattr(getattr(self, "radar_tx", None), "args", None)
+        rx_filter = self._display_config.get("filter_bw_mhz", 0) * 1e6
+        tx_filter = getattr(tx_args, "tx_bandwidth", 0) * 1e6
+        bandwidth = min(rate, float(config.get("bandwidth_hz", rate)),
+                        rx_filter or rate, tx_filter or rate)
+        resolution = espargos.constants.SPEED_OF_LIGHT / (2 * max(bandwidth, 1))
+        return f"ΔR ≈ {resolution:.4g} m · range aliases every {alias:.4g} m"
 
     def _render_radar_heatmap(self, traces, additional_snapshots=()):
         """Render available samples, using calibration and matched filtering when available."""
@@ -833,17 +863,16 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         inputs = np.stack(snapshots) if additional_snapshots else samples
         power_map = scan(inputs, getattr(self, "_spectrum_center_hz", 2400e6), espargos.constants.ANTENNA_SEPARATION)
 
-        processing = "Matched-filtered" if self._tx_waveform is not None else "Raw IQ (TX inactive)"
-        calibration = "calibrated" if calibration_ready else "uncalibrated"
-        status = f"{processing} · {calibration} · {len(traces)}/{EspargosPulseRadarAnalyzer._processing_channels(self)} antennas"
+        status = "" if calibration_ready else "RX uncalibrated"
+        if self._tx_waveform is None:
+            status = "TX inactive"
         if getattr(self, "_display_config", {}).get("trigger", {}).get("mode") == "radar":
-            status += f" · {len(snapshots)} snapshot" + ("s" if len(snapshots) != 1 else "")
             if not any(np.any(np.count_nonzero(np.isin(geometry, tuple(s)), axis=1) >= 2)
                        for s in (traces, *additional_snapshots)):
-                status += " · Azimuth unavailable"
-        EspargosPulseRadarAnalyzer._publish_radar_heatmap(self, power_map, geometry, reference, status)
+                status = "Azimuth unavailable"
+        EspargosPulseRadarAnalyzer._publish_radar_heatmap(self, power_map, geometry, reference, status, period)
 
-    def _publish_radar_heatmap(self, power_map, geometry, reference, status):
+    def _publish_radar_heatmap(self, power_map, geometry, reference, status, period=None):
         matched_gain_squared = 1.0
         if reference is not None:
             matched_gain_squared = max(1e-12, float(np.vdot(reference, reference).real) * reference.size)
@@ -864,7 +893,14 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             self.radarConfigChanged.emit()
 
         quality = getattr(self, "_radar_batch_quality", None)
-        self._radar_status = f"{status} · {quality[0]}" if quality is not None else status
+        capture = quality[0] if quality is not None else getattr(self, "_accumulation_status", "")
+        if getattr(self, "_tx_waveform", None) is not None and period is not None:
+            info = EspargosPulseRadarAnalyzer._range_plot_info(self, period)
+            if not np.isfinite(getattr(self, "radarZeroSample", np.nan)):
+                info += " · Range zero uncalibrated"
+            self._radar_status = "\n".join(filter(None, (capture, " · ".join(filter(None, (info, status))))))
+        else:
+            self._radar_status = "\n".join(filter(None, (capture, status)))
         self.radarStatusChanged.emit()
 
         self._radar_last_valid_frame = time.monotonic()
@@ -994,11 +1030,9 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             return
         samples = spatial_samples(corrected, geometry)
 
-        EspargosPulseRadarAnalyzer._publish_angle_estimate(
-            self, samples, len(traces),
-            "Matched-filtered IQ" if self._tx_waveform is not None else "Received IQ (TX inactive)")
+        EspargosPulseRadarAnalyzer._publish_angle_estimate(self, samples)
 
-    def _publish_angle_estimate(self, samples, antennas, processing):
+    def _publish_angle_estimate(self, samples):
         # Conventional delay-and-sum response (ATWC Lecture 4, Eqs. 4.1–4.2).
         # Evaluate the spatial DTFT directly at physical look directions.
         power_2d = planar_power(samples, self._spectrum_center_hz, espargos.constants.ANTENNA_SEPARATION)
@@ -1018,7 +1052,8 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         # and the angle readout use the same response and coordinate mapping.
         spectrum = power_2d[peak_row]
         self._angle_spectrum = (spectrum / np.max(spectrum)).astype(np.float32)
-        self._angle_status = f"{processing}: {antennas}/{len(self._rx_sensor_ids())} RX antennas; conventional beamforming; azimuth cut at {self._elevation_estimate_deg:.1f}° elevation."
+        quality = getattr(self, "_radar_batch_quality", None)
+        self._angle_status = quality[0] if quality is not None else getattr(self, "_accumulation_status", "")
         self.angleChanged.emit()
 
     def _set_fft_size(self, n):
@@ -1042,10 +1077,11 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
 
     def _current_ping_config(self):
         """Return the live UI-config snapshot used to build the TX ping waveform."""
+        rate = float(self._tx_settings["fs_hz"])
         return {
             "chirp_frames": int(self._ping_config_value("chirp_frames", self.PING_TX_DEFAULTS["chirp_frames"])),
-            "bandwidth_hz": float(self._ping_config_value("bandwidth_hz", self.PING_TX_DEFAULTS["bandwidth_hz"])),
-            "fs_hz": float(self._ping_config_value("fs_hz", self.PING_TX_DEFAULTS["fs_hz"])),
+            "bandwidth_hz": rate,
+            "fs_hz": rate,
             "pings_per_256": int(self._ping_config_value("pings_per_256", self.PING_TX_DEFAULTS["pings_per_256"])),
             "tx_gain_db": float(self._ping_config_value("tx_gain_db", self.PING_TX_DEFAULTS["tx_gain_db"])),
         }
@@ -1058,20 +1094,21 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         from radar_waveform import pulse_waveform
         return pulse_waveform(self._current_ping_config() if config is None else config)
 
-    def _matched_filter(self, iq):
+    def _matched_filter(self, iq, *, cyclic=False):
         """Return chirp correlation and pulse starts in RX-window coordinates."""
         if self._tx_waveform is None:
             return np.zeros(len(iq), dtype=np.complex64), np.zeros(len(iq), dtype=np.float32), []
         config = self._reference_ping_config()
-        reference, burst_length = receive_chirp_reference(self._tx_waveform, config, getattr(self, "_spectrum_sample_rate_hz", 80e6))
+        reference, _ = receive_chirp_reference(self._tx_waveform, config, getattr(self, "_spectrum_sample_rate_hz", 80e6))
         received = np.asarray(iq, dtype=np.complex64)
         if reference.size == 0 or received.size == 0:
             return np.zeros(received.size, dtype=np.complex64), np.zeros(received.size, dtype=np.float32), []
         # Full correlation index M-1 is lag zero: output k now means a
         # reference starting at received sample k, for odd and even lengths.
-        correlation = np.convolve(received, np.conj(reference[::-1]), mode="full")[reference.size - 1 : reference.size - 1 + received.size]
+        window = np.concatenate((received, received[:reference.size - 1])) if cyclic else received
+        correlation = np.convolve(window, np.conj(reference[::-1]), mode="full")[reference.size - 1 : reference.size - 1 + received.size]
         plotted_correlation = np.abs(correlation).astype(np.float32)
-        peaks = matched_filter_peaks(received, reference, correlation)
+        peaks = matched_filter_peaks(received, reference, correlation, cyclic=cyclic)
         return correlation, plotted_correlation, peaks
 
     def _angle_matched_trace(self, iq, reference=None):
@@ -1132,16 +1169,14 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             integer_keys = {"tx_gain_a", "tx_gain_b", "tx_bandwidth", "chirp_frames", "pings_per_256"}
             if key in integer_keys:
                 value = int(value)
-            if key == "fs_hz":
+            if key in ("fs_hz", "bandwidth_hz"):
                 from radar_waveform import TX_SAMPLE_RATES, DAC_RATE_HZ
                 if value not in TX_SAMPLE_RATES:
                     return
-                self._tx_settings["bandwidth_hz"] = min(self._tx_settings["bandwidth_hz"], value)
+                self._tx_settings.update(fs_hz=value, bandwidth_hz=value)
                 maximum = int(8192 * value / DAC_RATE_HZ)
                 self._tx_settings["samples"] = min(self._tx_settings["samples"], maximum)
                 self.txcontrol.data["samples"] = self._tx_settings["samples"]
-            if key == "bandwidth_hz":
-                value = min(float(value), self._tx_settings.get("fs_hz", 80e6))
             if key in ("tx_gain_a", "tx_gain_b") and not self.txcontrol.data["unlocked"]:
                 value = min(2 if key == "tx_gain_a" else 0, max(0, value))
             previous = self._tx_settings[key]
@@ -1159,7 +1194,6 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             if key == "tx_squint":
                 self.txcontrol.data["beams"][0]["squint"] = bool(value)
                 self._tx_settings["beams"] = copy.deepcopy(self.txcontrol.data["beams"][:self.txcontrol.data["count"]])
-            self._check_tx_settings_calibration()
             self._queue_live_tx()
 
     @staticmethod
@@ -1194,19 +1228,16 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             else:
                 tokens.discard(token)
         self._tx_settings["tx_sensors"] = sorted(tokens)
-        self._check_tx_settings_calibration()
         self.txStateChanged.emit()
 
     @staticmethod
     def _tx_setup(settings):
         # Method/path select the next measurement; editing them changes no
         # running hardware and cannot invalidate an existing measurement.
-        keys = ("frequency_mhz", "tx_gain_a", "tx_gain_b", "tx_bandwidth", "tx_output")
-        return tuple(settings[k] for k in keys) + (tuple(sorted(settings["tx_sensors"])), settings.get("timing_path", "reference"), settings.get("fs_hz", 80e6), settings.get("samples", 256))
-
-    def _check_tx_settings_calibration(self):
-        if self.iqcontrol is not None and self._tx_setup(self._tx_settings) != self._calibrated_tx_setup:
-            self.iqcontrol._set_sync_needed(True)
+        from radar_waveform import replay_samples
+        keys = ("frequency_mhz", "tx_bandwidth", "tx_output")
+        return tuple(settings[k] for k in keys) + (tuple(sorted(settings["tx_sensors"])),
+                                                   replay_samples(settings, settings.get("samples", 256)))
 
     @PyQt6.QtCore.pyqtSlot()
     def startTx(self):
@@ -1244,10 +1275,14 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 # returning the controls to earlier values cannot revive it.
                 self._calibrated_tx_setup = None
                 self._tx_calibration_valid = False
+                self._radar_timing = None
+                self.pool.calibrations = self.pool.calibrations.select(direction="rx")
             if not live:
                 self._stop_ping_tx()
             self.radar_tx = candidate
-            if live and self._tx_setup(settings) == self._tx_setup(vars(previous.args)):
+            gains = ("tx_gain_a", "tx_gain_b")
+            if (live and self._tx_setup(settings) == self._tx_setup(vars(previous.args))
+                    and all(settings[key] == getattr(previous.args, key) for key in gains)):
                 candidate.session = previous.session
             else:
                 candidate.configure()
@@ -1292,7 +1327,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         result, error = outcome
         if error is None:
             self._ensure_receive_board()
-        for name in ("_doppler", "_sample_radar", "_doppler_indices", "_radar_capture_meta"):
+        for name in ("_doppler", "_sample_radar", "_radar_capture_meta"):
             history = getattr(self, name, None)
             if history is not None:
                 history.clear()
@@ -1306,8 +1341,10 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             if self._tx_calibrating:
                 valid = error is None and result is not None and result[2]
                 self._tx_calibration_valid = valid
-                self.iqcontrol._end_reference(valid)
-                self._check_tx_settings_calibration()
+                if not valid:
+                    self._radar_timing = None
+                self.iqcontrol._end_reference(self.pool.iq.calibration is not None
+                                              and self.iqcontrol.capture_valid is not False)
             else:
                 self.iqcontrol._correction_cache.clear()
         self._tx_calibrating = False
@@ -1316,7 +1353,8 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             self.appconfig.set(self._active_ping_config)
             if self.remove_los:
                 self._reset_clutter()
-        calibrated = self.iqcontrol is not None and not self.iqcontrol.syncNeeded
+        calibrated = (self.iqcontrol is not None and not self.iqcontrol.syncNeeded
+                      and self._tx_calibration_valid and self._radar_timing is not None)
         self._tx_status = (
             f"TX failed: {error}" if error else (("ESPARGOS TX running · TX/RX phase and timing calibrated." if calibrated else "ESPARGOS TX running · Use Sync + Calibration to calibrate TX and RX.") if result is not None else "TX stopped.")
         )
@@ -1327,12 +1365,6 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         self.angleChanged.emit()
         self.txStateChanged.emit()
 
-    @PyQt6.QtCore.pyqtSlot(float, int, float, int)
-    def _start_ping_tx(self, gain, chirp_frames, bandwidth_hz, pings_per_256):
-        for key, value in dict(tx_gain_db=gain, chirp_frames=chirp_frames, bandwidth_hz=bandwidth_hz, pings_per_256=pings_per_256).items():
-            self.setTxSetting(key, value)
-        self.startTx()
-
     def _stop_ping_tx(self):
         """Synchronous mute for the worker and application shutdown."""
         with self._tx_lock:
@@ -1340,7 +1372,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 self.radar_tx.stop()
             self._tx_waveform = None
             self._active_ping_config = None
-            for name in ("_doppler", "_sample_radar", "_doppler_indices", "_radar_capture_meta"):
+            for name in ("_doppler", "_sample_radar", "_radar_capture_meta"):
                 history = getattr(self, name, None)
                 if history is not None:
                     history.clear()
@@ -1395,7 +1427,19 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
 
     @PyQt6.QtCore.pyqtProperty(int, notify=traceSampleCountChanged)
     def traceSampleCount(self):
-        return CHUNK_SAMPLES if self._display_config.get("trigger", {}).get("mode") == "radar" else self.fft_size
+        trigger = self._display_config.get("trigger", {})
+        if trigger.get("mode") in ("radar", "accumulate"):
+            return min(self.fft_size, int(trigger.get("vector_chunks", 1)) * CHUNK_SAMPLES)
+        return self.fft_size
+
+    @PyQt6.QtCore.pyqtProperty(str, notify=captureStatusChanged)
+    def captureStatus(self):
+        quality = getattr(self, "_radar_batch_quality", None)
+        return quality[0] if quality is not None else self._accumulation_status
+
+    @PyQt6.QtCore.pyqtProperty(bool, notify=traceSampleCountChanged)
+    def accumulatedCapture(self):
+        return self._display_config.get("trigger", {}).get("mode") in ("radar", "accumulate")
 
     @PyQt6.QtCore.pyqtProperty(float, constant=True)
     def adcFullScale(self):
@@ -1461,7 +1505,8 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
     @PyQt6.QtCore.pyqtProperty(float, notify=radarConfigChanged)
     def radarZeroSample(self):
         timing = self._radar_timing
-        if timing is None or not self._tx_calibration_valid or (self.iqcontrol is not None and self.iqcontrol.syncNeeded):
+        if (timing is None or not self._tx_calibration_valid
+                or (self.iqcontrol is not None and self.iqcontrol.syncNeeded)):
             return float("nan")
         # TX probes bypass TX delay correction. Include the correction applied
         # to the restored waveform, then average circularly across replay wrap.
@@ -1472,7 +1517,27 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         samples = getattr(args, "samples", CHUNK_SAMPLES)
         period = samples / getattr(args, "fs_hz", 80e6)
         phase = np.mean(np.exp(2j * np.pi * np.asarray(delays) / period))
-        return float((np.angle(phase) % (2 * np.pi)) * period / (2 * np.pi) * self._spectrum_sample_rate_hz)
+        zero = (np.angle(phase) % (2 * np.pi)) * period / (2 * np.pi) * self._spectrum_sample_rate_hz
+        if getattr(self, "display_mode", None) in ("ping", "radar", "angle"):
+            cfg = self._reference_ping_config()
+            # Chirp-only templates start at the first RX sample of the active
+            # chirp. Doppler instead correlates against the entire replay.
+            zero += np.ceil(cfg.get("reference_delay_samples", 0) * self._spectrum_sample_rate_hz / cfg.get("fs_hz", 80e6))
+        return float(zero)
+
+    def _ping_origin(self, size):
+        """Return aligned coordinates only for calibrated, chunk-periodic IQ."""
+        if self._tx_waveform is None or self.iqcontrol is None or not self.iqcontrol.apply_calibration:
+            return None
+        zero = self.radarZeroSample
+        if not np.isfinite(zero):
+            return None
+        cfg = self._reference_ping_config()
+        source_period = len(self._tx_waveform) if cfg.get("waveform_editor") else CHUNK_SAMPLES // cfg["pings_per_256"]
+        period = source_period * self._spectrum_sample_rate_hz / cfg.get("fs_hz", 80e6)
+        if not period.is_integer() or period < 1 or CHUNK_SAMPLES % int(period) or size % int(period):
+            return None
+        return range_origin(zero % period)[0]
 
     @PyQt6.QtCore.pyqtSlot(float, result=str)
     def radarColorbarLabel(self, fraction):
@@ -1517,10 +1582,11 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 self._sample_radar.clear()
                 self._doppler_rejection = None
                 self._doppler_dirty = True
-            self._doppler_indices.clear()
             self._radar_capture_meta.clear()
             self.active_board = index
             self._clear_receive_selection()
+            if self.iqcontrol is not None:
+                self.iqcontrol.get_config_json()
             self.boardSelectionChanged.emit()
             self._angle_estimate_deg = float("nan")
             self._elevation_estimate_deg = float("nan")
@@ -1644,27 +1710,31 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             iq = self._sample_windows[antid].copy()
             self._time_trace_consumed[antid] = generation
 
-        i_series.replace([PyQt6.QtCore.QPointF(x, float(y)) for x, y in enumerate(iq.real)])
-        q_series.replace([PyQt6.QtCore.QPointF(x, float(y)) for x, y in enumerate(iq.imag)])
         correlation_limit = 1.0
+        peaks = []
         if self.display_mode == "ping" and getattr(self, "_tx_waveform", None) is not None:
-            _, correlation, peaks = self._matched_filter(iq)
+            origin = self._ping_origin(iq.size)
+            if origin is not None:
+                iq = np.roll(iq, -origin)
+            _, correlation, peaks = self._matched_filter(iq, cyclic=origin is not None)
             correlation_series.replace([PyQt6.QtCore.QPointF(x, float(y)) for x, y in enumerate(correlation)])
             peak_series.replace([PyQt6.QtCore.QPointF(index, float(correlation[index])) for index in peaks])
             correlation_limit = max(float(np.max(np.abs(correlation))), 1.0) if correlation.size else 1.0
         else:
             correlation_series.replace([])
             peak_series.replace([])
+        i_series.replace([PyQt6.QtCore.QPointF(x, float(y)) for x, y in enumerate(iq.real)])
+        q_series.replace([PyQt6.QtCore.QPointF(x, float(y)) for x, y in enumerate(iq.imag)])
         magnitude = np.abs(iq)
-        rms = float(np.sqrt(np.mean(np.square(magnitude), dtype=np.float64)))
-        peak = float(np.max(magnitude)) if magnitude.size else 0.0
+        rms = float(np.sqrt(np.mean(np.square(magnitude, dtype=np.float64)))) if magnitude.size else 0.0
+        peak = float(np.max(magnitude, initial=0))
 
         def dbfs(value):
             return float(20 * np.log10(value / ADC_FULL_SCALE)) if value > 0 else float("-inf")
 
         result = {"rmsDbfs": dbfs(rms), "peakDbfs": dbfs(peak)}
         if self.display_mode == "ping":
-            result["pingIndices"] = ", ".join(str(index) for index in peaks) if getattr(self, "_tx_waveform", None) is not None else ""
+            result["pingIndices"] = ", ".join(map(str, peaks))
             result["correlationLimit"] = correlation_limit
         return result
 
@@ -1703,7 +1773,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         # library callback fires. A fixed display delay cannot ensure this.
         radar = getattr(self, "_display_config", {}).get("trigger", {}).get("mode") == "radar"
         if len(boards) == 1 and not radar:
-            return True
+            return bool(cluster.completion[boards[0]].any())
         if cluster.settled:
             return True
         # Keep this per-packet predicate small. Roles only change when a
@@ -1794,14 +1864,14 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 self._sample_radar.clear()
                 self._sample_radar.channels = 8*len(boards)
                 self._radar_capture_meta.clear()
-                self._doppler_indices.clear()
                 # A static clutter estimate can survive missed heatmap pulses.
                 # Doppler and other modes keep one observation per burst.
                 if not self._radar_batch_gate.spatial:
                     self._doppler.clear()
                 self._doppler_rejection = None
                 sets = self._sets_from_clusters(batch, boards, selected, trigger)
-                self._radar_batch_quality = self._summarize_radar_batch(batch, sets, boards, trigger)
+                self._radar_batch_quality = self._summarize_radar_batch(batch, sets, trigger)
+                self.captureStatusChanged.emit()
                 yielded_batch = True
                 yield sets
             if not yielded_batch:
@@ -1817,43 +1887,41 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             self._radar_batch_gate.reset()
         yield self._sets_from_clusters(clusters, boards, selected, trigger)
 
-    def _summarize_radar_batch(self, batch, sets, boards, trigger):
+    def _summarize_radar_batch(self, batch, sets, trigger):
         expected = int(trigger["pulses"])
         cycle = self._radar_batch_gate.key[4]
         slots = {cluster.window_index % cycle for _, cluster in batch}
-        span = (max(slots) - min(slots)) / max(1, expected - 1)
         sensors = self._rx_sensor_ids()
         lanes = int(trigger.get("vector_chunks", 1))
-        covered = set()
-        counts = [0] * len(boards)
+        arrived = 0
         first_pulse = {}
         pulse_interval = int(trigger["interval_chunks"])
         pulse_stride = 0
         for index, traces in sets:
             capture = self._radar_capture_meta.get(index, {}).get("capture", index)
+            arrived += len(traces)
             for antenna in traces:
-                covered.add(antenna)
-                counts[antenna // 8] += 1
                 if pulse_stride != 1:
                     gap = capture - first_pulse.setdefault(antenna, capture)
                     pulse_stride = gcd(pulse_stride, gap // pulse_interval)
-        per_board = []
-        for i, board in enumerate(boards):
-            possible = expected * lanes * sum(a // 8 == i for a in sensors)
-            if possible:
-                per_board.append(f"{self.pool.names[board]} {counts[i] / possible:.1%}")
-        text = f"Pulses {len(slots)}/{expected} · span {span:.0%} · RX {len(covered)}/{len(sensors)} antennas"
-        if per_board:
-            text += " · coverage " + ", ".join(per_board)
+        nominal = batch[0][1].nominal_chunks
+        accumulated = nominal * lanes / pulse_interval
+        coverage = arrived / max(1, expected * lanes * len(sensors))
+        text = f"Accumulated: {accumulated:.0%} of PRI · Arrived: {len(slots)}/{expected} pulses ({coverage:.0%} channel coverage)"
         return text, pulse_stride
 
     def _sets_from_clusters(self, clusters, boards, selected, trigger):
         """Split accumulated vectors into ordered 256-sample display sets."""
-        radar_batch = trigger.get("mode") == "radar"
+        mode = trigger.get("mode")
+        radar_batch = mode == "radar"
         positions = {channel: (b, r, c) for channel, b, r, c in selected}
         cells = tuple(positions.values())
         sets = []
         for arrived, cluster in clusters:
+            accumulated = isinstance(cluster, IQAccumCluster)
+            if (mode == "accumulate" and not accumulated
+                    or mode in ("interval", "signal") and accumulated):
+                continue
             present = np.zeros_like(cluster.completion)
             usable = None
             if radar_batch and isinstance(cluster, IQAccumCluster):
@@ -1862,7 +1930,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 present[board, row, col] = cluster.completion[board, row, col] and (usable is None or (board,row,col) in usable)
             if not np.any(present) or (len(boards) > 1 and usable is None and not all(present[b, r, c] for _, b, r, c in selected)):
                 continue
-            if isinstance(cluster, IQAccumCluster):
+            if accumulated:
                 epoch = ("accum", tuple(np.unique(cluster.config_generation[boards[0]][present[boards[0]]])) if len(boards) == 1 else tuple((b, tuple(np.unique(cluster.config_generation[b][present[b]]))) for b in boards))
                 if radar_batch:
                     generation = self._radar_batch_gate.key[2]
@@ -1882,7 +1950,6 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                     self._sample_radar.clear()
                     self._doppler_rejection = None
                     self._doppler_dirty = True
-                self._doppler_indices.clear()
                 self._radar_capture_meta.clear()
                 self._display_epoch = epoch
                 if getattr(self, "_remove_los", False):
@@ -1892,7 +1959,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 self.last_display_block = -1
                 sets.clear()
             self._display_epoch_time = arrived
-            if isinstance(cluster, IQAccumCluster):
+            if accumulated:
                 rate, center = cluster.sample_rate_hz, cluster.center_freq_hz
             else:
                 rate = cluster.sample_rate_hz[present][0]
@@ -1910,16 +1977,20 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                     self._doppler_dirty = True
                 self.radarConfigChanged.emit()
 
-            if isinstance(cluster, IQAccumCluster):
+            if accumulated:
                 completion = cluster.section_completion
                 sections = cluster.iq_sections
-                window = (cluster.source_chunk_end - cluster.source_chunk_start) & 0xFFFFFFFF
                 repeats = int(cluster.nominal_chunks)
-                if radar_batch:
-                    self._radar_actual_count = repeats
-                    flags = int(cluster.flags[present][0, 0])
-                    self._radar_actual_stride = max(1, (flags >> 16) & 255)
-                    self._radar_actual_skip = self._radar_actual_stride if flags & IQ_ACCUM_SKIP_LAST else 0
+                if not radar_batch:
+                    window = (cluster.source_chunk_end - cluster.source_chunk_start) & 0xffffffff
+                    nominal = repeats * cluster.vector_chunks
+                    capacity = nominal * len(selected)
+                    arrived = int(np.sum(cluster.counts[present]))
+                    accumulated = nominal / max(window, nominal)
+                    status = f"Accumulated: {accumulated:.0%} of window · Arrived: {arrived}/{capacity} contributions"
+                    if status != self._accumulation_status:
+                        self._accumulation_status = status
+                        self.captureStatusChanged.emit()
                 for lane in range(cluster.vector_chunks):
                     per = {antid: sections[board, row, col, lane] for antid, board, row, col in selected if completion[board, row, col, lane] and present[board,row,col]}
                     available = [positions[a] for a in per]
@@ -1958,11 +2029,6 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                                 f"Accumulated IQ received: incomplete coverage ({min(lane_counts)}–{max(lane_counts)}/{repeats} contributions)."
                                 if partial else "Accumulated IQ received: source coverage cannot be identified from its fingerprint.")
                         self._radar_capture_meta[cluster.chunk_index + lane] = metadata
-                    if lane == 0:
-                        counts = [cluster.counts[board, row, col, 0] for _, board, row, col in selected]
-                        hashes = [cluster.coverage_hashes[board, row, col, 0] for _, board, row, col in selected]
-                        if counts and counts[0] > 0 and len(set(counts)) == 1 and len(set(hashes)) == 1:
-                            self._doppler_indices[cluster.chunk_index] = window
                     if per:
                         sets.append((cluster.chunk_index + lane, per))
             else:
@@ -1971,11 +2037,6 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 per = {antid: iq[board, row, col] for antid, board, row, col in selected if completion[board, row, col]}
                 if per:
                     self._radar_capture_meta[cluster.chunk_index] = dict(count=1, step=0, capture=None, partial=False)
-                    trigger = self._display_config.get("trigger", {})
-                    interval = max(1, int(trigger.get("interval_chunks", 1))) if trigger.get("mode") == "interval" else 1
-                    phase = int(trigger.get("offset_chunks", 0))
-                    if (cluster.chunk_index - phase) % interval == 0:
-                        self._doppler_indices[cluster.chunk_index] = interval
                     sets.append((cluster.chunk_index, per))
 
         sets.sort(key=lambda entry: entry[0])
@@ -2017,11 +2078,11 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 self.logger.exception("Radar rendering failed")
 
     def _render_block_rows(self, sets, mode):
-        """Assemble fft_size/256 CONSECUTIVE chunks per sensor into one
-        display unit, a waterfall row or one time-domain trace window (blocks
-        aligned to the synchronized index grid, so rows and traces line up in
-        time across sensors; a sensor that did not deliver a block gets a
-        placeholder row).
+        """Assemble consecutive chunks into waterfall rows or trace windows.
+
+        Sparse Interval waterfall rows follow the scheduled burst boundaries. The
+        synchronized index grid aligns other windows across sensors. A sensor
+        that did not deliver a complete window gets a placeholder row.
 
         Clusters have already had a short settling window. A small additional
         window joins adjacent chunks crossing a render tick. Retire blocks in
@@ -2031,13 +2092,19 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         trigger = config.get("trigger", {})
         # Radar profiles are independent 256-sample observations separated by
         # the PRI. Never concatenate those gaps into a fictitious long trace.
+        accumulated_vector = trigger.get("mode") == "accumulate"
         B = 1 if trigger.get("mode") == "radar" else self.fft_size // CHUNK_SAMPLES
+        if accumulated_vector:
+            B = min(B, int(trigger.get("vector_chunks", 1)))
         schedule = tuple(trigger.get(k, default) for k, default in (("interval_chunks", 1), ("offset_chunks", 0), ("burst_chunks", 1))) if trigger.get("mode") == "interval" else None
-        if schedule != self._display_schedule:
-            self._display_schedule = schedule
-            self.block_acc.clear()
-            self.block_time.clear()
-            self.last_display_block = -1
+        block_layout = (schedule, trigger.get("mode"), B)
+        if block_layout != self._display_schedule:
+            if self._display_schedule is not None:
+                self.block_acc.clear()
+                self.block_time.clear()
+                self.last_display_block = -1
+            self._display_schedule = block_layout
+        interval_waterfall = mode in ("power", "phase") and schedule is not None and 0 < schedule[2] < schedule[0]
         now = time.monotonic()
         if self._clutter_calibrating:
             # Learn from untouched synchronized IQ chunks, independent of
@@ -2053,9 +2120,20 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         if self.display_mode == "doppler" and not self._sample_radar.records:
             self._sample_radar.channels = EspargosPulseRadarAnalyzer._processing_channels(self)
         for idx, per in sets:
-            self._doppler_indices.pop(idx, None)
             metadata = self._radar_capture_meta.pop(idx, None)
-            b = idx // B
+            b, slot = divmod(idx, B)
+            if accumulated_vector:
+                # Each accumulated vector belongs to one window. Its source
+                # start can be off the global FFT grid, especially with offset.
+                if metadata is None or metadata["capture"] is None:
+                    continue
+                _, slot = divmod(idx - metadata["capture"], B)
+                b = idx - slot
+            if interval_waterfall:
+                position = interval_waterfall_block(idx, schedule, B)
+                if position is None:
+                    continue
+                b, slot, _ = position
             if self.display_mode in ("time", "ping", "angle", "radar") and self.remove_los and self._clutter_mode == "zero_doppler":
                 # A complex mean needs coherent IQ, not uniform cadence. Learn
                 # every received chunk, including bursts with missing starts.
@@ -2089,7 +2167,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             if self.display_mode != "doppler":
                 block = self.block_acc.setdefault(b, {})
                 for antid, iq in per.items():
-                    block.setdefault(antid, {})[idx % B] = iq
+                    block.setdefault(antid, {})[slot] = iq
                 self.block_time.setdefault(b, now)
                 if spatial and metadata and not metadata["partial"] and idx == metadata["capture"]:
                     spatial_rows.append((idx, per, metadata))
@@ -2107,11 +2185,12 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             return
         ready = []
         radar_heatmap = mode == "radar" and trigger.get("mode") == "radar"
+        radar_phase = mode == "phase" and trigger.get("mode") == "radar"
         for b in sorted(self.block_acc):
-            if not radar_heatmap and now - self.block_time[b] < DISPLAY_SETTLE_SECONDS:
+            if not (radar_heatmap or radar_phase) and now - self.block_time[b] < DISPLAY_SETTLE_SECONDS:
                 break
             ready.append(b)
-        if ready and schedule and len(schedule) == 3 and self.last_display_block >= 0:
+        if ready and schedule and not interval_waterfall and self.last_display_block >= 0:
             period, phase, length = schedule
             if period > 0 and length > 0:
                 # Infer only scheduled Interval blocks, never the intentional
@@ -2138,53 +2217,78 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             return
         # Older rows would scroll off the image in this same frame. Retire
         # them without allocating FFT/color buffers for an invisible backlog.
-        for b in ready[:-WATERFALL_HEIGHT]:
-            self.block_acc.pop(b, None)
-            self.block_time.pop(b, None)
-        ready = ready[-WATERFALL_HEIGHT:]
+        if not radar_phase:
+            for b in ready[:-WATERFALL_HEIGHT]:
+                self.block_acc.pop(b, None)
+                self.block_time.pop(b, None)
+            ready = ready[-WATERFALL_HEIGHT:]
         if mode in ("time", "constellation", "angle", "radar"):
             self._render_sample_blocks(ready, B, mode)
             return
         # Batch FFT/color conversion: hundreds of tiny NumPy calls per
         # frame otherwise contend with the acquisition thread at 80 MSa/s.
-        windows, masks = [], []
+        windows, masks, scales = [], [], []
+        interval_tapers = {}
+        length = min(self.fft_size, B * CHUNK_SAMPLES)
         for b in ready:
             block = self.block_acc.pop(b, {})
             self.block_time.pop(b, None)
-            present = [len(block.get(a, {})) == B for a in range(SENSOR_COUNT)]
+            count = interval_waterfall_block(b, schedule, B)[2] if interval_waterfall else B
+            present = [len(block.get(a, {})) == count for a in range(SENSOR_COUNT)]
             if self.complete_only and not all(present[a] for a in self._rx_sensor_ids()):
                 continue
-            window = np.zeros((SENSOR_COUNT, self.fft_size), dtype=np.complex64)
+            window = np.zeros((SENSOR_COUNT, length if radar_phase else self.fft_size), dtype=np.complex64)
             for a in range(SENSOR_COUNT):
                 if present[a]:
-                    values = np.concatenate([block[a][k] for k in range(B)])
+                    values = np.concatenate([block[a][k] for k in range(count)])
                     window[a, :len(values)] = values
+            if interval_waterfall:
+                samples = count * CHUNK_SAMPLES
+                if samples not in interval_tapers:
+                    taper = np.hanning(samples).astype(np.float32)
+                    interval_tapers[samples] = taper, max(float(taper.sum()) * ADC_FULL_SCALE, 1.0)
+                taper, scale = interval_tapers[samples]
+                window[:, :samples] *= taper
+                scales.append(scale)
             windows.append(window)
             masks.append(present)
         if windows:
-            length = min(self.fft_size, B*CHUNK_SAMPLES)
-            taper = self._win if length == self.fft_size else np.pad(np.hanning(length), (0, self.fft_size-length))
-            scale = max(float(np.sum(taper))*ADC_FULL_SCALE, 1.0)
-            spectra = np.fft.fftshift(np.fft.fft(np.asarray(windows) * taper, axis=-1), axes=-1)
             masks = np.asarray(masks)
-            if mode == "phase":
+            if radar_phase:
                 reference_id = next(iter(self._rx_sensor_ids()), 0)
+                corrections = np.ones((SENSOR_COUNT, self.fft_size), dtype=np.complex64)
                 if self.iqcontrol is not None:
                     for a in range(SENSOR_COUNT):
-                        corr = self.iqcontrol.display_correction(self.active_board, a, self.fft_size)
-                        if corr is not None:
-                            spectra[:, a] *= corr
-                spectra *= np.conj(spectra[:, reference_id : reference_id + 1]).copy()
-                pooled = pool_complex_to_width(spectra, self.display_width)
+                        correction = self.iqcontrol.display_correction(self.active_board, a, self.fft_size)
+                        if correction is not None:
+                            corrections[a] = correction
+                pooled, masks = burst_relative_phase(windows, masks, reference_id, self.fft_size,
+                                                        np.hanning(length).astype(np.float32),
+                                                        corrections, self.display_width)
                 pixels = (PHASE_MAPPER.cmap(PHASE_MAPPER.norm(np.angle(pooled))) * 255).astype(np.uint8)
-                masks &= masks[:, reference_id : reference_id + 1].copy()
             else:
-                db = 20 * np.log10(np.maximum(np.abs(spectra) / scale, 1e-12))
-                pixels = power_db_row(db, self.display_width, DB_MIN, DB_MAX)
+                taper = 1 if interval_waterfall else self._win if length == self.fft_size else np.pad(np.hanning(length), (0, self.fft_size-length))
+                spectra = np.fft.fftshift(np.fft.fft(np.asarray(windows) * taper, axis=-1), axes=-1)
+                if mode == "phase":
+                    reference_id = next(iter(self._rx_sensor_ids()), 0)
+                    if self.iqcontrol is not None:
+                        for a in range(SENSOR_COUNT):
+                            corr = self.iqcontrol.display_correction(self.active_board, a, self.fft_size)
+                            if corr is not None:
+                                spectra[:, a] *= corr
+                    spectra *= np.conj(spectra[:, reference_id : reference_id + 1]).copy()
+                    pooled = pool_complex_to_width(spectra, self.display_width)
+                    pixels = (PHASE_MAPPER.cmap(PHASE_MAPPER.norm(np.angle(pooled))) * 255).astype(np.uint8)
+                    masks &= masks[:, reference_id : reference_id + 1].copy()
+                else:
+                    scale = (np.asarray(scales)[:, None, None] if interval_waterfall
+                             else max(float(np.sum(taper)) * ADC_FULL_SCALE, 1.0))
+                    db = 20 * np.log10(np.maximum(np.abs(spectra) / scale, 1e-12))
+                    pixels = power_db_row(db, self.display_width, DB_MIN, DB_MAX)
             pixels[~masks] = self._placeholder_row()
             for a in range(SENSOR_COUNT):
                 self.providers[a].add_rows(pixels[:, a])
-                self.rows_rendered[a] += len(windows)
+                self.rows_rendered[a] += len(pixels)
             self.waterfallFrameReady.emit()
 
     def _render_radar_spatial_burst(self, rows, trigger, mode):
@@ -2248,8 +2352,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         power, strongest = range_angle_power(spatial_samples(spectra, grid), frequency, spacing)
 
         if mode == "radar":
-            status = f"Doppler-resolved · calibrated · {len(antennas)}/{len(candidates)} antennas · {len(rows)} pulses"
-            self._publish_radar_heatmap(power, geometry, reference, status)
+            self._publish_radar_heatmap(power, geometry, reference, "", period)
         elif strongest is None or strongest[2] <= 4 * max(float(np.median(power)), 1e-12):
             self._angle_estimate_deg = self._elevation_estimate_deg = float("nan")
             self._angle_spectrum.fill(0)
@@ -2258,7 +2361,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         else:
             doppler, delay, _ = strongest
             samples = spatial_samples(spectra[doppler, :, delay:delay + 1], grid)
-            self._publish_angle_estimate(samples, len(antennas), "Strongest range–Doppler return")
+            self._publish_angle_estimate(samples)
         return True
 
     def _render_heatmap_burst(self, ready):
@@ -2335,9 +2438,15 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
 
     def create_iq_controller(self, sync_operation=None, config_operation=None):
         return RadarIQController(self.pool, logger=self.logger, parent=self,
-                                 sync_operation=sync_operation, config_operation=config_operation)
+                                 sync_operation=sync_operation, config_operation=config_operation,
+                                 preferred_board=lambda: self.active_board
+                                 if self.display_mode not in ("angle", "radar", "doppler") else -1)
 
     def _update_display_config(self, config):
+        if "trigger" in config and config["trigger"] != self._display_config.get("trigger"):
+            self._accumulation_status = ""
+            self._radar_batch_quality = None
+            self.captureStatusChanged.emit()
         self._display_config = {**self._display_config, **config}
         receiver = getattr(self, "receiver", None)
         if receiver is not None:
@@ -2345,85 +2454,127 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 self._normal_settle_timeout = getattr(receiver, "chunk_settle_timeout", 15.0)
             # Bound missing-packet latency in this application only. Preserve
             # the framework's normal behavior for other trigger modes.
-            if hasattr(receiver, "_expire_cluster_caches"):
-                configure_radar_maintenance(receiver, self._display_config.get("trigger", {}).get("mode") == "radar")
             receiver.chunk_settle_timeout = 1.5 if self._display_config.get("trigger", {}).get("mode") == "radar" else self._normal_settle_timeout
         self.traceSampleCountChanged.emit()
 
-    def _synchronize_radar(self):
-        """The central button calibrates the requested roles, even with TX stopped."""
+    def _synchronize_radar(self, group=None):
+        """Validate or measure each aperture, then update range zero if needed."""
         settings = copy.deepcopy(self._tx_settings)
-        resume = self.txActive
-        stage = "validating requested setup"
         started = time.monotonic()
-        self._radar_timing = None
+        resume = self.txActive
+        reference = None
+        errors = []
+        stage = "configuring radar"
         try:
             if isinstance(self.pool, ReferenceOnlyRadarPool) and settings["tx_calibration"] == "monitor":
                 raise ValueError("Select reciprocity calibration with a reference-only master")
-            cfg = {key: settings.get(key, default) for key, default in self.PING_TX_DEFAULTS.items()}
             from radar_waveform import reference_config
-            cfg = reference_config(cfg, settings)
-            waveform = self._build_ping_waveform(cfg)
+            cfg = reference_config({key: settings.get(key, default) for key, default in self.PING_TX_DEFAULTS.items()}, settings)
             candidate = RadarTransmitter(self.pool, SimpleNamespace(**settings))
-            self._stop_ping_tx()
+            setup = self._tx_setup(settings)
+            if resume:
+                self._stop_ping_tx()
             self.radar_tx = candidate
-            for attempt in range(3):
-                stage = "applying TX/RX roles and RF settings"
-                candidate.configure()
-                if attempt == 0:
-                    # Sync measures the whole demo pool afresh. Retire both
-                    # directions: a previous coherent RX group may include
-                    # sensors that now transmit (or the reverse).
-                    with self.pool._lock:
-                        self.pool.calibrations = self.pool.calibrations.without(self.pool.antennas)
-                        self.pool.iq._calibration = None
-                self.pool.iq.validate_reference_roles()
-                stage = "preparing the user waveform"
-                reference = candidate.prepare(waveform, cfg["tx_gain_db"]) if candidate.antennas else None
-                if candidate.antennas:
-                    stage = "preparing silent RX pilot helpers"
-                    candidate.prepare_calibration_helpers()
-                try:
-                    stage = "measuring and validating TX/RX calibration"
-                    with calibration_receive_filters(self.pool):
-                        self.pool.calibrate(tx_method=settings["tx_calibration"], path=settings["calibration_path"], per_board=False)
-                    break
-                except (DisconnectedLinks, CalibrationMeasurementError):
-                    if attempt == 2:
-                        raise
-                    # Transient interference can invalidate both halves of a
-                    # reciprocal link. Acquire a fresh, independently checked
-                    # fit rather than publishing incomplete corrections.
-                    self.logger.info("Retrying calibration with fresh independent pilot captures")
-            if reference is not None:
-                self.logger.info("TX/RX phase calibration completed in %.2f s", time.monotonic() - started)
-                stage = "measuring zero-range TX/RX delay through " + settings["timing_path"]
-                self._radar_timing = calibrate_radar_timing(self.pool, candidate.antennas, settings["timing_path"], self.logger)
-                # Timing probes temporarily use 80 MSa/s. Restoring the RX
-                # rate can restart capture, so transfer corrections to the
-                # restored grid before publishing success or resuming TX.
-                stage = "refreshing calibration after restoring RX capture settings"
-                current = self.pool.refresh_calibration()
-                self._radar_timing = self._radar_timing.for_calibration(current)
-                if not candidate.calibration_valid():
-                    raise RuntimeError("Calibration does not cover the restored RX/TX state")
-            resume = resume and not getattr(self, "_shutting_down", False)
+            candidate.configure()
+            self.pool.iq.validate_reference_roles()
+            stage = "checking calibration coverage"
+            tx_valid = bool(candidate.antennas and setup == self._calibrated_tx_setup and candidate.calibration_valid())
+            capture_valid = getattr(getattr(self, "iqcontrol", None), "capture_valid", None)
+            rx_valid = candidate.rx_calibration_valid(capture_valid=capture_valid)
+            measure_tx = candidate.antennas and group != "rx" and (group == "tx" or not tx_valid)
+            measure_rx = group != "tx" and (group == "rx" or not rx_valid)
+            if candidate.antennas and (resume or measure_tx):
+                stage = "preparing the TX waveform"
+                reference = candidate.prepare(self._build_ping_waveform(cfg), cfg["tx_gain_db"])
+                tx_valid = tx_valid and candidate.calibration_valid()
+                measure_tx = measure_tx or (group is None and not tx_valid)
+
+            if group is None and candidate.mixed_boards and not rx_valid:
+                measure_tx = True
+                if reference is None:
+                    reference = candidate.prepare(self._build_ping_waveform(cfg), cfg["tx_gain_db"])
+
+            def measure(label, operation, recover=None):
+                before = time.monotonic()
+                self._tx_status = f"Calibrating {label}…"
+                self.txStateChanged.emit()
+                self.logger.info("Calibrating %s", label)
+                for attempt in range(2):
+                    try:
+                        if attempt and recover is not None:
+                            recover()
+                        operation()
+                        self.logger.info("%s calibrated in %.2f s", label, time.monotonic() - before)
+                        return True
+                    except Exception as error:
+                        transient = (isinstance(error, (IQCalibrationError, DisconnectedLinks, CalibrationMeasurementError))
+                                     or str(error) == "A transmitter restarted during calibration")
+                        if attempt == 0 and transient:
+                            self.logger.info("%s retry: %s", label, error)
+                            continue
+                        self.logger.exception("%s calibration failed", label)
+                        errors.append(f"{label}: {error}")
+                        return False
+
+            if measure_tx:
+                def restore_tx_roles():
+                    candidate.configure()
+                    candidate.prepare(self._build_ping_waveform(cfg), cfg["tx_gain_db"])
+
+                self._radar_timing = None
+                tx_valid = measure("TX phase", candidate.calibrate_tx, recover=restore_tx_roles)
+                if not tx_valid:
+                    measure("Restore muted TX roles", candidate.configure)
+                self._calibrated_tx_setup = setup if tx_valid else None
+                if candidate.mixed_boards:
+                    rx_valid = tx_valid
+                    measure_rx = group != "tx" and not rx_valid
+            elif tx_valid:
+                self.logger.info("Reusing TX phase calibration")
+            if measure_rx:
+                self._radar_timing = None
+                rx_valid = measure("RX phase", candidate.calibrate_rx)
+            elif rx_valid:
+                self.logger.info("Reusing RX phase calibration")
+            if group is None and rx_valid and tx_valid:
+                path = settings["timing_path"]
+                if self._radar_timing is None or self._timing_path_used != path:
+                    self._radar_timing = None
+
+                    def timing():
+                        result = calibrate_radar_timing(self.pool, candidate.antennas, path, self.logger)
+                        current = self.pool.refresh_calibration()
+                        if not candidate.calibration_valid():
+                            raise RuntimeError("TX replay changed during range timing")
+                        self._radar_timing = result.for_calibration(current)
+                        self._timing_path_used = path
+
+                    if not measure("Range zero", timing):
+                        # A failed timing probe can still preserve phase. Check
+                        # the live states before reporting which fits survived.
+                        tx_valid = candidate.calibration_valid()
+                        rx_valid = candidate.rx_calibration_valid()
+            self._tx_calibration_valid = tx_valid
+            if self.iqcontrol is not None:
+                self.iqcontrol.capture_valid = rx_valid
+            resume = resume and not errors and not self._shutting_down
             if resume and reference is not None:
                 candidate.session.mute(False)
-            self._calibrated_tx_setup = self._tx_setup(settings)
-            self._tx_calibration_valid = True
-            if reference is not None:
-                self.logger.info("TX/RX array and zero-range timing calibration completed in %.2f s", time.monotonic() - started)
-            self.radarCalibrationDone.emit((reference, cfg, resume, None))
+            status = ("RX: " + ("calibrated" if rx_valid else "needs calibration")
+                      + " · TX: " + ("calibrated" if tx_valid else "needs calibration" if candidate.antennas else "unassigned")
+                      + " · Range zero: " + ("calibrated" if self._radar_timing is not None else "unavailable"))
+            self.logger.info("%s (%.2f s)", status, time.monotonic() - started)
+            outcome = status if not errors else status + " · " + " · ".join(errors)
+            self._calibration_status = outcome
+            self.radarCalibrationDone.emit((reference, cfg, resume, " · ".join(errors) if errors else None))
+            return rx_valid
         except Exception as error:
-            self._radar_timing = None
-            error.add_note(f"Radar calibration stage: {stage}; selected TX={settings['tx_sensors']}; " f"RF={settings['frequency_mhz']} MHz; method={settings['tx_calibration']}; " f"array path={settings['calibration_path']}; timing path={settings.get('timing_path')}")
-            self._calibrated_tx_setup = None
-            self._tx_calibration_valid = False
+            error.add_note(f"Radar calibration stage: {stage}")
             try:
                 self._stop_ping_tx()
-            except Exception as cleanup:
-                error.add_note(f"Could not confirm TX stop: {cleanup}")
+            except Exception as stop_error:
+                error.add_note(f"Could not confirm TX was muted: {stop_error}")
+            self._calibration_status = f"Calibration failed while {stage}: {error}"
             self.radarCalibrationDone.emit((None, None, False, str(error)))
             raise
 
@@ -2434,15 +2585,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         if resume and reference is not None:
             self._tx_waveform, self._active_ping_config = reference, cfg
             self.appconfig.set(cfg)
-        self._tx_status = (
-            f"Calibration failed: {error}"
-            if error
-            else (
-                "TX/RX calibrated. Start TX whenever ready."
-                if reference is not None and not resume
-                else "ESPARGOS TX running · TX/RX phase and timing calibrated." if resume and reference is not None else "RX calibrated. Select TX sensors and use Sync + Calibration to calibrate transmission."
-            )
-        )
+        self._tx_status = self._calibration_status
         self.txStateChanged.emit()
         self.radarConfigChanged.emit()
 
@@ -2453,14 +2596,15 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         self.logger.info(f"IQ capture starting ({len(self.receiver.boards)} board(s): {hosts})")
         self.iqcontrol = self.create_iq_controller(sync_operation=self._synchronize_radar, config_operation=lambda config: configure_receivers(self.pool, config))
         self.iqcontrol.syncNeededChanged.connect(self.radarConfigChanged.emit)
-        self.iqcontrol.calibration_guard = lambda: (self._tx_calibration_valid and self._tx_setup(self._tx_settings) == self._calibrated_tx_setup)
         self.iqcontrol.calibrationChanged.connect(self._on_iq_calibration_changed)
         self.iqcontrol.referenceBusyChanged.connect(self.txStateChanged.emit)
+        self.iqcontrol.referenceBusyChanged.connect(self.progressChanged.emit)
         self.iqcontrol.configChanged.connect(self._update_display_config)
         self.iqcontrol.set_apply_calibration(bool(self.appconfig.get("apply_calibration")))
         self.engine.rootContext().setContextProperty("iqcontrol", self.iqcontrol)
+        self.iqcontrol.get_config_json()
         # Radar callbacks wait for the selected RX aperture or settled partial
-        # data; ordinary modes retain their first-arrival display behavior.
+        # data. The local waterfall starts settling from its selected board.
         self.receiver.add_callback(self._on_iq_cluster, callback_predicate=self._receive_cluster_ready)
         self.receiver.add_accumulation_callback(self._on_iq_cluster, callback_predicate=self._receive_cluster_ready)
 

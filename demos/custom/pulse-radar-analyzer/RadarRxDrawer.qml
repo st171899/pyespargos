@@ -19,6 +19,7 @@ import "../common" as Common
  */
 Drawer {
 	id: root
+	onOpened: iqSettings.loadFromController()
 
 	property int headerHeight: 0
 	// IQController backend (context property provided by the application)

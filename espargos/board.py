@@ -95,7 +95,7 @@ STREAM_MAGIC = bytes([0xE5, 0xA7, 0x60, 0x00])
 
 # Supported controller API major versions (inclusive).
 SUPPORTED_API_MAJOR_MIN = 3
-SUPPORTED_API_MAJOR_MAX = 5
+SUPPORTED_API_MAJOR_MAX = 6
 
 
 class BoardControl:
@@ -205,6 +205,8 @@ class BoardCapability:
 
 
 class Board(object):
+    _udp_control_paths = UDP_STREAM_CONTROL_PATHS
+    _websocket_paths = WEBSOCKET_STREAM_PATHS
     _stream_timeout = 5
     _capability_factories: dict[str, Callable[[Board], BoardCapability]] = {}
     _capability_factories_lock = threading.Lock()
@@ -325,14 +327,28 @@ class Board(object):
         api_major = api_info["api-major"]
         api_minor = api_info.get("api-minor", 0)
 
+        # api_info also serves clients that only understand the old command names.
+        # The advertised resource root identifies the newer API in the same trip.
+        if api_info.get("control_api") == "/api/v6":
+            api_major, api_minor = 6, int(api_info.get("control_api_minor", api_minor if api_major == 6 else 0))
         if not SUPPORTED_API_MAJOR_MIN <= api_major <= SUPPORTED_API_MAJOR_MAX:
             raise EspargosAPIVersionError(
                 f"ESPARGOS controller at {self.host} runs API version {api_major}.{api_minor}, "
-                f"but this version of pyespargos supports CSI with API majors {SUPPORTED_API_MAJOR_MIN}–{SUPPORTED_API_MAJOR_MAX} and IQ with majors 4–5. "
+                f"but this version of pyespargos supports CSI with API majors {SUPPORTED_API_MAJOR_MIN}–{SUPPORTED_API_MAJOR_MAX} and IQ with majors 4–6. "
                 + ("Please update pyespargos." if api_major > SUPPORTED_API_MAJOR_MAX else "Please update the controller firmware.")
             )
 
         self.api_version = (api_major, api_minor)
+        if self.api_version >= (6, 1):
+            self._udp_control_paths = ("api/v6/stream/udp",)
+            self._websocket_paths = ("api/v6/stream",)
+        from .control_api import ControllerResources
+        from .control_legacy import LegacyControllerResources
+
+        if api_major == 6:
+            self._resources = ControllerResources(self.control, minor=api_minor)
+        else:
+            self._resources = LegacyControllerResources(self.control, api_major=api_major)
 
         self.revision = None
         device = api_info.get("device", "")
@@ -345,8 +361,8 @@ class Board(object):
         if self.revision is None:
             raise EspargosUnexpectedResponseError(f"Unknown ESPARGOS revision: device={device!r}, revision={revision_name!r}")
 
-        self.netconf = self.control.get_json("get_netconf")
-        self.ip_info = self.control.get_json("get_ip_info")
+        self.netconf = self._resources.network()
+        self.ip_info = self._resources.network_status()
 
         self._logger.info(f"Identified ESPARGOS at {self.ip_info['ip']} as {self.name}")
 
@@ -358,6 +374,19 @@ class Board(object):
         :return: The hostname of the ESPARGOS controller
         """
         return self.netconf["hostname"]
+
+    def get_controller_mode(self) -> str:
+        """Read the mode of the controller radio that supplies the reference."""
+        return self._resources.read("roles/controller")["mode"]
+
+    def set_controller_mode(self, mode: str):
+        """Select the controller radio independently of the eight sensor roles."""
+        self._resources.post("roles/controller", {"mode": mode})
+
+    @property
+    def transmit_authorized(self) -> bool:
+        """Whether the controller currently permits transmission."""
+        return self._resources.read("config/transmit-authorization")["authorized"]
 
     @property
     def is_stream_connected(self) -> bool:
@@ -553,7 +582,7 @@ class Board(object):
 
     def _enable_udp_stream(self, local_port: int) -> str | None:
         errors = []
-        for path in UDP_STREAM_CONTROL_PATHS:
+        for path in self._udp_control_paths:
             try:
                 self.control.command(path, {"enable": True, "port": local_port})
             except Exception as exc:
@@ -571,7 +600,7 @@ class Board(object):
         """Prefer the WebSocket endpoint served by ESPARGOS controllers."""
 
         errors = []
-        for path in WEBSOCKET_STREAM_PATHS:
+        for path in self._websocket_paths:
             error = self._try_start_websocket_path(path)
             if error is None:
                 return None
@@ -602,7 +631,7 @@ class Board(object):
     def _disable_udp_stream(self, local_port: int):
         """Tell the server to stop the UDP stream (best-effort)."""
         try:
-            path = getattr(self, "_udp_stream_control_path", UDP_STREAM_CONTROL_PATHS[0])
+            path = getattr(self, "_udp_stream_control_path", self._udp_control_paths[0])
             self.control.command(path, {"enable": False, "port": local_port})
         except Exception:
             pass
@@ -791,7 +820,7 @@ class Board(object):
         :raises EspargosUnexpectedResponseError: If the server at the given host
             is not an ESPARGOS controller or the request was invalid
         """
-        self.control.command("reboot", {})
+        self._resources.command("device/reboot", {})
 
     def subscribe_sensor_messages(
         self,

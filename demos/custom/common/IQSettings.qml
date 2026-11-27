@@ -81,16 +81,18 @@ GridLayout {
 				? (value === "" ? [] : value.split(",").map(v => Number(v.trim())))
 				: Number(value)
 		})
-		return {
+		var config = {
 			"rf_freq_hz": Math.round(parseFloat(freqField.text) * 1e6),
 			"adc_decimation": parseInt(decimationCombo.currentValue),
 			"adc_source_sel": 15,
 			"filter_bw_mhz": lpfSwitch.checked ? Math.round(lpfBwSlider.value) : 0,
 			"gain_mode": agcSwitch.checked ? 0 : 1,
 			"rx_gain": Math.round(rxGainSlider.value),
-			"trigger": trigger,
-			"rf_switch": rfSwitchCombo.currentIndex
+			"trigger": trigger
 		}
+		if (rfSwitchCombo.currentIndex >= 0)
+			config.rf_switch = rfSwitchCombo.currentIndex
+		return config
 	}
 
 	function pushConfig() {
@@ -119,7 +121,7 @@ GridLayout {
 					lpfBwSlider.value = Math.min(Math.max(cfg.filter_bw_mhz, lpfBwSlider.from), lpfBwSlider.to)
 			}
 			if (cfg.rf_switch !== undefined)
-				rfSwitchCombo.currentIndex = cfg.rf_switch
+				rfSwitchCombo.currentIndex = typeof cfg.rf_switch === "number" ? cfg.rf_switch : -1
 			if (rx.gain_mode !== undefined)
 				agcSwitch.checked = rx.gain_mode === "auto"
 			if (rx.rx_gain !== undefined)
@@ -232,6 +234,7 @@ GridLayout {
 	Label { text: "RF switch"; color: "#ffffff"; Layout.alignment: Qt.AlignRight; Layout.fillWidth: true }
 	ComboBox {
 		id: rfSwitchCombo
+		displayText: currentIndex < 0 ? "Mixed" : currentText
 		implicitWidth: 210
 		model: ["Isolation", "Reference", "Antenna R", "Antenna L"]
 		currentIndex: 2

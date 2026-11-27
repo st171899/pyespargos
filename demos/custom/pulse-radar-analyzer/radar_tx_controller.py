@@ -153,3 +153,8 @@ class RadarTxController(IQTxController):
     def calibrate(self):
         if self.radar.iqcontrol is not None:
             self.radar.iqcontrol.sync_async()
+
+    @pyqtSlot(str)
+    def calibrateGroup(self, group):
+        if group in ("tx", "rx") and self.radar.iqcontrol is not None and not self.radar.txBusy:
+            self.radar.iqcontrol.run_sync(lambda: self.radar._synchronize_radar(group))

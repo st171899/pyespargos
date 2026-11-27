@@ -108,7 +108,7 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
         raise ValueError("Antenna-path timing requires reference_delays_s for each TX/RX pair")
     boards = owner.boards
     configs = _map(lambda board: board.iq.get_config(), boards)
-    tx_states = _map(lambda board: _rpc(board, "get_iq_tx"), boards)
+    tx_states = _map(lambda board: _rpc(board, "iq/tx"), boards)
     tx = [Antenna(b.host, a) for b, c in zip(boards, configs) for a, mode in enumerate(c["modes"]) if mode == "iq_tx" and Antenna(b.host, a) in antennas]
     rx = [Antenna(b.host, a) for b, c in zip(boards, configs) for a, mode in enumerate(c["modes"]) if mode == "iq_rx" and Antenna(b.host, a) in antennas]
     if not rx or not tx:
@@ -175,7 +175,7 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
     success = False
     try:
         for bi, b in enumerate(boards):
-            _rpc(b, "set_iq_tx", {"muted": True, "steering": {"phase_deg": [0] * 8, "delay_samples": [0] * 8}})
+            _rpc(b, "iq/tx", {"muted": True, "steering": {"phase_deg": [0] * 8, "delay_samples": [0] * 8}})
             receivers = [{"antid": a.antid, "rx_gain": rx_gain, "gain_mode": "manual"} for a in rx if a.host == b.host]
             if not receivers:
                 continue
@@ -196,7 +196,7 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
             length = tx_states[bi]["sensors"][transmitter.antid]["samples"]
             prepared.add(transmitter)
             _waveform(b, {"type": "calibration", "samples": length, "amplitude": 0.25, "pilot_mask": 255, "pilot_samples": periods[transmitter][0], "antennas": [transmitter.antid]}, timeout, wait=capture.wait)
-            _rpc(b, "set_iq_tx", {"muted": False, "transmitters": [{"antid": a, "amplitude": 1 if a == transmitter.antid else 0, "output": path, "rf_gain": {"a": 0, "b": 0}} for a in range(8)]})
+            _rpc(b, "iq/tx", {"muted": False, "transmitters": [{"antid": a, "amplitude": 1 if a == transmitter.antid else 0, "output": path, "rf_gain": {"a": 0, "b": 0}} for a in range(8)]})
             capture.wait(b, lambda s: abs(s["sensors"][transmitter.antid]["applied_amplitude"] - 1) < 1e-6, timeout)
             # Discard buffered captures from before the pilot started.
             # The short pilot repeats without changing the replay buffer length.
@@ -230,7 +230,7 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
                 h *= correction.response(correction.state.frequency_hz + frequencies) * np.exp(-2j * np.pi * frequencies * shift_s)
                 h *= np.exp(2j * np.pi * frequencies * delays[transmitter, receiver])
                 responses.append(h)
-            _rpc(b, "set_iq_tx", {"muted": True})
+            _rpc(b, "iq/tx", {"muted": True})
             ambiguity = rx_period / 80e6
             if group:
                 delay = _group_probe_delay(responses, capture_period, ambiguity, over_air=path != "reference")
@@ -249,7 +249,7 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
                     raise TxRxDelayMeasurementError(f"No common TX–RX delay: {support} agreeing TXs, {len(measured)} usable, {len(prepared)} probed", reason="group_disagreement")
             else:
                 measured[transmitter] = _probe_delay(responses, 80e6, ambiguity, over_air=path != "reference")
-        final = _map(lambda board: _rpc(board, "get_iq_tx"), boards)
+        final = _map(lambda board: _rpc(board, "iq/tx"), boards)
         if any((s["boot_id"], s["origin_ns"]) != (v["boot_id"], v["origin_ns"]) for old, new in zip(tx_states, final) for s, v in zip(old["sensors"], new["sensors"])):
             raise RuntimeError("Sensor restarted during timing calibration")
         result = TxRxDelayCalibration(scoped, measured)
@@ -268,7 +268,7 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
         # separate boards can run together while every transmitter is muted.
         def restore(pair):
             bi, board = pair
-            attempt(_rpc, board, "set_iq_tx", {"muted": True})
+            attempt(_rpc, board, "iq/tx", {"muted": True})
             replay_lengths = {}
             for transmitter in prepared:
                 if transmitter.host == board.host:
@@ -280,17 +280,17 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
             for (length, _), antennas in replay_lengths.items():
                 attempt(_waveform, board, {"type": "restore", "samples": length, "antennas": sorted(antennas)}, timeout, wait=capture.wait)
             keys = ("antid", "output", "amplitude", "rf_gain")
-            attempt(_rpc, board, "set_iq_tx", {"steering": tx_states[bi]["steering"], "transmitters": [{k: s[k] for k in keys} for s in tx_states[bi]["sensors"]]})
+            attempt(_rpc, board, "iq/tx", {"steering": tx_states[bi]["steering"], "transmitters": [{k: s[k] for k in keys} for s in tx_states[bi]["sensors"]]})
             attempt(board.iq.set_config, {k: configs[bi][k] for k in ("rf_switch", "receivers", "trigger", "adc_decimation")})
 
         _map(restore, enumerate(boards))
         attempt(capture.close)
         if success and not errors:
             for b, state in zip(boards, tx_states):
-                attempt(_rpc, b, "set_iq_tx", {"muted": state["muted"]})
+                attempt(_rpc, b, "iq/tx", {"muted": state["muted"]})
                 if errors:
                     break
         if errors:
             for b in boards:
-                attempt(_rpc, b, "set_iq_tx", {"muted": True})
+                attempt(_rpc, b, "iq/tx", {"muted": True})
             raise ExceptionGroup("Could not restore settings after TX–RX delay calibration", errors)

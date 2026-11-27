@@ -13,7 +13,7 @@ from espargos._iq_calibration.reference import _map
 from espargos.iq_tx_control import _rpc, _wait, _waveform
 from espargos.steering import Beamspace
 from espargos.waveforms import IQSamples
-from espargos.iq_tx_rx_delay import TxRxDelayMeasurementError
+from espargos.iq_tx_rx_delay import TxRxDelayCalibration, TxRxDelayMeasurementError
 
 
 @contextmanager
@@ -45,6 +45,39 @@ def air_path_delays(transmitters, receivers):
     return {(tx, rx): 0.0 for tx in transmitters for rx in receivers}
 
 
+def aperture_range_zero(pool, transmitters, receivers, **kwargs):
+    """Measure representative antennas and verify agreement after TX correction."""
+    by_host = {}
+    for antenna in sorted(transmitters):
+        by_host.setdefault(antenna.host, []).append(antenna)
+    probes = [antennas[len(antennas) // 2] for antennas in by_host.values()]
+    if len(probes) < 3:
+        probes.extend(a for a in sorted(transmitters) if a not in probes)
+        probes = probes[:3]
+    measured = pool.select(antennas=set(receivers) | set(probes)).calibrate_tx_rx_delay(rx_gain=24, **kwargs)
+    calibration = measured.calibration.select(direction="rx").merge(
+        pool.calibrations.select(antennas=transmitters, direction="tx"))
+    corrections = {c.state.antenna: c for group in calibration.select(direction="tx").groups for c in group.corrections}
+    if corrections.keys() != transmitters:
+        raise ValueError("Range zero requires calibration for the complete transmit aperture")
+    # The pilot bypasses TX corrections. Compare delays only after applying
+    # them and account for estimates that fall on opposite sides of a wrap.
+    periods = {dict(c.state.settings)["samples"] / c.state.sample_rate_hz for c in corrections.values()}
+    if len(periods) != 1 or any(dict(c.state.settings)["samples"] > 1024 for c in corrections.values()):
+        raise TxRxDelayMeasurementError("No common pilot period for the transmit aperture", reason="group_disagreement")
+    period = periods.pop()
+    samples = np.array([measured.delays_s[a] + corrections[a].delay_s for a in probes])
+    relative = (samples - samples[0] + period / 2) % period - period / 2
+    rx_rate = calibration.select(direction="rx").groups[0].corrections[0].state.sample_rate_hz
+    median = np.median(relative)
+    deviation = float(np.max(np.abs(relative - median)) * rx_rate)
+    if deviation > 1:
+        raise TxRxDelayMeasurementError(f"Corrected range-zero probe differs from the median by {deviation:.2f} RX samples", reason="group_disagreement")
+    zero = samples[0] + median
+    delays = {a: float((zero - c.delay_s) % period) for a, c in corrections.items()}
+    return TxRxDelayCalibration(calibration, delays)
+
+
 def reset_radar_boards(pool, timeout=10):
     """Replace dormant replays with known silence, then hand every board to WiFi.
 
@@ -58,7 +91,7 @@ def reset_radar_boards(pool, timeout=10):
         subscription = None
         saved_trigger = None
         try:
-            _rpc(board, "set_iq_tx", {"muted": True})
+            _rpc(board, "iq/tx", {"muted": True})
             board.iq.set_reference()
             saved_trigger = board.iq.get_config()["trigger"]
             generation = None
@@ -107,9 +140,23 @@ def calibrate_radar_timing(pool, transmitters, path, logger):
     """Use independent agreeing probes to find range zero, with a per-TX fallback."""
     kwargs = {"path": path}
     transmitters = set(transmitters)
+    separated_air_path = False
     if path != "reference":
-        kwargs["reference_delays_s"] = air_path_delays(transmitters, set(pool.antennas) - transmitters)
-    if len(transmitters) > 3:
+        receivers = set(pool.antennas) - transmitters
+        kwargs["reference_delays_s"] = air_path_delays(transmitters, receivers)
+        # Boards in different apertures can see different direct paths. Their
+        # unknown propagation offsets make a common range-zero vote unreliable.
+        separated_air_path = (isinstance(getattr(pool, "reference_controller_host", None), str)
+                              and not ({a.host for a in transmitters} & {a.host for a in receivers}))
+        if separated_air_path and len(transmitters) > 3:
+            try:
+                result = aperture_range_zero(pool, transmitters, receivers, **kwargs)
+            except TxRxDelayMeasurementError as error:
+                logger.info("Aperture range-zero probes did not agree (%s); measuring each transmitter", error)
+            else:
+                logger.info("Range zero verified across the transmit apertures")
+                return result
+    if len(transmitters) > 3 and not separated_air_path:
         # Bound work before the fallback when the paths have no common peak.
         try:
             return pool.calibrate_tx_rx_delay(
@@ -152,7 +199,7 @@ def configure_receivers(pool, config):
         raise ValueError("Cannot combine receiver lists with array-wide RX settings")
     if isinstance(settings.get("gain_mode"), int):
         settings["gain_mode"] = ("auto", "manual", "expert")[settings["gain_mode"]]
-    sensitive = {"adc_decimation", "adc_source_sel", "bw_mhz", "second_chan", "filter_bw_mhz", "loopback", "tx_tone_enable"}
+    sensitive = {"rf_switch", "adc_decimation", "adc_source_sel", "bw_mhz", "second_chan", "filter_bw_mhz", "loopback", "tx_tone_enable"}
     with pool._lock:
         plans, invalid = [], set()
         for board in pool.boards:
@@ -286,7 +333,7 @@ class RadarTransmitter:
                     if states[bi]["steering"] != rf["steering"]:
                         payload["steering"] = rf["steering"]
                     if payload:
-                        _rpc(board, "set_iq_tx", payload)
+                        _rpc(board, "iq/tx", payload)
 
                 _map(apply, enumerate(self.pool.boards))
                 self.session.read()
@@ -400,14 +447,94 @@ class RadarTransmitter:
 
         _map(prepare, enumerate(self.pool.boards))
 
+    @property
+    def rx_antennas(self):
+        return [Antenna(host, a) for bi, host in enumerate(self.pool.hosts) for a in self.receivers(bi)]
+
+    @property
+    def mixed_boards(self):
+        return {a.host for a in self.antennas} & {a.host for a in self.rx_antennas}
+
+    def rx_calibration_valid(self, *, capture_valid=None):
+        receiver = self.pool.iq
+        if (receiver.calibration is None or capture_valid is False
+                or receiver.calibration_center_frequency != round(self.args.frequency_mhz * 1e6)):
+            return False
+        antennas = self.rx_antennas
+        groups = self.pool.calibrations.select(direction="rx").groups
+        coverage = {correction.state.antenna: correction.state for group in groups for correction in group.corrections}
+        if set(coverage) != set(antennas) or len(groups) != 1:
+            return False
+        rx_hosts = {a.host for a in antennas}
+        boards = [board for board in self.pool.boards if board.host in rx_hosts]
+        reports = _map(lambda board: (board.host, board.iq.get_rx_status()), boards)
+        by_host = dict(reports)
+        return all(by_host[a.host]["boot_ids"][a.antid] == coverage[a].boot_id
+                   and by_host[a.host]["coarse_synced_mask"] & (1 << a.antid) for a in antennas)
+
     def calibration_valid(self):
-        """Check the actual replay origins against the central calibration."""
-        states = self.session.read() if self.session is not None else []
+        """Check TX replay origins independently of RX and range zero."""
+        if self.session is None or not self.antennas:
+            return False
+        states = self.session.read()
         try:
             selected = [CalibrationState.from_tx_status(self.pool.hosts[bi], states[bi]["sensors"][a]) for bi, a in sorted(self.selected)]
         except ValueError:
             return False
-        return bool(selected and self.pool.calibrations.covers(selected) and self.pool.iq.calibration is not None)
+        return self.pool.calibrations.covers(selected)
+
+    def calibrate_rx(self):
+        """Measure the receive aperture without changing the TX aperture."""
+        with self.pool._lock:
+            self.pool.calibrations = self.pool.calibrations.select(direction="tx")
+            if self.mixed_boards:
+                from espargos.iq_rx_refinement import calibrate_receivers
+                from espargos._iq_calibration.orchestration import snapshot
+                from espargos._iq_calibration.scope import CalibrationScope
+
+                receiver = self.pool.iq
+                scope = CalibrationScope(receiver, self.rx_antennas)
+                configs = _map(lambda board: board.iq.get_config(), self.pool.boards)
+                if not scope.has_grid(configs):
+                    raise ValueError("Run Sync + Calibration first to establish the mixed-board grid")
+                calibrate_receivers(receiver, round(self.args.frequency_mhz * 1e6),
+                                    scope=scope, **self.pool.reference_cables)
+                self.pool.calibrations = self.pool.calibrations.merge(snapshot(receiver, scope=scope))
+                return
+            self.pool.select(antennas=self.rx_antennas).calibrate(per_board=False)
+
+    def calibrate_tx(self):
+        """Measure the transmit aperture, retaining the independent RX model."""
+        with self.pool._lock:
+            receiver = self.pool.iq
+            self.pool.calibrations = self.pool.calibrations.select(direction="rx")
+            args = dict(tx_method=self.args.tx_calibration, path=self.args.calibration_path, per_board=False)
+            if self.mixed_boards:
+                # The firmware cannot acquire a new board-wide grid while
+                # other lanes on that board remain in TX/RX.
+                self.pool.calibrations = self.pool.calibrations.without(self.pool.antennas)
+                self.prepare_calibration_helpers()
+                with calibration_receive_filters(self.pool):
+                    self.pool.calibrate(**args)
+                return
+
+            attributes = ("_calibration", "_calibration_epoch", "_calibration_grid_origin",
+                          "_calibration_center_frequency", "_calibration_sample_rate")
+            rx_model = {key: getattr(receiver, key) for key in attributes}
+            # The TX scope temporarily uses its own antennas as RX pilots.
+            # Widen their dormant filters without changing the live RX aperture.
+            tx_hosts = {a.host for a in self.antennas}
+            boards = [board for board in self.pool.boards if board.host in tx_hosts]
+            configs = _map(lambda board: board.iq.get_config(), boards)
+            changes = [(board, config["filter_bw_mhz"]) for board, config in zip(boards, configs)
+                       if 0 < config["filter_bw_mhz"] < 40]
+            try:
+                _map(lambda pair: pair[0].iq.set_config({"filter_bw_mhz": 40}), changes)
+                self.pool.select(antennas=self.antennas).calibrate(**args)
+            finally:
+                for key, value in rx_model.items():
+                    setattr(receiver, key, value)
+                _map(lambda pair: pair[0].iq.set_config({"filter_bw_mhz": pair[1]}), changes)
 
     def stop(self):
         if self.session is not None:

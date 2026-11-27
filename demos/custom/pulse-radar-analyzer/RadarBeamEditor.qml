@@ -143,7 +143,7 @@ GridLayout {
             TX.IQTxNumber { Layout.fillWidth: true; visible: root.beam.type === "lfm" && !root.sampleTiming; value: root.beam.delay_us; minimum: 0; maximum: 102.4; decimals: 4; onEdited: number => root.controller.setBeam(root.beamIndex,"delay_us",number) }
             Label { text: "Sweep (MHz)"; visible: root.sampleTiming && root.beam.type === "lfm" }
             Label { text: root.beam.start_mhz.toFixed(3) + " to " + root.beam.stop_mhz.toFixed(3); visible: root.sampleTiming && root.beam.type === "lfm" }
-            Label { text: "Duration (samples)"; visible: root.sampleTiming && (!root.state.waveform_editor || root.beam.type === "lfm") }
+            Label { text: "Pulse length [samples]"; visible: root.sampleTiming && (!root.state.waveform_editor || root.beam.type === "lfm") }
             SpinBox {
                 objectName: "radarSignalDuration"
                 visible: root.sampleTiming && (!root.state.waveform_editor || root.beam.type === "lfm")

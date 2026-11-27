@@ -135,7 +135,7 @@ Common.ESPARGOSApplication {
 				model: [256, 512, 1024]
 				currentIndex: 2
 				ToolTip.visible: hovered
-				ToolTip.text: "Waterfall rows, chart traces and constellations span FFT/256 consecutive chunks (e.g. burst >= 4 for 1024). Doppler uses its observation time and works with burst=1; increasing this FFT size does not improve velocity resolution."
+				ToolTip.text: "Trace length in RX samples. Use equal TX and RX sample rates for one 256-sample pulse per chunk."
 			}
 
 			Label { visible: !backend.radarMode && !backend.angleMode; text: "Use Calibration"; color: "#ffffff"; Layout.alignment: Qt.AlignRight; Layout.fillWidth: true }
@@ -159,7 +159,7 @@ Common.ESPARGOSApplication {
 				onCheckedChanged: appDrawer.configManager.onControlChanged(this)
 				checked: false
 				ToolTip.visible: hovered
-				ToolTip.text: "On: render only sets where ALL sensors delivered the chunk (incomplete data is skipped). Off: render everything; sensors missing a chunk show black / placeholder rows."
+				ToolTip.text: "Show only rows with all scheduled samples from the selected antennas. With this off, missing antenna data appears grey."
 			}
 
 
@@ -459,6 +459,7 @@ Common.ESPARGOSApplication {
 										ChartView {
 											id: timeChart
 											property int antid: antennaPanel.antid
+											property real correlationLimit: 1
 											legend.visible: false
 											antialiasing: true
 											backgroundColor: "#101014"
@@ -487,8 +488,8 @@ Common.ESPARGOSApplication {
 
 											ValueAxis {
 												id: correlationAxis
-												min: -1
-												max: 1
+												min: -timeChart.correlationLimit
+												max: timeChart.correlationLimit
 												labelsVisible: false
 												lineVisible: false
 												gridVisible: false
@@ -540,12 +541,10 @@ Common.ESPARGOSApplication {
 													if (stats.rmsDbfs !== undefined) {
 														timeStats.rmsDbfs = stats.rmsDbfs
 														timeStats.peakDbfs = stats.peakDbfs
-														timeStats.pingIndices = stats.pingIndices === undefined || stats.pingIndices === "" ? "-" : stats.pingIndices
-																if (stats.correlationLimit !== undefined) {
-																	correlationAxis.min = -stats.correlationLimit
-																	correlationAxis.max = stats.correlationLimit
-																}
+														timeStats.pingIndices = stats.pingIndices || "-"
 													}
+													if (stats.correlationLimit !== undefined)
+														timeChart.correlationLimit = stats.correlationLimit
 												}
 											}
 										}
@@ -638,9 +637,8 @@ Common.ESPARGOSApplication {
 									anchors.margins: 6
 									visible: backend.timeDomain
 									z: 2
-									text: backend.pingMode
-										? "RMS   " + window.formatDbfs(rmsDbfs) + "\nPeak  " + window.formatDbfs(peakDbfs) + "\nPeak indices  " + pingIndices
-										: "RMS   " + window.formatDbfs(rmsDbfs) + "\nPeak  " + window.formatDbfs(peakDbfs)
+									text: "RMS   " + window.formatDbfs(rmsDbfs) + "\nPeak  " + window.formatDbfs(peakDbfs)
+										+ (backend.pingMode ? "\nPeak indices  " + pingIndices : "")
 									color: "#d8dee9"
 									font.family: "monospace"
 									font.pixelSize: 11
@@ -657,6 +655,11 @@ Common.ESPARGOSApplication {
 					}
 				}
 			}
+		}
+		PlotStatus {
+			visible: backend.accumulatedCapture
+			text: backend.captureStatus
+			color: "#9aa4b2"
 		}
 	}
 		
@@ -675,14 +678,6 @@ Common.ESPARGOSApplication {
 					anchors.fill: parent
 					anchors.margins: 28
 					spacing: 18
-
-					Label {
-						Layout.alignment: Qt.AlignHCenter
-						text: "Ping angle of arrival"
-						color: "#d7dde5"
-						font.pixelSize: 24
-						font.bold: true
-					}
 
 					Label {
 						Layout.alignment: Qt.AlignHCenter
@@ -749,22 +744,11 @@ Common.ESPARGOSApplication {
 						}
 					}
 
-					Label {
-						Layout.alignment: Qt.AlignHCenter
-						Layout.fillWidth: true
+					PlotStatus {
 						text: backend.angleStatus
 						color: isFinite(backend.angleEstimate) ? "#9fd18b" : "#d8a657"
-						horizontalAlignment: Text.AlignHCenter
-						wrapMode: Text.Wrap
 					}
 
-					Label {
-						Layout.alignment: Qt.AlignHCenter
-						text: "Calibrated delay-and-sum beamforming. The curve is an azimuth cut at the estimated elevation."
-						color: "#9aa4b2"
-						horizontalAlignment: Text.AlignHCenter
-						wrapMode: Text.Wrap
-					}
 				}
 			}
 		}
@@ -1053,17 +1037,10 @@ Common.ESPARGOSApplication {
 
 					}
 
-					// Dynamic Processing Status Label
-					Label {
-						id: radarStatusLabel
-						Layout.alignment: Qt.AlignHCenter
-						Layout.fillWidth: true
-						text: backend.radarStatus + (isFinite(backend.radarZeroSample) ? " · zero: " + backend.radarZeroSample.toFixed(2) + " samples" : " · Use Sync + Calibration for range in meters")
+					PlotStatus {
+						objectName: "radarStatusLabel"
+						text: backend.radarStatus
 						color: backend.txActive ? "#9fd18b" : "#d8a657"
-						font.pixelSize: 15
-						font.bold: true
-						horizontalAlignment: Text.AlignHCenter
-						wrapMode: Text.Wrap
 					}
 				}
 

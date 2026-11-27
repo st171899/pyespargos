@@ -21,6 +21,7 @@ from demos.custom.common.radar_trigger import demo_iq_config, set_iq_config
 from espargos import Pool, iq_tone
 from espargos.iq_cluster import CHUNK_SAMPLES
 from espargos.iq_packet import DECIM_TO_FS
+from espargos.iq_rx_stream import receive_sample_rate
 from espargos.iq_receiver import IQReceiver, iq_receiver_config
 
 __all__ = ["ESPARGOSIQApplication", "IQController"]
@@ -57,7 +58,6 @@ class IQController(PyQt6.QtCore.QObject):
         self.receiver = pool.iq
         self._sync_operation = sync_operation
         self._config_operation = config_operation
-        self.calibration_guard = None
         self.logger = logger if logger is not None else logging.getLogger("pyespargos.iq_application")
         # GUI toggle: apply the fine calibration to displayed data
         self.apply_calibration = False
@@ -70,6 +70,7 @@ class IQController(PyQt6.QtCore.QObject):
         self._tone_busy = False
         self._reference_busy = False
         self._sync_needed = True
+        self.capture_valid = None
         self.receiver.add_callback(self._observe_capture)
         self.receiver.add_accumulation_callback(self._observe_capture)
 
@@ -89,8 +90,7 @@ class IQController(PyQt6.QtCore.QObject):
     def _observe_capture(self, capture):
         if not self._reference_busy:
             valid = self.receiver.calibration_applies_to(capture)
-            if self.calibration_guard is not None:
-                valid = valid and self.calibration_guard()
+            self.capture_valid = valid
             self._set_sync_needed(not valid)
 
     def _check_calibration_config(self, config):
@@ -98,7 +98,13 @@ class IQController(PyQt6.QtCore.QObject):
         rate = self.receiver.calibration_sample_rate
         frequencies = [r.get("rf_freq_hz", center) for r in config.get("receivers", [])]
         frequencies.append(config.get("rf_freq_hz", center))
-        if self.receiver.calibration is None or any(f != center for f in frequencies) or DECIM_TO_FS.get(config.get("adc_decimation"), rate) != rate:
+        capture_rate = rate
+        if config.get("trigger", {}).get("mode") == "downsample" or "adc_decimation" in config:
+            capture_rate = receive_sample_rate(config)
+        elif "bluetooth_sample_rate_hz" in config:
+            capture_rate = config["bluetooth_sample_rate_hz"]
+        if self.receiver.calibration is None or any(f != center for f in frequencies) or capture_rate != rate:
+            self.capture_valid = False
             self._set_sync_needed(True)
 
     def _begin_reference(self):
@@ -188,6 +194,9 @@ class IQController(PyQt6.QtCore.QObject):
 
     @PyQt6.QtCore.pyqtSlot()
     def sync_async(self):
+        self.run_sync(self._sync_operation or self.pool.calibrate)
+
+    def run_sync(self, operation):
         if not self._begin_reference():
             return
 
@@ -195,11 +204,8 @@ class IQController(PyQt6.QtCore.QObject):
             succeeded = False
             try:
                 with self._reference_io_lock:
-                    if self._sync_operation is None:
-                        self.pool.calibrate()
-                    else:
-                        self._sync_operation()
-                    succeeded = True
+                    result = operation()
+                    succeeded = result is not False
             except Exception as e:
                 self.logger.exception("sync/calibration failed")
             finally:
@@ -316,19 +322,28 @@ class ESPARGOSIQApplication(ESPARGOSApplication):
     ``initComplete``) and expose it to QML for the shared IQ drawer.
     """
 
+    CONTROLLER_MODE = "iq"
+    SENSOR_MODE = None
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         # Ctrl+C must take the regular shutdown path, which returns the array
         # to WiFi mode. Python only notices the signal while it executes, hence
         # the idle timer.
-        signal.signal(signal.SIGINT, lambda *_: self.quit())
+        signal.signal(signal.SIGINT, lambda *_: PyQt6.QtCore.QMetaObject.invokeMethod(
+            self, "quit", PyQt6.QtCore.Qt.ConnectionType.QueuedConnection))
         self._interrupt_timer = PyQt6.QtCore.QTimer(self)
         self._interrupt_timer.timeout.connect(lambda: None)
         self._interrupt_timer.start(200)
 
     def _create_receiver(self, owner) -> IQReceiver:
+        self.request_mode(owner)
         owner.configure(mode="iq_rx")
         return owner.iq
+
+    def _calibration_message(self):
+        controller = getattr(self, "iqcontrol", None)
+        return "Synchronizing receivers and measuring the reference…" if controller is not None and controller.referenceBusy else ""
 
     def _calibrate_pool(self, calibrate: bool, additional_calibrate_args: dict) -> bool:
         # IQ synchronization includes calibration. The demo starts that
@@ -338,7 +353,9 @@ class ESPARGOSIQApplication(ESPARGOSApplication):
 
     def create_iq_controller(self, sync_operation=None, config_operation=None) -> IQController:
         """Create the QML adapter for this application's pool."""
-        return IQController(self.pool, logger=self.logger, parent=self, sync_operation=sync_operation, config_operation=config_operation)
+        controller = IQController(self.pool, logger=self.logger, parent=self, sync_operation=sync_operation, config_operation=config_operation)
+        controller.referenceBusyChanged.connect(self.progressChanged.emit)
+        return controller
 
     def onAboutToQuit(self):
         if hasattr(self, "pool"):

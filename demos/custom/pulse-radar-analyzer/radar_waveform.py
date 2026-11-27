@@ -94,7 +94,7 @@ def beam_source(beam, config, samples):
     if not editor or beam["type"] == "lfm":
         cfg = dict(config)
         period = 256 // int(cfg["pings_per_256"])
-        delay = min(max(0, int(beam.get("delay_samples", 0))), period - 1)
+        delay = pulse_delay(beam, period) if editor else 0
         cfg["chirp_frames"] = min(int(cfg["chirp_frames"]), period - delay)
         block = pulse_waveform(cfg)
         block = np.roll(block, delay)
@@ -122,7 +122,11 @@ def reference_config(config, settings):
     config["waveform_editor"] = not pulse
     if pulse:
         period = 256 // int(config["pings_per_256"])
-        delay = min(max(0, int(beams[0].get("delay_samples", 0))) if beams else 0, period-1)
+        delay = pulse_delay(beams[0], period) if settings.get("waveform_editor") and beams else 0
         config["reference_delay_samples"] = delay
         config["chirp_frames"] = min(int(config["chirp_frames"]), period-delay)
     return config
+
+
+def pulse_delay(beam, period):
+    return min(max(0, int(beam.get("delay_samples", 0))), period - 1)

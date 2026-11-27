@@ -26,7 +26,7 @@ def snapshot(pool, tx_result=None, method="rx", scope=None):
                 sensors = capture.status[board]
                 if all(s is not None and s["applied_mode"] == "iq_rx" for s in sensors):
                     return {"sensors": [dict(s) for s in sensors]}
-        return _rpc(board, "get_iq_tx")
+        return _rpc(board, "iq/tx")
 
     states = _map(state, enumerate(pool.boards))
     rx, tx = [], []
@@ -97,5 +97,5 @@ def calibrate(pool, *, method="monitor", path="reference", scope=None, **kwargs)
         return snapshot(pool, result, method, scope)
     except Exception:
         # A result without verified hardware scope must never leave TX active.
-        _map(lambda b: _rpc(b, "set_iq_tx", {"muted": True}), pool.boards if scope is None else [pool.boards[bi] for bi in scope.active])
+        _map(lambda b: _rpc(b, "iq/tx", {"muted": True}), pool.boards if scope is None else [pool.boards[bi] for bi in scope.active])
         raise

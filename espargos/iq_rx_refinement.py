@@ -52,8 +52,8 @@ def calibrate_receivers(pool, center, timeout=10.0, rx_gain=None, cable_lengths=
             )
 
     try:
-        states = iq_reference._map(lambda b: _rpc(b, "get_iq_tx"), boards)
-        iq_reference._map(lambda b: _rpc(b, "set_iq_tx", {"muted": True}), [boards[bi] for bi in scope.active])
+        states = iq_reference._map(lambda b: _rpc(b, "iq/tx"), boards)
+        iq_reference._map(lambda b: _rpc(b, "iq/tx", {"muted": True}), [boards[bi] for bi in scope.active])
         external = pool.master_board.wifi_rx.get_config()["calib-source"] != 0
         gain = rx_gain if rx_gain is not None else (iq_reference.REFERENCE_EXTERNAL_RX_GAIN if external else iq_reference.REFERENCE_RX_GAIN)
 
@@ -113,7 +113,7 @@ def calibrate_receivers(pool, center, timeout=10.0, rx_gain=None, cable_lengths=
             reference_path_delays=compute_reference_path_delays(boards, board_cable_lengths=cable_lengths, board_cable_vfs=cable_velocity_factors),
         )
         # RX-only work must leave the selected TX replay epochs unchanged.
-        current = iq_reference._map(lambda b: _rpc(b, "get_iq_tx"), boards)
+        current = iq_reference._map(lambda b: _rpc(b, "iq/tx"), boards)
         for bi, config in enumerate(saved):
             if current[bi]["modes"] != config["modes"]:
                 raise RuntimeError("Sensor roles changed during final RX calibration")
@@ -135,7 +135,7 @@ def calibrate_receivers(pool, center, timeout=10.0, rx_gain=None, cable_lengths=
                 iq_reference._map(restore, enumerate(boards))
             pool.master_board.iq.set_reference()
             if success:
-                iq_reference._map(lambda pair: _rpc(pair[1], "set_iq_tx", {"muted": states[pair[0]]["muted"]}), [(bi, boards[bi]) for bi in scope.active])
+                iq_reference._map(lambda pair: _rpc(pair[1], "iq/tx", {"muted": states[pair[0]]["muted"]}), [(bi, boards[bi]) for bi in scope.active])
         except Exception:
             success = False
             raise
@@ -143,7 +143,7 @@ def calibrate_receivers(pool, center, timeout=10.0, rx_gain=None, cable_lengths=
             try:
                 if not success:
                     pool._calibration = None
-                    iq_reference._map(lambda b: _rpc(b, "set_iq_tx", {"muted": True}), [boards[bi] for bi in scope.active])
+                    iq_reference._map(lambda b: _rpc(b, "iq/tx", {"muted": True}), [boards[bi] for bi in scope.active])
             finally:
                 pool._calibrating = False
                 pool._reference_lock.release()

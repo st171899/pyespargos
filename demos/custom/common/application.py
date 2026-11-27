@@ -8,6 +8,7 @@ import espargos
 import espargos.combined_array
 
 import subprocess
+import os
 import sys
 import threading
 import argparse
@@ -29,7 +30,7 @@ class ESPARGOSApplication(PyQt6.QtWidgets.QApplication):
     - Pool lifecycle management (creation, start-up, calibration, teardown)
 
     The concrete sensing modality is supplied by a subclass such as
-    :class:`.ESPARGOSCSIApplication`, which implements the pool factory
+    :class:`.ESPARGOSWiFiApplication`, which implements the pool factory
     (:meth:`_create_receiver`) and may provide a receiver-drawer backend
     (:meth:`_create_pool_drawer`) and a calibration procedure
     (:meth:`_calibrate_pool`).
@@ -43,7 +44,8 @@ class ESPARGOSApplication(PyQt6.QtWidgets.QApplication):
         "pool": {
             # Pool configuration settings; "hosts" is generic, additional keys
             # are contributed by the modality subclass and its drawer backend
-            "hosts": []
+            "hosts": [],
+            "reference_controller": None,
         },
         "combined-array": {
             # Combined array configuration settings
@@ -54,6 +56,8 @@ class ESPARGOSApplication(PyQt6.QtWidgets.QApplication):
         },
     }
 
+    startupErrorChanged = PyQt6.QtCore.pyqtSignal()
+    progressChanged = PyQt6.QtCore.pyqtSignal()
     initComplete = PyQt6.QtCore.pyqtSignal()
     appConfigChanged = PyQt6.QtCore.pyqtSignal(dict)  # Emitted when app config changes, with the changed keys
 
@@ -106,10 +110,14 @@ class ESPARGOSApplication(PyQt6.QtWidgets.QApplication):
         argv: list[str],
         argparse_parent: argparse.ArgumentParser = None,
     ):
+        # Shared controls must use the same Material style as the demo shell.
+        os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Material")
         super().__init__(argv)
 
         # Basic app initialization
         self.ready = False
+        self._startup_error = ""
+        self.initComplete.connect(self.progressChanged)
         self.engine = PyQt6.QtQml.QQmlApplicationEngine()
         # Named after the concrete application class, so log lines identify
         # which demo they come from
@@ -146,7 +154,7 @@ class ESPARGOSApplication(PyQt6.QtWidgets.QApplication):
         # Let mixins add their arguments
         self._add_argparse_arguments(parser)
 
-        self.args = parser.parse_args()
+        self.args = parser.parse_args(argv[1:])
 
         # Load initial configuration if provided
         self.config_path = None
@@ -219,6 +227,7 @@ class ESPARGOSApplication(PyQt6.QtWidgets.QApplication):
         if not self._uses_combined_array():
             parser.add_argument(
                 "hosts",
+                nargs="?",
                 type=str,
                 default="",
                 help="Comma-separated list of host addresses (IP or hostname) of ESPARGOS devices",
@@ -303,6 +312,43 @@ class ESPARGOSApplication(PyQt6.QtWidgets.QApplication):
         """
         pass
 
+    @classmethod
+    def request_mode(cls, pool, *, boards=None):
+        """Select this demo's controller profile and, for uniform arrays, sensor roles.
+
+        Mixed-role IQ demos assign their own sensors after selecting the IQ controller.
+        A dedicated reference controller is managed by calibration.
+        """
+        boards = pool.boards if boards is None else boards
+        for board in boards:
+            if board.api_version >= (4, 4):
+                board.set_controller_mode(cls.CONTROLLER_MODE)
+        if cls.SENSOR_MODE is None:
+            return
+        # Older WiFi-only boards already run CSI and have no sensor mode endpoint.
+        hosts = [b.host for b in boards if cls.SENSOR_MODE != "wifi" or b.api_version[0] >= 4]
+        if hosts:
+            selection = pool if len(hosts) == len(pool.boards) else pool.select(boards=hosts)
+            selection.configure(mode=cls.SENSOR_MODE)
+
+    def _make_pool(self, *, layout=None, hosts=None):
+        """Construct the SDK pool without opening hardware connections."""
+        reference = self.get_initial_config("pool", "reference_controller")
+        if layout:
+            if reference is not None:
+                layout = dict(layout, reference_controller=reference)
+            return espargos.Pool.from_config(layout, hosts=hosts)
+        if hosts is None:
+            hosts = self.get_initial_config("pool", "hosts")
+        return espargos.Pool(hosts, reference_controller=reference)
+
+    @staticmethod
+    def _default_tx_calibration(pool):
+        # A splitter can distribute the reference without a return path to the master.
+        if len(pool.hosts) == 1 and pool.reference_controller_host is None:
+            return "monitor"
+        return "reciprocity"
+
     def initialize_pool(
         self,
         backlog_cb_predicate=None,
@@ -323,7 +369,7 @@ class ESPARGOSApplication(PyQt6.QtWidgets.QApplication):
         additional_calibrate_args = self._prepare_pool_init(additional_calibrate_args)
 
         if not hasattr(self, "pool"):
-            self.pool = espargos.Pool(self.get_initial_config("pool", "hosts"))
+            self.pool = self._make_pool()
         try:
             self.pool.open()
             self.receiver = self._create_receiver(self.pool)
@@ -337,10 +383,15 @@ class ESPARGOSApplication(PyQt6.QtWidgets.QApplication):
 
         def config_applied():
             def _init_worker():
-                complete = self._calibrate_pool(calibrate=calibrate, additional_calibrate_args=additional_calibrate_args)
-
-                # Let mixins finalize pool initialization
-                self._finalize_pool_init(backlog_cb_predicate, calibrate and complete)
+                try:
+                    complete = self._calibrate_pool(calibrate=calibrate, additional_calibrate_args=additional_calibrate_args)
+                    self._finalize_pool_init(backlog_cb_predicate, calibrate and complete)
+                except Exception as error:
+                    self.logger.exception("Array initialization failed")
+                    self._startup_error = str(error) or type(error).__name__
+                    self.progressChanged.emit()
+                    self.startupErrorChanged.emit()
+                    return
 
                 self.ready = True
                 self.initComplete.emit()
@@ -359,9 +410,9 @@ class ESPARGOSApplication(PyQt6.QtWidgets.QApplication):
         Return this application's shared pool from the Pool owner.
 
         Must be implemented by a modality subclass such as
-        :class:`.ESPARGOSCSIApplication`.
+        :class:`.ESPARGOSWiFiApplication`.
         """
-        raise NotImplementedError("ESPARGOSApplication does not implement a sensing modality; subclass e.g. ESPARGOSCSIApplication instead")
+        raise NotImplementedError("ESPARGOSApplication does not implement a sensing modality; subclass e.g. ESPARGOSWiFiApplication instead")
 
     def _create_pool_drawer(self):
         """
@@ -414,6 +465,24 @@ class ESPARGOSApplication(PyQt6.QtWidgets.QApplication):
             return -1
         return super().exec()
 
+    @PyQt6.QtCore.pyqtProperty(str, notify=startupErrorChanged)
+    def startupError(self):
+        return self._startup_error
+
+    @PyQt6.QtCore.pyqtProperty(bool, notify=progressChanged)
+    def startupPending(self):
+        return self._startup_pending()
+
+    def _startup_pending(self):
+        return not self.ready and not self._startup_error
+
+    @PyQt6.QtCore.pyqtProperty(str, notify=progressChanged)
+    def calibrationMessage(self):
+        return self._calibration_message()
+
+    def _calibration_message(self):
+        return ""
+
     @PyQt6.QtCore.pyqtProperty(bool, constant=False, notify=initComplete)
     def initializing(self):
         return not self.ready
@@ -449,10 +518,17 @@ class CombinedArrayMixin:
         parser.add_argument(
             "-s",
             "--single-array",
-            type=str,
+            type=self._single_array_host,
+            metavar="HOST",
             default="",
             help="Array consists of a single ESPARGOS device in horizontal orientation, specify host address (IP or hostname) of device",
         )
+
+    @staticmethod
+    def _single_array_host(value):
+        if value.lower().endswith((".yml", ".yaml")) and not value.startswith("uart:"):
+            raise argparse.ArgumentTypeError(f"use -c {value} to load an array configuration")
+        return value
 
     def _process_args(self):
         super()._process_args()
@@ -460,6 +536,7 @@ class CombinedArrayMixin:
         if getattr(self.args, "single_array", None):
             host = self.args.single_array
 
+            reference = self.get_initial_config("combined-array", "reference_controller")
             self.initial_config["combined-array"] = {
                 "boards": {
                     "arr": {
@@ -475,6 +552,8 @@ class CombinedArrayMixin:
                     ["arr.1.0", "arr.1.1", "arr.1.2", "arr.1.3"],
                 ],
             }
+            if reference is not None:
+                self.initial_config["combined-array"]["reference_controller"] = reference
 
     def _prepare_pool_init(self, additional_calibrate_args):
         additional_calibrate_args = super()._prepare_pool_init(additional_calibrate_args)
@@ -485,7 +564,7 @@ class CombinedArrayMixin:
         if combined_array_cfg is None or combined_array_cfg == {}:
             raise ValueError("Combined array configuration is required for applications using CombinedArrayMixin. You must either provide it via config file or use the --single-array option.")
 
-        self.pool = espargos.Pool.from_config(combined_array_cfg)
+        self.pool = self._make_pool(layout=combined_array_cfg)
         self.indexing_matrix = self.pool.indexing_matrix
         self.n_rows, self.n_cols = self.indexing_matrix.shape
         self.antenna_orientations = self.pool.antenna_orientations

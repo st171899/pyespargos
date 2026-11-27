@@ -28,7 +28,7 @@ def resample_replay(waveform, transmit_rate_hz, receive_rate_hz):
     return resample(repeated, count).astype(np.complex64)
 
 
-def matched_filter_peaks(received, reference, correlation, threshold=0.6):
+def matched_filter_peaks(received, reference, correlation, threshold=0.6, *, cyclic=False):
     """Validate chirp-only matches against both match quality and noise power.
 
     Neither the template nor the energy denominator includes surrounding TX
@@ -37,7 +37,10 @@ def matched_filter_peaks(received, reference, correlation, threshold=0.6):
     magnitude = np.abs(correlation)
     reference_energy = float(np.vdot(reference, reference).real)
     energy_start = reference.size - 1
-    received_energy = np.convolve(np.abs(received) ** 2, np.ones(reference.size), mode="full")[energy_start : energy_start + received.size]
+    energy = np.abs(received) ** 2
+    if cyclic:
+        energy = np.concatenate((energy, energy[:energy_start]))
+    received_energy = np.convolve(energy, np.ones(reference.size), mode="full")[energy_start : energy_start + received.size]
     score = magnitude / np.sqrt(np.maximum(reference_energy * received_energy, 1e-12))
 
     # Complex Gaussian noise gives exponential correlation power. Estimate
@@ -51,6 +54,9 @@ def matched_filter_peaks(received, reference, correlation, threshold=0.6):
     if magnitude.size > 1:
         local_maximum[1:] &= magnitude[1:] > magnitude[:-1]
         local_maximum[:-1] &= magnitude[:-1] >= magnitude[1:]
+        if cyclic:
+            local_maximum[0] &= magnitude[0] > magnitude[-1]
+            local_maximum[-1] &= magnitude[-1] >= magnitude[0]
     candidates = np.flatnonzero(local_maximum & (score >= threshold) & (power > max(noise_limit, 1e-12)))
     # Local maxima are already distinct. Do not impose a fraction-of-chirp
     # exclusion zone: resolvable echoes can overlap in uncompressed IQ.

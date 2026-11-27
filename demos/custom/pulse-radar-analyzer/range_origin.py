@@ -4,10 +4,10 @@ import numpy as np
 
 
 def range_origin(zero, include_zero=False):
-    """Rotate at zero; optionally retain the immediately preceding sample."""
+    """Rotate to the nearest bin, or bracket zero for Doppler interpolation."""
     if not math.isfinite(zero):
         return 0, float('nan')
-    shift = math.ceil(zero) - int(include_zero)
+    shift = math.ceil(zero) - 1 if include_zero else math.floor(zero + 0.5)
     return shift, zero - shift
 
 

@@ -17,7 +17,7 @@ Rectangle {
         anchors.margins: 20
         Label {
             Layout.alignment: Qt.AlignHCenter
-            text: "Range–Doppler · " + (backend.radarLinearScale ? "linear power" : "dBFS") + " · " + backend.radarMinDb + " to " + backend.radarMaxDb + " dBFS"
+            text: "Range–Doppler"
             font.pixelSize: 20
         }
         Item {
@@ -94,13 +94,9 @@ Rectangle {
             }
         }
         Label { Layout.alignment: Qt.AlignHCenter; text: "Equivalent radial velocity (m/s, positive receding)" }
-        Label {
-            Layout.fillWidth: true
-            horizontalAlignment: Text.AlignHCenter
-            wrapMode: Text.Wrap
+        PlotStatus {
             color: "#d8a657"
-            text: backend.dopplerProcessingInfo
+            text: backend.radarStatus
         }
-        Label { Layout.fillWidth: true; text: backend.radarStatus; wrapMode: Text.Wrap; horizontalAlignment: Text.AlignHCenter }
     }
 }

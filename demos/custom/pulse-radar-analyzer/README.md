@@ -278,18 +278,14 @@ The sidebar provides waveform previews and the extended power range switch.
 The reference monitor section has been removed. Preview and transmission use
 the same quantized source in both pulse and IQ waveform modes.
 
-**TX sampling rate** selects the source waveform rate: 80 (default), 40, 20,
-10, 5, or 2.5 MSa/s. It is also configurable with `-o app.fs_hz=20000000`.
-Chirp duration and delay are entered in samples at that rate (50 ns each at
-20 MSa/s). The ESPARGOS DAC still replays at 80 MSa/s: the demo converts the
-source with `scipy.signal.resample`, preserving duration and frequency content.
-The allowed source replay lengths shrink at lower rates so the converted
-hardware buffer fits within 8192 samples. Changing the source rate requires
-Sync + Calibration for the resulting replay timing.
-
-The duration field and lower chirp-length setting control the same sample count.
-Chirp bandwidth sets symmetric sweep limits at −BW/2 and +BW/2, using the
-existing replay frequency-bin quantization. **Chirps per 256 samples** sets
+**Chirp bandwidth / TX rate** selects both the source rate and the chirp sweep
+width. It offers 80, 40 (default), 20, 10, 5, and 2.5 MHz/MSa/s. Use
+`-o app.fs_hz=20000000` for a scripted launch at 20 MHz. **Pulse length** and
+delay are entered in source samples. The DAC runs at 80 MSa/s, so the analyzer
+resamples the waveform and limits the source replay length to what fits in the
+8192-sample hardware buffer. The chirp sweep runs from −BW/2 to +BW/2, with
+the usual replay frequency-bin quantization.
+**Chirps per 256 samples** sets
 repetition and caps duration plus delay to one pulse period. Longer replay
 buffers repeat this 256-sample pattern. These settings update the preview live,
 including silence and delay. IQ-mode LFM uses these same chirp controls.
@@ -302,49 +298,42 @@ The radar defaults to 2400 MHz, gain A/B 0, 40 MHz RF bandwidth, and right
 antenna output. Both RF gains permit 0–7. Digital waveform gain defaults to
 -20 dB and permits up to 0 dB (full-scale amplitude 1). The RF filter choices
 include open (0), 13, 20, 40, and 60 MHz; output choices include isolation.
-Chirp sweep bandwidth is limited to the selected TX source sampling rate.
-For a 20 MHz radar signal, select a 20 MSa/s TX source rate, 20 MHz chirp
-bandwidth, 20 MHz TX RF filter, and 20 MSa/s RX with a suitable RX filter.
+For a 20 MHz radar signal, select 20 on the shared chirp bandwidth and TX rate
+control and choose a suitable analog filter and RX sample rate.
 The source is interpolated to 80 MSa/s for transmission without interpolation
 images. Analog filter rolloff and hardware quantization still apply; the
 sampling-rate setting does not change the DAC clock or create a digital IQ
 interface to an external simulator.
 The center frequency remains within 2310–2640 MHz for broadband calibration.
-Calibration defaults to reciprocity via the reference path. Choosing monitor
-calibration selects the required reference path automatically. The library runs
-broadband reference sync and checks the phase/delay fit against an independent
-capture. For a single TX board in a multi-board array, RX sensors on other
-boards also send temporary reciprocal pilots. This provides paths across
-splitter branches and is followed by a final phase and delay measurement on
-the restored RX sensors. Corrections are bound to current capture epochs.
-Pilot measurements use the selected calibration path.
+Calibration defaults to reciprocity through the selected TX antenna. Monitor
+calibration uses the wired reference path. The TX aperture uses temporary
+reciprocal pilots. The RX aperture fits its phase and delay from fifth’s
+broadband reference in a reference-only setup. Each fit is validated against
+independent captures. When TX and RX share a board, initial synchronization
+uses a shared board grid and may require a coordinated TX/RX measurement.
 
 All TX settings are available in the tab. The earlier TX command-line options
 remain optional initial values for scripted launches, including
 `--tx-sensors espargostx` and `--tx-azimuth 25`.
 
-Startup calibrates the roles selected at startup. With the default empty TX
-selection, this measures RX only. Selecting transmitters afterward changes
-sensor roles and requires a new central calibration. Chirp length, sweep,
-repetition, digital amplitude and steering edits preserve calibration when
-the replay engines retain their origins. Editing the calibration method or
-path only chooses the next measurement and does not invalidate an existing
-fit. Changes to RF frequency, RF gains/filter/output, roles, or capture
-sample rate require calibration for the resulting hardware state. Calibration
-temporarily uses interval captures, so it also works when the selected user
-trigger is Accumulate or Signal, and restores that trigger afterward.
+Startup measures the selected roles. **Calibrate TX** and **Calibrate RX**
+explicitly remeasure one group. **Sync + Calibration** reuses valid groups and
+measures whichever groups or range zero are stale. Gain, beam, and chirp edits
+retain calibration when boot IDs and replay origins still match. Frequency,
+RF path and filter, sensor roles, or a changed hardware replay length can
+require a new measurement. Calibration temporarily uses interval captures and
+restores the operating trigger afterward.
 
-TX/RX calibration here measures relative timing within the transmit array
-and within the receive array. It does not measure their common absolute
-TX-to-RX delay. Sample zero in the correlation chart is the start of the RX
-window, while sample zero of the uploaded chirp belongs to the TX replay
-engine. Consequently, a direct received chirp can peak away from zero even
-with valid array calibration. The plotted index includes the replay/capture
-epoch offset, hardware group delay and propagation, and is ambiguous modulo
-the pulse repetition period. At 80 MSa/s, 80 samples represent 1 microsecond
-on the receive grid; this alone is not a calibrated flight time or range.
-Absolute range requires a known-delay TX-to-RX reference measurement. The
-demo does not shift the strongest received echo to zero.
+TX and RX phase calibration align channels within each aperture. Range-zero
+calibration also measures the common offset between the TX replay and RX sample
+grid, including hardware group delay and the selected reference path. With
+calibration enabled and a replay period that divides the RX chunk, Ping uses
+that fixed measured origin and wraps correlation across the chart boundary.
+The standard pulse starts at source sample zero. The waveform editor can add
+an explicit delay. If one TX pulse period spans a non-integer number of RX
+samples or does not divide a 256-sample RX chunk, successive chunks can begin
+at different phases of the replay. Equal TX and RX sample rates with one
+chirp per 256 source samples give one full period per RX chunk.
 
 Raw and accumulated receive windows use a continuously unwrapped grid index.
 The underlying 24-bit source counter wraps every 53.7 seconds at 80 MSa/s;
@@ -389,19 +378,21 @@ calibration use the YAML reference-cable lengths. Calibration acquisition chunks
 are excluded from the displays, and incomplete captures are checked against the
 epochs of the receive sensors actually present.
 
-Sync + Calibration measures zero-range timing **through Reference** by default,
-using the same `pool.calibrate_tx_rx_delay()` probes as the MIMO radar demo.
+Sync + Calibration uses `pool.calibrate_tx_rx_delay()` to measure range zero.
+It defaults to the TX antenna path on a reference-only setup and the wired
+reference on other setups.
 The timing measurement subtracts modeled cable and board-trace propagation
 delays, using the YAML cable lengths and velocity factors. It restores the
 prepared chirps, replay length, RX gain, capture settings, and RF routing.
 
-With more than three calibrated transmitters, the analyzer first uses the library’s
-group timing method. It accepts a common range zero once at least three
-transmitters agree within a quarter of an 80 MSa/s sample (3.125 ns), using
-independent captures to validate the contributing links. If the group cannot
-agree within eight probes, the analyzer measures each transmitter. Per-transmitter timing starts
-at 24 dB RX gain, retries weak or unstable probes at 42 dB, and reduces gain
-for clipped captures. A failed measurement leaves TX muted.
+With more than three calibrated transmitters and a common reference path, the
+analyzer first uses the library's group timing method. On separate antenna
+apertures, it probes at least three transmit antennas with every TX board
+represented. It uses a common origin when their individually verified delays,
+after TX correction, are within one RX sample of the median. The analyzer measures each
+transmitter if the quick check fails. Per-transmitter timing starts at 24 dB
+RX gain, retries weak or unstable probes at 42 dB, and reduces gain for
+clipped captures. A failed measurement leaves TX muted.
 
 The timing path can be selected independently of array phase calibration in
 the Transmitter sidebar or with `--timing-path`. Optional `antenna_r`/`antenna_l`
@@ -413,7 +404,7 @@ measured zero-distance sample when labeling range below the disk, using the
 current RX sample rate and `c / (2 * sample_rate)` meters per sample. This is
 equivalent monostatic range (half the TX-to-target-to-RX path length). Multiple
 transmitters use a circular mean of their delays, including TX calibration
-corrections, over the 256-sample TX replay. Range remains ambiguous by the pulse
+corrections, modulo the TX replay length. Range remains ambiguous by the pulse
 repetition period. Labels before the measured zero can be negative; no absolute
 meter labels are shown until timing calibration is valid.
 
@@ -704,3 +695,25 @@ TX-board receive filters to the active RX filter, then restores them; it does
 not change TX RF filters or the reference-master selection. Plot and per-board
 selection changes wait for an in-progress render frame before resizing its
 receive aperture.
+
+### Comparing Radar and Accumulate
+
+The Power waterfall uses the selected board's receive trigger. Muting TX
+leaves the receive stream running. Boards can retain different receive triggers
+across launches, and a retained Radar trigger continues to produce bursts in
+Power view. An Interval waterfall row uses the scheduled burst samples,
+including short captures that need FFT zero-padding.
+
+Radar sends bursts of short profiles. Accumulated reports the fraction of the
+PRI sampled by the firmware. Arrived reports the profiles and channel coverage
+delivered to the display.
+For example, a 24-chunk PRI with four contributions uses 17% of the sampled
+chunks even when all profiles arrive. Accumulate combines more contributions
+per record and emits records more evenly. The analyzer receives UDP in a
+separate worker per board so burst traffic can drain while the display renders.
+
+Relative phase in Radar combines simultaneous antenna/reference cross spectra
+over one burst and colors all bins with paired data, including noisy bins.
+Grey indicates missing simultaneous samples. Interval phase rows align to
+the scheduled burst start and pad short rows after applying their window.
+The heatmap and Doppler still use individual, timestamped pulse profiles.

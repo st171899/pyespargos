@@ -44,15 +44,27 @@ ColumnLayout {
         onClicked: backend.txController.calibrate()
     }
     RowLayout {
+        Button {
+            text: "Calibrate TX"
+            enabled: !backend.initializing && !backend.txBusy && backend.txSettings.tx_sensors.length > 0
+            onClicked: backend.txController.calibrateGroup("tx")
+        }
+        Button {
+            text: "Calibrate RX"
+            enabled: !backend.initializing && !backend.txBusy
+            onClicked: backend.txController.calibrateGroup("rx")
+        }
+    }
+    RowLayout {
         enabled: !backend.initializing && !backend.txController.state.exclusive
         Label { text: "Beams" }
         SpinBox { objectName: "radarBeamCount"; from: 1; to: 4; value: backend.txController.state.count; onValueModified: backend.txController.setSetting("count", value) }
-        Label { text: "Source samples" }
+        Label { text: "Replay buffer [source samples]" }
         ComboBox { model: backend.txController.state.sample_counts; currentIndex: model.indexOf(backend.txController.state.samples); onActivated: backend.txController.setSetting("samples", Number(currentText)) }
     }
     RowLayout {
         enabled: !backend.initializing && !backend.txBusy
-        Label { text: "TX sampling rate [MSa/s]" }
+        Label { text: "Chirp bandwidth [MHz] / TX rate [MSa/s]" }
         ComboBox {
             objectName: "radarTxSampleRate"
             model: [80, 40, 20, 10, 5, 2.5]
@@ -63,7 +75,7 @@ ColumnLayout {
     Label {
         Layout.fillWidth: true
         wrapMode: Text.WordWrap
-        text: "Source samples use the selected TX rate. Waveforms are Fourier-resampled for the fixed 80 MSa/s hardware replay; the matched-filter reference is resampled to the RX rate."
+        text: "The chirp sweep and TX source rate share this setting. Hardware replay runs at 80 MSa/s."
     }
     CheckBox {
         text: "Use IQ demo waveforms (otherwise radar pulses)"
@@ -155,9 +167,7 @@ ColumnLayout {
                 {key: "tx_gain_a", label: "RF gain A", min: 0, max: 7},
                 {key: "tx_gain_b", label: "RF gain B", min: 0, max: 7},
                 {key: "tx_azimuth", label: "TX azimuth [degrees]", min: -90, max: 90, scale: 100},
-                {key: "tx_elevation", label: "TX elevation [degrees]", min: -90, max: 90, scale: 100},
-                {key: "chirp_frames", label: "Chirp length [TX samples]", min: 1, max: 256},
-                {key: "bandwidth_hz", label: "Chirp bandwidth [MHz]", min: 0.001, max: backend.txSettings.fs_hz / 1000000, scale: 1000, unit: 1000000}
+                {key: "tx_elevation", label: "TX elevation [degrees]", min: -90, max: 90, scale: 100}
             ]
             RowLayout {
                 id: numberRow
@@ -180,7 +190,7 @@ ColumnLayout {
         }
         Repeater {
             model: [
-                {key: "tx_bandwidth", label: "RF bandwidth [MHz]", values: backend.txRFBandwidths},
+                {key: "tx_bandwidth", label: "TX analog filter [MHz]", values: backend.txRFBandwidths},
                 {key: "tx_output", label: "TX output", values: ["antenna_r", "antenna_l", "reference", "isolated"]},
                 {key: "pings_per_256", label: "Chirps per 256 samples", values: [1, 2, 4, 8, 16, 32, 64, 128, 256]},
                 {key: "tx_calibration", label: "TX calibration", values: ["reciprocity", "monitor"]},
@@ -207,14 +217,9 @@ ColumnLayout {
             wrapMode: Text.WordWrap
             font.pixelSize: 12
         }
-        Label { text: "Frequency-dependent steering (squint)" }
-        Switch {
-            checked: backend.txSettings.tx_squint
-            onClicked: backend.setTxSetting("tx_squint", checked)
-        }
     }
     Label {
-        text: "Starting TX does not recalibrate. Changes to sensor roles, RF settings, replay length or timing settings require Sync + Calibration. Beam directions and waveform edits reuse calibration while replay origins remain valid."
+        text: "Gain and beam edits keep calibration while the hardware epochs agree. Use Sync + Calibration to update any stale calibration and range zero."
         Layout.fillWidth: true
         wrapMode: Text.WordWrap
     }
