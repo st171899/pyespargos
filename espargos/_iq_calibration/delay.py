@@ -14,16 +14,27 @@ from .pilots import pilots
 from ..sensor_calibration import compute_reference_path_delays
 
 _GROUP_TOLERANCE_S = 0.25 / 80e6
+_INTERLEAVED_SEARCH_SAMPLES = 8
 
 
-def _delay(response, sample_rate):
+def _delay(response, sample_rate, near=None):
     """Estimate probe delay from the peak of its impulse response."""
     samples = response.shape[-1]
     padding = 15 * samples
     spectrum = np.pad(np.fft.fftshift(response, axes=-1), [(0, 0)] * (response.ndim - 1) + [(padding // 2, padding - padding // 2)])
     impulse = np.fft.ifft(np.fft.ifftshift(spectrum, axes=-1), axis=-1)
     power = np.mean(abs(impulse.reshape(-1, 16 * samples)) ** 2, axis=0)
-    index = int(np.argmax(power))
+    if near is None:
+        index = int(np.argmax(power))
+    else:
+        # The dense anchor identifies the comb's correct lobe. A peak at
+        # the search boundary has no validated local maximum.
+        radius = 16 * _INTERLEAVED_SEARCH_SAMPLES
+        grid = (round(near * 16 * sample_rate) + np.arange(-radius, radius + 1)) % len(power)
+        peak = int(np.argmax(power[grid]))
+        if not 0 < peak < len(grid) - 1:
+            raise TxRxDelayMeasurementError("Interleaved timing peak lies outside the anchor gate", reason="unstable")
+        index = int(grid[peak])
     if not np.isfinite(power).all() or power[index] <= 0 or power[index] < 8 * np.median(power):
         raise TxRxDelayMeasurementError("No clear reference path for TX–RX timing", reason="weak")
     left, middle, right = power[(index - 1) % len(power)], power[index], power[(index + 1) % len(power)]
@@ -32,8 +43,8 @@ def _delay(response, sample_rate):
     return float((index + fraction) / (16 * sample_rate)) % (samples / sample_rate)
 
 
-def _checked_delay(first, second, sample_rate, ambiguity):
-    delay, checked = _delay(first, sample_rate), _delay(second, sample_rate)
+def _checked_delay(first, second, sample_rate, ambiguity, near=None):
+    delay, checked = _delay(first, sample_rate, near), _delay(second, sample_rate, near)
     difference = (checked - delay + ambiguity / 2) % ambiguity - ambiguity / 2
     if abs(difference) > 1 / sample_rate:
         error = TxRxDelayMeasurementError("TX–RX timing changed between reference captures", reason="unstable")
@@ -43,10 +54,12 @@ def _checked_delay(first, second, sample_rate, ambiguity):
     return delay
 
 
-def _probe_delay(responses, sample_rate, ambiguity, *, over_air):
+def _probe_delay(responses, sample_rate, ambiguity, *, over_air, near=None):
+    if not responses:
+        raise TxRxDelayMeasurementError("No unclipped timing captures", reason="weak")
     first, second = np.split(np.asarray(responses), 2, axis=1)
     try:
-        return _checked_delay(first.mean(axis=1), second.mean(axis=1), sample_rate, ambiguity)
+        return _checked_delay(first.mean(axis=1), second.mean(axis=1), sample_rate, ambiguity, near)
     except TxRxDelayMeasurementError as coherent_error:
         if not over_air or coherent_error.reason not in ("weak", "unstable"):
             raise
@@ -54,7 +67,7 @@ def _probe_delay(responses, sample_rate, ambiguity, *, over_air):
         # when averaging complex responses. Average each half's delay power
         # instead and require the same independent peak and delay checks.
         try:
-            return _checked_delay(first, second, sample_rate, ambiguity)
+            return _checked_delay(first, second, sample_rate, ambiguity, near)
         except TxRxDelayMeasurementError as power_error:
             power_error.add_note(f"Coherent timing check also failed: {coherent_error}")
             for note in getattr(coherent_error, "__notes__", ()):
@@ -98,9 +111,10 @@ def _group_probe_delay(responses, capture_period, ambiguity, *, over_air=False):
 
 def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_tx", rx_gain=24, max_probes=None):
     """Measure with calibration probes, then restore the application waveforms."""
-    if method not in ("group", "per_tx"):
-        raise ValueError("Choose group or per_tx timing calibration")
+    if method not in ("group", "per_tx", "interleaved"):
+        raise ValueError("Choose group, per_tx or interleaved timing calibration")
     group = method == "group"
+    interleaved = method == "interleaved"
     routes = {"reference": 1, "antenna_r": 2, "antenna_l": 3}
     if path not in routes:
         raise ValueError("Choose reference, antenna_r or antenna_l")
@@ -133,6 +147,11 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
     if any(not np.isfinite(v) or v < 0 for v in delays.values()):
         raise ValueError("Reference propagation delays must be finite and nonnegative")
     probe_tx = [a for a in tx if any((a, r) in delays for r in rx)]
+    if interleaved:
+        settings = [tx_states[board_index[a.host]]["sensors"][a.antid] for a in tx]
+        lengths = {s["samples"] for s in settings}
+        if len(lengths) != 1 or not 256 <= next(iter(lengths)) <= 1024 or any(s.get("sample_rate_hz", 80e6) != 80e6 for s in settings):
+            raise TxRxDelayMeasurementError("Interleaved timing requires matching 256–1024 sample replays at 80 MSa/s", reason="unsupported")
     minimum_tx = min(3, len(tx))
     if group:
         if len(probe_tx) < minimum_tx:
@@ -168,46 +187,57 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
         periods[transmitter] = (period, rx_period, math.lcm(rx_period, 256))
     # Non-power-of-two windows need not align with the interval trigger.
     burst_chunks = max(v[2] for v in periods.values()) // 256
+    interval_chunks = 4096 if interleaved and burst_chunks <= 2 else 8192
     capture = _Captures(boards)
     prepared = set()
-    configured_rx = set()
     measured = {}
     success = False
     try:
-        for bi, b in enumerate(boards):
+        def configure(pair):
+            bi, b = pair
             _rpc(b, "iq/tx", {"muted": True, "steering": {"phase_deg": [0] * 8, "delay_samples": [0] * 8}})
             receivers = [{"antid": a.antid, "rx_gain": rx_gain, "gain_mode": "manual"} for a in rx if a.host == b.host]
             if not receivers:
-                continue
-            configured_rx.add(bi)
+                return None
             b.iq.set_config(
                 {
                     "adc_decimation": 1,
                     "rf_switch": routes[path],
                     "receivers": receivers,
-                    "trigger": {"mode": "interval", "interval_chunks": 8192, "burst_chunks": burst_chunks},
+                    "trigger": {"mode": "interval", "interval_chunks": interval_chunks, "offset_chunks": 0, "burst_chunks": burst_chunks},
                 }
             )
-        board_generations = {bi: boards[bi].iq.get_config()["config_generation"] for bi in configured_rx}
+            return bi, b.iq.get_config()["config_generation"]
+
+        board_generations = dict(item for item in _map(configure, enumerate(boards)) if item is not None)
         generations = {i: board_generations[i // 8] for i in ids}
-        for transmitter in probe_tx:
+        rounds = [([a], True) for a in probe_tx]
+        if interleaved:
+            rounds = [([probe_tx[0]], True)]
+            rounds.extend((sorted(a for a in probe_tx if a.host == b.host), False)
+                          for b in boards if any(a.host == b.host for a in probe_tx))
+        anchor = None
+        for participants, dense in rounds:
+            transmitter = participants[0]
             bi = board_index[transmitter.host]
             b = boards[bi]
             length = tx_states[bi]["sensors"][transmitter.antid]["samples"]
-            prepared.add(transmitter)
-            _waveform(b, {"type": "calibration", "samples": length, "amplitude": 0.25, "pilot_mask": 255, "pilot_samples": periods[transmitter][0], "antennas": [transmitter.antid]}, timeout, wait=capture.wait)
-            _rpc(b, "iq/tx", {"muted": False, "transmitters": [{"antid": a, "amplitude": 1 if a == transmitter.antid else 0, "output": path, "rf_gain": {"a": 0, "b": 0}} for a in range(8)]})
-            capture.wait(b, lambda s: abs(s["sensors"][transmitter.antid]["applied_amplitude"] - 1) < 1e-6, timeout)
+            antenna_ids = {a.antid for a in participants}
+            prepared.update(participants)
+            _waveform(b, {"type": "calibration", "samples": length, "amplitude": 0.25 if dense else 0.125,
+                          "pilot_mask": 255 if dense else 0, "pilot_samples": periods[transmitter][0],
+                          "antennas": sorted(antenna_ids)}, timeout, wait=capture.wait)
+            _rpc(b, "iq/tx", {"muted": False, "transmitters": [{"antid": a, "amplitude": int(a in antenna_ids), "output": path, "rf_gain": {"a": 0, "b": 0}} for a in range(8)]})
+            capture.wait(b, lambda s: all(abs(s["sensors"][a]["applied_amplitude"] - 1) < 1e-6 for a in antenna_ids), timeout)
             # Discard buffered captures from before the pilot started.
             # The short pilot repeats without changing the replay buffer length.
             period, rx_period, capture_period = periods[transmitter]
             active_ids = [i for r, i in zip(rx, ids) if (transmitter, r) in delays]
-            settled = capture.collect(active_ids, capture_period, 2, timeout, generations, allow_missing=group)
-            frames = capture.collect(list(settled), capture_period, 16, timeout, generations, allow_missing=group)
-            bins, spectrum, _ = pilots(period, peak=128, mask=255)[0]
-            capture_bins = bins * (capture_period // rx_period)
+            capture_timeout = min(1.5, timeout) if interleaved else timeout
+            settled = capture.collect(active_ids, capture_period, 2, capture_timeout, generations, allow_missing=group or interleaved)
+            frames = capture.collect(list(settled), capture_period, 12 if interleaved else 16, capture_timeout, generations, allow_missing=group or interleaved)
             frequencies = np.fft.fftfreq(capture_period, 1 / 80e6)
-            responses = []
+            observed = {}
             for receiver, i in zip(rx, ids):
                 if i not in frames:
                     continue
@@ -222,16 +252,34 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
                 shift_s = ((2 * int(delta) + 12) // 25) / 80e6
                 z = np.asarray([np.concatenate([p.decode_iq() for p in frame]) for frame in chunks])
                 if max(abs(z.real).max(), abs(z.imag).max()) >= 500:
-                    if group:
+                    if group or interleaved:
                         continue
                     raise TxRxDelayMeasurementError("Timing calibration clips the receiver", reason="clipped")
-                h = np.zeros(z.shape, complex)
-                h[:, capture_bins % capture_period] = np.fft.fft(z, axis=-1)[:, capture_bins % capture_period] / spectrum[bins % period]
-                h *= correction.response(correction.state.frequency_hz + frequencies) * np.exp(-2j * np.pi * frequencies * shift_s)
-                h *= np.exp(2j * np.pi * frequencies * delays[transmitter, receiver])
-                responses.append(h)
+                observed[receiver] = np.fft.fft(z, axis=-1) * correction.response(correction.state.frequency_hz + frequencies) * np.exp(-2j * np.pi * frequencies * shift_s)
             _rpc(b, "iq/tx", {"muted": True})
+            if interleaved and any(sum(a.host == host for a in observed) < min(2, sum(a.host == host for a in rx)) for host in {a.host for a in rx}):
+                raise TxRxDelayMeasurementError("Interleaved timing needs clean captures from every receive board", reason="weak")
             ambiguity = rx_period / 80e6
+            recipes = pilots(period, peak=128 if dense else 64, mask=255 if dense else None)
+            for slot, a in enumerate(participants):
+                bins, spectrum, _ = recipes[slot]
+                indices = (bins * (capture_period // rx_period)) % capture_period
+                responses = []
+                for receiver, values in observed.items():
+                    h = np.zeros_like(values)
+                    correction_s = corrections[a, "tx"].delay_s if interleaved else 0
+                    h[:, indices] = values[:, indices] / spectrum[bins % period] * np.exp(
+                        2j * np.pi * frequencies[indices] * (delays[a, receiver] - correction_s))
+                    responses.append(h)
+                if interleaved:
+                    delay = _probe_delay(responses, 80e6, ambiguity, over_air=path != "reference", near=anchor)
+                    if dense:
+                        anchor = delay
+                    else:
+                        measured[a] = (delay - corrections[a, "tx"].delay_s) % ambiguity
+                    continue
+            if interleaved:
+                continue
             if group:
                 delay = _group_probe_delay(responses, capture_period, ambiguity, over_air=path != "reference")
                 if delay is not None:

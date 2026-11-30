@@ -126,6 +126,9 @@ class AntennaSelection:
         At least one calibrated IQ receiver and transmitter must be running.
         The default "per_tx" measures each transmitter. Use "group" to infer
         one common delay for internally delay-aligned TX and RX groups.
+        Use "interleaved" to measure all individual delays using one dense
+        timing anchor followed by orthogonal pilots from each transmit board.
+        It requires a common short replay at 80 MSa/s and one coherent aperture.
         Group probing stops when independent transmitters agree and can use
         a sparse mapping of known propagation paths. Probe receiver gain is
         configurable via rx_gain and restored when measurement ends. Optionally

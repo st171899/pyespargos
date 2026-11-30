@@ -176,6 +176,13 @@ def calibrate_radar_timing(pool, transmitters, path, logger):
                               and not ({a.host for a in transmitters} & {a.host for a in receivers}))
         if separated_air_path and len(transmitters) > 3:
             try:
+                result = pool.calibrate_tx_rx_delay(**kwargs, method="interleaved", rx_gain=24)
+            except TxRxDelayMeasurementError as error:
+                logger.info("Interleaved range zero unavailable (%s); trying independent timing probes", error)
+            else:
+                logger.info("Range zero verified with interleaved pilots on all %d transmitters", len(transmitters))
+                return result
+            try:
                 result = aperture_range_zero(pool, transmitters, receivers, **kwargs)
             except TxRxDelayMeasurementError as error:
                 logger.info("Aperture range-zero probes did not agree (%s); measuring each transmitter", error)
@@ -528,6 +535,12 @@ class RadarTransmitter:
                 self.pool.calibrations = self.pool.calibrations.merge(snapshot(receiver, scope=scope))
                 return
             self.pool.select(antennas=self.rx_antennas).calibrate(per_board=False)
+
+    def calibrate_joint(self):
+        """Measure both apertures from one shared reference onset."""
+        with self.pool._lock, calibration_receive_filters(self.pool):
+            self.pool.calibrations = self.pool.calibrations.without(self.pool.antennas)
+            self.pool.calibrate(tx_method="reciprocity", path=self.args.calibration_path, per_board=False)
 
     def calibrate_tx(self):
         """Measure the transmit aperture, retaining the independent RX model."""

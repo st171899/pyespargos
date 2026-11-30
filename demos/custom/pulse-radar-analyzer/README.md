@@ -386,11 +386,19 @@ delays, using the YAML cable lengths and velocity factors. It restores the
 prepared chirps, replay length, RX gain, capture settings, and RF routing.
 
 With more than three calibrated transmitters and a common reference path, the
-analyzer first uses the library's group timing method. On separate antenna
-apertures, it probes at least three transmit antennas with every TX board
-represented. It uses a common origin when their individually verified delays,
-after TX correction, are within one RX sample of the median. The analyzer measures each
-transmitter if the quick check fails. Per-transmitter timing starts at 24 dB
+analyzer first uses the library's group timing method. On a reference-only
+setup with separate apertures, a cold reciprocity calibration synchronizes
+and fits both apertures from one reference onset. Reciprocity then uses
+alternating transmit/receive rounds because the sensors are half duplex.
+
+For range zero on separate apertures, the analyzer first measures a dense
+OFDM pilot to locate the absolute peak within the replay period. The TX
+boards then take turns sending up to eight interleaved combs. Every RX
+board captures each round simultaneously. Each comb supplies an independent
+delay for its transmitter. The dense pilot resolves the comb ambiguities,
+and a second set of captures checks each delay. A shared three-probe estimate
+and the individual-transmitter sweep remain available if the interleaved
+measurement cannot establish the delays. Per-transmitter timing starts at 24 dB
 RX gain, retries weak or unstable probes at 42 dB, and reduces gain for
 clipped captures. A failed measurement leaves TX muted.
 

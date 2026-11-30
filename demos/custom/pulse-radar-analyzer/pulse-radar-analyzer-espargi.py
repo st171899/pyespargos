@@ -2516,11 +2516,29 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                         errors.append(f"{label}: {error}")
                         return False
 
-            if measure_tx:
-                def restore_tx_roles():
-                    candidate.configure()
-                    candidate.prepare(self._build_ping_waveform(cfg), cfg["tx_gain_db"])
+            def restore_tx_roles():
+                candidate.configure()
+                candidate.prepare(self._build_ping_waveform(cfg), cfg["tx_gain_db"])
 
+            joint = (measure_tx and measure_rx and settings["tx_calibration"] == "reciprocity"
+                     and isinstance(self.pool, ReferenceOnlyRadarPool) and not candidate.mixed_boards)
+            if joint:
+                self._radar_timing = None
+                before = time.monotonic()
+                self._tx_status = "Calibrating both apertures…"
+                self.txStateChanged.emit()
+                try:
+                    candidate.calibrate_joint()
+                except (IQCalibrationError, DisconnectedLinks, CalibrationMeasurementError, ValueError, TimeoutError) as error:
+                    self.logger.info("Shared aperture calibration unavailable (%s); measuring TX and RX separately", error)
+                    restore_tx_roles()
+                else:
+                    self.logger.info("TX and RX calibrated from one reference onset in %.2f s", time.monotonic() - before)
+                    self._calibrated_tx_setup = setup
+                    tx_valid = rx_valid = True
+                    measure_tx = measure_rx = False
+
+            if measure_tx:
                 self._radar_timing = None
                 tx_valid = measure("TX phase", candidate.calibrate_tx, recover=restore_tx_roles)
                 if not tx_valid:
@@ -2529,12 +2547,12 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 if candidate.mixed_boards:
                     rx_valid = tx_valid
                     measure_rx = group != "tx" and not rx_valid
-            elif tx_valid:
+            elif tx_valid and not joint:
                 self.logger.info("Reusing TX phase calibration")
             if measure_rx:
                 self._radar_timing = None
                 rx_valid = measure("RX phase", candidate.calibrate_rx)
-            elif rx_valid:
+            elif rx_valid and not joint:
                 self.logger.info("Reusing RX phase calibration")
             if group is None and rx_valid and tx_valid:
                 path = settings["timing_path"]
