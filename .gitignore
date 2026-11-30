@@ -31,3 +31,14 @@ addons/*
 /.cache/
 /measurements/
 /.claude/settings.local.json
+
+# Local test suites and test runs
+test/
+tests/
+__tests__/
+testing/
+testdata/
+test-*/
+test_*/
+*-tests/
+*_tests/
