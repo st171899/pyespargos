@@ -1,9 +1,12 @@
 """Hardware setup for the ESPARGOS pulse radar, using the IQ TX demo API."""
 
 import math
-import numpy as np
 import threading
+import time
 from contextlib import contextmanager
+
+import numpy as np
+
 from demos.custom.common.radar_trigger import set_iq_config
 
 from espargos import Antenna
@@ -43,6 +46,29 @@ def calibration_receive_filters(pool):
 def air_path_delays(transmitters, receivers):
     """Establish range zero from direct coupling, neglecting propagation time."""
     return {(tx, rx): 0.0 for tx in transmitters for rx in receivers}
+
+
+def prepare_silent_replay(board, antennas, timeout, *, wait=_wait):
+    """Wait for every replay engine to release TX before resizing its buffer."""
+    antennas = list(antennas)
+    recipe = dict(type="cw", frequency_hz=0, samples=1024, amplitude=0, antennas=antennas)
+    deadline = time.monotonic() + timeout
+
+    def idle(state):
+        return all(sensor.get("available", True) and sensor["applied_mode"] == "iq_rx" and not sensor["enabled"]
+                   for sensor in (state["sensors"][a] for a in antennas))
+
+    wait(board, idle, max(0, deadline - time.monotonic()))
+    try:
+        _waveform(board, recipe, max(0, deadline - time.monotonic()), wait=wait)
+    except EspargosHTTPStatusError as error:
+        if error.status != 409 or "prepare the user waveform in IQ RX" not in (error.body or "") or time.monotonic() >= deadline:
+            raise
+        # A fresh ADC chunk can arrive before the controller receives the
+        # corresponding TX status report. Retry only this replay-state conflict.
+        time.sleep(.1)
+        wait(board, idle, max(0, deadline - time.monotonic()))
+        _waveform(board, recipe, max(0, deadline - time.monotonic()), wait=wait)
 
 
 def aperture_range_zero(pool, transmitters, receivers, **kwargs):
@@ -108,7 +134,7 @@ def reset_radar_boards(pool, timeout=10):
             generation = board.iq.get_config()["config_generation"]
             if not ready.wait(timeout):
                 raise TimeoutError(f"{board.host}: sensors {sorted(set(range(8)) - seen)} did not become ready for shutdown replay reset")
-            _waveform(board, dict(type="cw", frequency_hz=0, samples=1024, amplitude=0, antennas=list(range(8))), timeout)
+            prepare_silent_replay(board, range(8), timeout)
         except Exception as error:
             error.add_note(f"{board.host}: shutdown replay reset failed")
             errors.append(error)
@@ -438,7 +464,7 @@ class RadarTransmitter:
                 if not ready.wait(timeout):
                     missing = sorted(set(antennas) - seen)
                     raise TimeoutError(f"{board.host}: RX helpers {missing} did not supply current-generation " f"interval chunks (generation {generation})")
-                _waveform(board, dict(type="cw", frequency_hz=0, samples=1024, amplitude=0, antennas=list(antennas)), timeout, wait=self.session.capture.wait)
+                prepare_silent_replay(board, antennas, timeout, wait=self.session.capture.wait)
             finally:
                 try:
                     board.iq.unsubscribe(subscription)

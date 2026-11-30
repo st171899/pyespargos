@@ -370,7 +370,9 @@ class ESPARGOSIQApplication(ESPARGOSApplication):
             # Hand the array back to WiFi/CSI mode on exit (the firmware
             # force-disables a running reference tone on that transition).
             try:
-                self.pool.configure(mode="wifi")
+                from demos.wifi.common.application import ESPARGOSWiFiApplication
+
+                ESPARGOSWiFiApplication.request_mode(self.pool)
             except Exception as error:
                 self.logger.warning("Could not restore WiFi mode: %s", error)
         super().onAboutToQuit()
