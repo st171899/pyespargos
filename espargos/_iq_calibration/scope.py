@@ -3,6 +3,7 @@
 import numpy as np
 
 from ..calibration import Antenna
+from .reference import _map
 
 
 class CalibrationScope:
@@ -28,7 +29,7 @@ class CalibrationScope:
         config = dict(config)
         settings = {k: config.pop(k) for k in ("rf_freq_hz", "gain_mode", "rx_gain") if k in config}
         mode = config.pop("mode", None)
-        for bi in self.active:
+        def apply(bi):
             payload = dict(config)
             if settings:
                 payload["receivers"] = [dict(antid=a, **settings) for a in self.ids[bi]]
@@ -36,6 +37,8 @@ class CalibrationScope:
                 modes = self.boards[bi].iq.get_config()["modes"]
                 payload["modes"] = self.modes(bi, modes)
             self.boards[bi].iq.set_config(payload)
+
+        _map(apply, self.active)
 
     def has_grid(self, configs):
         """Whether every selected receiver still has a boot-matched grid anchor."""

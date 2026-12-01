@@ -220,9 +220,12 @@ class AntennaSelection:
             raise ValueError("Unknown TX calibration method or signal path")
         if tx_method == "monitor" and path != "reference":
             raise ValueError("Monitor calibration requires the reference path")
+        from ._iq_calibration.reference import _map
+
         with owner._lock:
             owner.open()
-            configs = [b.iq.get_config() if b.api_version[0] >= 4 else {"modes": ["wifi"] * 8} for b in owner.boards]
+            configs = _map(lambda board: board.iq.get_config() if board.api_version[0] >= 4 else {"modes": ["wifi"] * 8},
+                           owner.boards)
             owner._refresh_receivers(configs)
             selected = set(self.antennas)
             roles = {Antenna(b.host, a): c["modes"][a] for b, c in zip(owner.boards, configs) for a in range(8)}
@@ -233,7 +236,7 @@ class AntennaSelection:
             iq_selected = {a for a in selected if roles[a] != "wifi"}
             wifi_selected = selected - iq_selected
             # Validate every role before either IQ or WiFi acquisition starts.
-            tx_states = [_rpc(b, "iq/tx") for b in owner.boards] if iq_selected else []
+            tx_states = _map(lambda board: _rpc(board, "iq/tx"), owner.boards) if iq_selected else []
             keys = []
             iq_rates = set()
             for bi, (board, config) in enumerate(zip(owner.boards, configs)):

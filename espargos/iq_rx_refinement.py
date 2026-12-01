@@ -3,8 +3,9 @@
 import numpy as np
 
 from ._iq_calibration import reference as iq_reference
+from ._iq_calibration.capture import _Captures, _grid_origin
 from .iq_tx_control import _rpc
-from .iq_packet import DECIM_TO_FS
+from .iq_packet import DECIM_TO_FS, IQ_SYNC_INFO_FIRE_TIME_VALID, IQ_SYNC_INFO_GRID_SYNCED
 from .sensor_calibration import SensorCalibration, compute_reference_path_delays, ClockReferenceScope
 
 
@@ -92,7 +93,27 @@ def calibrate_receivers(pool, center, timeout=10.0, rx_gain=None, cable_lengths=
         iq_reference._map(lambda pair: restore(pair, trigger=False), enumerate(boards))
         pool.master_board.iq.set_reference()
         pool.clear_chunks()
-        epoch, grid = iq_reference.collect_origins(pool, mask=mask, timeout=timeout)
+        positions = {}
+        for bi, board in enumerate(boards):
+            for antid in scope.ids[bi]:
+                position = (bi, *board.revision.antenna_id_to_row_col(antid))
+                if mask[position]:
+                    positions[8 * bi + antid] = position
+        configurations = iq_reference._map(lambda board: board.iq.get_config()["config_generation"], boards)
+        generations = {sensor: configurations[sensor // 8] for sensor in positions}
+        capture = _Captures(boards)
+        try:
+            frames = capture.collect(list(positions), 256, 1, timeout, generations)
+        finally:
+            capture.close()
+        epoch = np.zeros(shape, dtype=np.uint64)
+        grid = np.zeros(shape, dtype=np.int64)
+        required = IQ_SYNC_INFO_GRID_SYNCED | IQ_SYNC_INFO_FIRE_TIME_VALID
+        for sensor, position in positions.items():
+            packet = frames[sensor][0][0]
+            if packet.sync_info & required != required:
+                raise RuntimeError(f"{boards[sensor // 8].host}/{sensor % 8}: final RX sample origin is not synchronized")
+            epoch[position], grid[position] = packet.fire_time_ns, _grid_origin(packet)
 
         def restore_trigger(pair):
             bi, board = pair

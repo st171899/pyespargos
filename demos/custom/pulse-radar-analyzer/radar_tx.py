@@ -27,7 +27,7 @@ def calibration_receive_filters(pool):
     active RX filters and restore dormant settings even on failure. TX RF
     filters and the reference-master selection are never changed.
     """
-    configs = [board.iq.get_config() for board in pool.boards]
+    configs = _map(lambda board: board.iq.get_config(), pool.boards)
     bandwidths = {c["filter_bw_mhz"] for c in configs if "iq_rx" in c["modes"]}
     if len(bandwidths) != 1:
         raise ValueError("Radar calibration requires matching RX filters across receiving boards")
@@ -166,39 +166,45 @@ def calibrate_radar_timing(pool, transmitters, path, logger):
     """Use independent agreeing probes to find range zero, with a per-TX fallback."""
     kwargs = {"path": path}
     transmitters = set(transmitters)
-    separated_air_path = False
     if path != "reference":
         receivers = set(pool.antennas) - transmitters
         kwargs["reference_delays_s"] = air_path_delays(transmitters, receivers)
-        # Boards in different apertures can see different direct paths. Their
-        # unknown propagation offsets make a common range-zero vote unreliable.
-        separated_air_path = (isinstance(getattr(pool, "reference_controller_host", None), str)
-                              and not ({a.host for a in transmitters} & {a.host for a in receivers}))
-        if separated_air_path and len(transmitters) > 3:
+        representative = False
+        if len(transmitters) > 3:
+            started = time.monotonic()
             try:
                 result = pool.calibrate_tx_rx_delay(**kwargs, method="interleaved", rx_gain=24)
             except TxRxDelayMeasurementError as error:
-                logger.info("Interleaved range zero unavailable (%s); trying independent timing probes", error)
+                logger.info("Interleaved range zero unavailable after %.2f s [%s]: %s",
+                            time.monotonic() - started, error.reason, error)
+                # The representative-antenna check also needs short replay
+                # buffers. Skip it when replay settings ruled out interleaving.
+                representative = (error.reason != "unsupported"
+                                  and not ({a.host for a in transmitters} & {a.host for a in receivers}))
             else:
                 logger.info("Range zero verified with interleaved pilots on all %d transmitters", len(transmitters))
                 return result
+        if representative:
+            started = time.monotonic()
             try:
                 result = aperture_range_zero(pool, transmitters, receivers, **kwargs)
             except TxRxDelayMeasurementError as error:
-                logger.info("Aperture range-zero probes did not agree (%s); measuring each transmitter", error)
+                logger.info("Aperture range-zero probes failed after %.2f s [%s]: %s",
+                            time.monotonic() - started, error.reason, error)
             else:
                 logger.info("Range zero verified across the transmit apertures")
                 return result
-    if len(transmitters) > 3 and not separated_air_path:
-        # Bound work before the fallback when the paths have no common peak.
+    elif len(transmitters) > 3:
+        started = time.monotonic()
         try:
             return pool.calibrate_tx_rx_delay(
-                **kwargs, method="group", rx_gain=24 if path == "reference" else 42, max_probes=8,
+                **kwargs, method="group", rx_gain=24, max_probes=8,
             )
         except TxRxDelayMeasurementError as error:
             if error.reason != "group_disagreement":
                 raise
-            logger.info("Group range zero could not be established (%s); measuring each transmitter", error)
+            logger.info("Group range zero did not agree after %.2f s: %s", time.monotonic() - started, error)
+    logger.info("Measuring range zero individually for %d transmitters", len(transmitters))
     gain, attempted = 24, set()
     while gain not in attempted:
         attempted.add(gain)
@@ -538,9 +544,11 @@ class RadarTransmitter:
 
     def calibrate_joint(self):
         """Measure both apertures from one shared reference onset."""
-        with self.pool._lock, calibration_receive_filters(self.pool):
+        with self.pool._lock:
             self.pool.calibrations = self.pool.calibrations.without(self.pool.antennas)
-            self.pool.calibrate(tx_method="reciprocity", path=self.args.calibration_path, per_board=False)
+            self.prepare_calibration_helpers()
+            with calibration_receive_filters(self.pool):
+                self.pool.calibrate(tx_method="reciprocity", path=self.args.calibration_path, per_board=False)
 
     def calibrate_tx(self):
         """Measure the transmit aperture, retaining the independent RX model."""

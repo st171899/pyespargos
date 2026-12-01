@@ -2477,6 +2477,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             self.radar_tx = candidate
             candidate.configure()
             self.pool.iq.validate_reference_roles()
+            self.logger.info("Radar roles and reference ready in %.2f s", time.monotonic() - started)
             stage = "checking calibration coverage"
             tx_valid = bool(candidate.antennas and setup == self._calibrated_tx_setup and candidate.calibration_valid())
             capture_valid = getattr(getattr(self, "iqcontrol", None), "capture_valid", None)
@@ -2485,7 +2486,9 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             measure_rx = group != "tx" and (group == "rx" or not rx_valid)
             if candidate.antennas and (resume or measure_tx):
                 stage = "preparing the TX waveform"
+                before = time.monotonic()
                 reference = candidate.prepare(self._build_ping_waveform(cfg), cfg["tx_gain_db"])
+                self.logger.info("Radar TX waveform ready in %.2f s", time.monotonic() - before)
                 tx_valid = tx_valid and candidate.calibration_valid()
                 measure_tx = measure_tx or (group is None and not tx_valid)
 
@@ -2510,7 +2513,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                         transient = (isinstance(error, (IQCalibrationError, DisconnectedLinks, CalibrationMeasurementError))
                                      or str(error) == "A transmitter restarted during calibration")
                         if attempt == 0 and transient:
-                            self.logger.info("%s retry: %s", label, error)
+                            self.logger.info("%s retry after %.2f s: %s", label, time.monotonic() - before, error)
                             continue
                         self.logger.exception("%s calibration failed", label)
                         errors.append(f"{label}: {error}")
@@ -2524,13 +2527,15 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                      and isinstance(self.pool, ReferenceOnlyRadarPool) and not candidate.mixed_boards)
             if joint:
                 self._radar_timing = None
+                stage = "calibrating both apertures"
                 before = time.monotonic()
                 self._tx_status = "Calibrating both apertures…"
                 self.txStateChanged.emit()
                 try:
                     candidate.calibrate_joint()
                 except (IQCalibrationError, DisconnectedLinks, CalibrationMeasurementError, ValueError, TimeoutError) as error:
-                    self.logger.info("Shared aperture calibration unavailable (%s); measuring TX and RX separately", error)
+                    self.logger.info("Shared aperture calibration unavailable after %.2f s; measuring TX and RX separately: %s",
+                                     time.monotonic() - before, error)
                     restore_tx_roles()
                 else:
                     self.logger.info("TX and RX calibrated from one reference onset in %.2f s", time.monotonic() - before)

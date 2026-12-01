@@ -308,8 +308,10 @@ The center frequency remains within 2310–2640 MHz for broadband calibration.
 Calibration defaults to reciprocity through the selected TX antenna. Monitor
 calibration uses the wired reference path. The TX aperture uses temporary
 reciprocal pilots. The RX aperture fits its phase and delay from fifth’s
-broadband reference in a reference-only setup. Each fit is validated against
-independent captures. When TX and RX share a board, initial synchronization
+broadband reference in a reference-only setup. Over-the-air pilot rounds
+take fresh captures in place when a receive board's phase moves between
+capture sets. The reciprocal fit is still checked against independent
+captures. When TX and RX share a board, initial synchronization
 uses a shared board grid and may require a coordinated TX/RX measurement.
 
 All TX settings are available in the tab. The earlier TX command-line options
@@ -391,14 +393,19 @@ setup with separate apertures, a cold reciprocity calibration synchronizes
 and fits both apertures from one reference onset. Reciprocity then uses
 alternating transmit/receive rounds because the sensors are half duplex.
 
-For range zero on separate apertures, the analyzer first measures a dense
+For over-the-air range zero with more than three TX channels, including
+boards that share TX and RX roles, the analyzer first measures a dense
 OFDM pilot to locate the absolute peak within the replay period. The TX
 boards then take turns sending up to eight interleaved combs. Every RX
 board captures each round simultaneously. Each comb supplies an independent
 delay for its transmitter. The dense pilot resolves the comb ambiguities,
-and a second set of captures checks each delay. A shared three-probe estimate
-and the individual-transmitter sweep remain available if the interleaved
-measurement cannot establish the delays. Per-transmitter timing starts at 24 dB
+and a second set of captures checks each delay. A failed comb is measured
+again with a dense pilot from that transmitter only. If timing still
+fails, eligible separate apertures can try a shared estimate from
+representative antennas before the individual-transmitter sweep. The log
+records the time spent before a fallback and identifies missing or clipped
+captures, unstable comb estimates, or unsupported replay settings.
+Per-transmitter timing starts at 24 dB
 RX gain, retries weak or unstable probes at 42 dB, and reduces gain for
 clipped captures. A failed measurement leaves TX muted.
 

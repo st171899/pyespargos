@@ -132,6 +132,9 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
         if any(a.host == b.host for a in rx) and configs[bi]["adc_decimation"] != 1 and any(mode == "iq_rx" and Antenna(b.host, a) not in rx for a, mode in enumerate(configs[bi]["modes"])):
             raise ValueError("Full-rate timing probes require all active receivers on each affected board")
     ids = [8 * board_index[a.host] + a.antid for a in rx]
+    lanes_by_host = {}
+    for antenna, sensor in zip(rx, ids):
+        lanes_by_host.setdefault(antenna.host, set()).add(sensor)
     paths = compute_reference_path_delays(boards, owner._geometry.cables, owner._geometry.velocity_factors) if reference_delays_s is None else None
 
     def propagation(transmitter, receiver):
@@ -211,12 +214,23 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
 
         board_generations = dict(item for item in _map(configure, enumerate(boards)) if item is not None)
         generations = {i: board_generations[i // 8] for i in ids}
+
+        def set_probe_tx(board, settings):
+            _rpc(board, "iq/tx", settings)
+            # Muting and unmuting advance the board-wide IQ configuration
+            # generation, including on sensors that stay in RX.
+            bi = board_index[board.host]
+            if bi in board_generations:
+                generation = board.iq.get_config()["config_generation"]
+                generations.update((i, generation) for i in ids if i // 8 == bi)
+
         rounds = [([a], True) for a in probe_tx]
         if interleaved:
             rounds = [([probe_tx[0]], True)]
             rounds.extend((sorted(a for a in probe_tx if a.host == b.host), False)
                           for b in boards if any(a.host == b.host for a in probe_tx))
         anchor = None
+        pilot_models = {}
         for participants, dense in rounds:
             transmitter = participants[0]
             bi = board_index[transmitter.host]
@@ -227,7 +241,7 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
             _waveform(b, {"type": "calibration", "samples": length, "amplitude": 0.25 if dense else 0.125,
                           "pilot_mask": 255 if dense else 0, "pilot_samples": periods[transmitter][0],
                           "antennas": sorted(antenna_ids)}, timeout, wait=capture.wait)
-            _rpc(b, "iq/tx", {"muted": False, "transmitters": [{"antid": a, "amplitude": int(a in antenna_ids), "output": path, "rf_gain": {"a": 0, "b": 0}} for a in range(8)]})
+            set_probe_tx(b, {"muted": False, "transmitters": [{"antid": a, "amplitude": int(a in antenna_ids), "output": path, "rf_gain": {"a": 0, "b": 0}} for a in range(8)]})
             capture.wait(b, lambda s: all(abs(s["sensors"][a]["applied_amplitude"] - 1) < 1e-6 for a in antenna_ids), timeout)
             # Discard buffered captures from before the pilot started.
             # The short pilot repeats without changing the replay buffer length.
@@ -238,6 +252,7 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
             frames = capture.collect(list(settled), capture_period, 12 if interleaved else 16, capture_timeout, generations, allow_missing=group or interleaved)
             frequencies = np.fft.fftfreq(capture_period, 1 / 80e6)
             observed = {}
+            clipped = set()
             for receiver, i in zip(rx, ids):
                 if i not in frames:
                     continue
@@ -253,14 +268,26 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
                 z = np.asarray([np.concatenate([p.decode_iq() for p in frame]) for frame in chunks])
                 if max(abs(z.real).max(), abs(z.imag).max()) >= 500:
                     if group or interleaved:
+                        clipped.add(i)
                         continue
                     raise TxRxDelayMeasurementError("Timing calibration clips the receiver", reason="clipped")
                 observed[receiver] = np.fft.fft(z, axis=-1) * correction.response(correction.state.frequency_hz + frequencies) * np.exp(-2j * np.pi * frequencies * shift_s)
-            _rpc(b, "iq/tx", {"muted": True})
-            if interleaved and any(sum(a.host == host for a in observed) < min(2, sum(a.host == host for a in rx)) for host in {a.host for a in rx}):
-                raise TxRxDelayMeasurementError("Interleaved timing needs clean captures from every receive board", reason="weak")
+            set_probe_tx(b, {"muted": True})
+            if interleaved:
+                clean_ids = set(frames) - clipped
+                for host, lanes in sorted(lanes_by_host.items()):
+                    clean = len(lanes & clean_ids)
+                    if clean < min(2, len(lanes)):
+                        raise TxRxDelayMeasurementError(
+                            f"{transmitter.host} pilot: RX {host} had {clean}/{len(lanes)} complete, unclipped captures "
+                            f"({len(lanes - frames.keys())} incomplete, {len(lanes & clipped)} clipped)",
+                            reason="clipped" if lanes & clipped else "weak",
+                        )
             ambiguity = rx_period / 80e6
-            recipes = pilots(period, peak=128 if dense else 64, mask=255 if dense else None)
+            key = (period, dense)
+            if key not in pilot_models:
+                pilot_models[key] = pilots(period, peak=128 if dense else 64, mask=255 if dense else None)
+            recipes = pilot_models[key]
             for slot, a in enumerate(participants):
                 bins, spectrum, _ = recipes[slot]
                 indices = (bins * (capture_period // rx_period)) % capture_period
@@ -272,8 +299,22 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
                         2j * np.pi * frequencies[indices] * (delays[a, receiver] - correction_s))
                     responses.append(h)
                 if interleaved:
-                    delay = _probe_delay(responses, 80e6, ambiguity, over_air=path != "reference", near=anchor)
-                    if dense:
+                    try:
+                        delay = _probe_delay(responses, 80e6, ambiguity, over_air=path != "reference",
+                                             near=None if dense else anchor)
+                    except TxRxDelayMeasurementError as error:
+                        if not dense:
+                            logging.getLogger("pyespargos.iq_receiver").info(
+                                "Range-zero comb %d on %s/%d failed [%s]; retrying this transmitter with a dense pilot: %s",
+                                slot, a.host, a.antid, error.reason, error,
+                            )
+                            rounds.append(([a], True))
+                            continue
+                        label = "dense anchor" if anchor is None else "dense retry"
+                        raise TxRxDelayMeasurementError(
+                            f"{a.host}/{a.antid} {label} with {len(responses)} RX channels: {error}", reason=error.reason,
+                        ) from error
+                    if anchor is None:
                         anchor = delay
                     else:
                         measured[a] = (delay - corrections[a, "tx"].delay_s) % ambiguity

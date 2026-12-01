@@ -4,6 +4,7 @@ __all__ = ["IQTransmitter"]
 
 import concurrent.futures
 from contextlib import contextmanager
+import logging
 import secrets
 import struct
 import zlib
@@ -258,13 +259,20 @@ class IQTransmitter:
                     part = words[offset : offset + 1000]
                     header = struct.pack("<IBBBB7I", 0x31585449, 3, 7, sum(1 << a for a in antennas), slot, generation, offset, samples, crc, len(part), 0xFFFFFFFF, 0xFFFFFFFF)
                     board._resources.upload(header.ljust(68, b"\0") + part.tobytes())
-                self._wait_generation(board, generation, antennas)
+                # Short stored waveforms normally acknowledge well within a
+                # second. Retry a missed acknowledgement early without
+                # shortening the recovery window or the large upload path.
+                if not attempt and samples <= 1024:
+                    self._wait_generation(board, generation, antennas, timeout=2)
+                else:
+                    self._wait_generation(board, generation, antennas)
                 break
             except (ConnectionError, TimeoutError, _SensorTXError) as error:
                 # Restart an interrupted transfer once. A missing UART chunk
                 # reports INVALID_STATE; live replay uses its own copy.
                 if attempt or isinstance(error, _SensorTXError) and error.code != 0x103:
                     raise
+                logging.getLogger(__name__).info("Retrying %d-sample upload on %s: %s", samples, board.host, error)
         self.uploaded.update(signatures)
         return crc
 

@@ -15,6 +15,7 @@ The boards must share their sample clock and REF source.
 """
 
 import copy
+import time
 from .reference import _map
 from . import tx_settings
 from .reciprocity_fit import DisconnectedLinks, additional_reference, fit_links, validate_links
@@ -25,6 +26,9 @@ import numpy as np
 
 
 from .capture import _Captures, _grid_origin
+
+_OTA_PHASE_SHIFT_DEG = 3.0
+_OTA_CAPTURE_ATTEMPTS = 4
 
 
 def _restore_pilots(board, board_index, pilots, saved_tx, timeout, wait):
@@ -43,6 +47,31 @@ def _restore_pilots(board, board_index, pilots, saved_tx, timeout, wait):
         _waveform(board, {"type": "restore", "samples": samples, "antennas": antennas}, timeout, wait=wait)
 
 
+def _round_phase_shift_deg(first, second, valid):
+    """Measure common phase movement over the overlapping pilot tones."""
+    cross = np.sum(second[valid] * np.conj(first[valid]))
+    return float(abs(np.angle(cross, deg=True)))
+
+
+def _pilot_spectra(frames, period, repeats, bins, reference_ns, phase, frequencies):
+    """Split pilot spectra into independent fit and validation measurements."""
+    starts = [frame[0] for frame in frames]
+    samples = np.stack([np.concatenate([packet.decode_iq() for packet in frame]) for frame in frames])
+    clean = np.maximum(abs(samples.real).max(axis=-1), abs(samples.imag).max(axis=-1)) < 500
+    clean &= [all(packet.fire_time_ns == start.fire_time_ns for packet in frame) for start, frame in zip(starts, frames)]
+    delta_ns = np.array([start.fire_time_ns - reference_ns + (start.chunk_counter % (period // 256)) * 3200 for start in starts])
+    delta = (delta_ns + period * 6.25) % (period * 12.5) - period * 6.25
+    spectra = np.fft.fft(samples, axis=-1)[:, bins % period] / period
+    spectra = spectra * np.exp(-1j * (phase + 2 * np.pi * frequencies * delta[:, None] * 1e-9))
+    for window in (slice(repeats), slice(repeats, None)):
+        if not clean[window].all():
+            yield None
+            continue
+        half = spectra[window]
+        mean = half.mean(axis=0)
+        yield mean, abs(mean) ** 2 > 0.9 * np.mean(abs(half) ** 2, axis=0)
+
+
 def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=None, timeout=10.0, pilot_output="reference", scope=None):
     """Calibrate the currently selected transmitters and restore RX/TX operation.
 
@@ -58,6 +87,7 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
     Pilots use REF by default. Select ``antenna_l`` or ``antenna_r`` explicitly
     for over-the-air calibration. Both directions use the selected RF path.
     """
+    started = time.monotonic()
     routes = {"reference": 1, "antenna_r": 2, "antenna_l": 3}
     if pilot_output not in routes:
         raise ValueError(f"pilot_output must be one of {tuple(routes)}")
@@ -123,6 +153,13 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
         _map(prepare, scope.active)
         if rx_gain is None:
             rx_gain = 42 if pilot_output != "reference" or pool.master_board.wifi_rx.get_config()["calib-source"] else 30
+        # Short OTA rounds limit phase movement without changing how many
+        # independent samples are used for the fit and the held-out check.
+        interval_chunks = 8192
+        if len(participants) <= 24:
+            interval_chunks = 4096
+            if pilot_output != "reference" and len(scope.pairs) <= 48:
+                interval_chunks = 2048
         scope.apply_rx(
             {
                 "mode": "iq",
@@ -131,7 +168,7 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
                 "gain_mode": "manual",
                 "rx_gain": rx_gain,
                 "rf_switch": routes[pilot_output],
-                "trigger": {"mode": "interval", "interval_chunks": 8192, "burst_chunks": 4},
+                "trigger": {"mode": "interval", "interval_chunks": interval_chunks, "burst_chunks": 4},
             }
         )
         rx_cal = pool._sync(
@@ -143,7 +180,15 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
             scope=scope,
             publish=False,
         )
+        synchronized = time.monotonic()
         pool._calibrating = True
+        # Keep the established RX grid but avoid streaming full-rate bursts
+        # from boards that never send or receive a reciprocal pilot.
+        pilot_boards = {bi for bi, _ in participants}
+        quiet_boards = [bi for bi in scope.active if bi not in pilot_boards and len(scope.ids[bi]) == 8]
+        _map(lambda bi: boards[bi].iq.set_config({
+            "trigger": {"mode": "interval", "interval_chunks": 65536, "burst_chunks": 1},
+        }), quiet_boards)
         rx_origins = pool._calibration_grid_origin.copy()
         pool._calibration = None
         reference = np.array([rx_origins[p] for p in positions], dtype=np.int64)
@@ -216,36 +261,46 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
             origins = [state["sensors"][a].get("origin_ns", 0) for a in ants]
             earliest = {target_ids[rx]: max(int(reference[rx]) + origin - int(reference[tx]) for tx, origin in zip(group, origins)) + period * 12.5 for rx in receiving}
             repeats = 8
-            frames = capture.collect(list(earliest), period, 2 * repeats, timeout, not_before=earliest)
-            # Disjoint captures fit and validate the same fixed corrections.
-            # Keep rejected captures in their original split to avoid overlap.
-            for rx in receiving:
-                spectra = [[], []]
-                for frame_index, frame in enumerate(frames[target_ids[rx]]):
-                    z = np.concatenate([p.decode_iq() for p in frame])
-                    if max(abs(z.real).max(), abs(z.imag).max()) >= 500:
-                        continue
-                    p = frame[0]
-                    if any(q.fire_time_ns != p.fire_time_ns for q in frame):
-                        continue
-                    delta_ns = p.fire_time_ns - int(reference[rx]) + (p.chunk_counter % (period // 256)) * 3200
-                    delta = ((delta_ns + period * 6.25) % (period * 12.5) - period * 6.25) * 1e-9
-                    rx_phase = phases[rx] + 2 * np.pi * frequencies * (-timing[rx] + delta) + 2 * np.pi * (center + frequencies) * paths[rx]
-                    spectra[frame_index >= repeats].append(np.fft.fft(z)[bins % period] / period * np.exp(-1j * rx_phase))
-                for samples, output, accepted in zip(spectra, (response, validation), (valid, validation_valid)):
-                    # A later dense pilot replaces earlier sparse observations.
-                    for tx in group:
-                        accepted[:, rx, tx] = False
-                    if len(samples) < repeats:
-                        continue
-                    samples = np.array(samples)
-                    mean = samples.mean(axis=0)
-                    coherent = abs(mean) ** 2 > 0.9 * np.mean(abs(samples) ** 2, axis=0)
-                    for slot, (tx, origin) in enumerate(zip(group, origins)):
-                        selected = np.ones(len(bins), bool) if dense else owners == slot
-                        latency = ((origin - int(reference[tx]) + period * 6.25) % (period * 12.5) - period * 6.25) * 1e-9
-                        output[:, rx, tx] = mean * np.exp(2j * np.pi * frequencies * latency)
-                        accepted[:, rx, tx] = selected & coherent
+            omega = 2 * np.pi * frequencies
+            latency_ns = np.asarray(origins, np.int64) - reference[group]
+            latency = ((latency_ns + period * 6.25) % (period * 12.5) - period * 6.25) * 1e-9
+            tx_rotation = np.exp(1j * omega[:, None] * latency)
+            selected = np.ones((len(bins), len(group)), bool) if dense else owners[:, None] == np.arange(len(group))
+            receiving_boards = {
+                k: [i for i in receiving if participants[i][0] == k] for k in {participants[i][0] for i in receiving}
+            }
+            receiver_slices = {
+                boards[k].host: np.ix_(np.arange(len(bins)), lanes, group) for k, lanes in receiving_boards.items()
+            }
+            attempts = _OTA_CAPTURE_ATTEMPTS if pilot_output != "reference" else 1
+            for attempt in range(attempts):
+                frames = capture.collect(list(earliest), period, 2 * repeats, timeout, not_before=earliest)
+                # Disjoint captures fit and validate the same fixed corrections.
+                for rx in receiving:
+                    phase = phases[rx] - omega * timing[rx] + 2 * np.pi * (center + frequencies) * paths[rx]
+                    spectra = _pilot_spectra(frames[target_ids[rx]], period, repeats, bins, int(reference[rx]), phase, frequencies)
+                    for measurement, output, accepted in zip(spectra, (response, validation), (valid, validation_valid)):
+                        # A later dense pilot replaces earlier sparse observations.
+                        accepted[:, rx, group] = False
+                        if measurement is None:
+                            continue
+                        mean, coherent = measurement
+                        output[:, rx, group] = mean[:, None] * tx_rotation
+                        accepted[:, rx, group] = coherent[:, None] & selected
+                if attempt + 1 == attempts:
+                    break
+                shifts = {host: _round_phase_shift_deg(response[ix], validation[ix], valid[ix] & validation_valid[ix])
+                          for host, ix in receiver_slices.items()}
+                worst = max(shifts.values(), default=0)
+                if worst <= _OTA_PHASE_SHIFT_DEG:
+                    break
+                pool._logger.info(
+                    "TX pilot %s/%s shifted %.1f° between capture sets at %s; collecting fresh samples in the same round",
+                    board.host, ants, worst, max(shifts, key=shifts.get),
+                )
+                for sensor, batches in frames.items():
+                    last = batches[-1][-1]
+                    earliest[sensor] = last.fire_time_ns + round((last.chunk_counter + 1) * 256e9 / last.sample_rate_hz)
             check = capture.wait(board, lambda s: True, timeout)
             if [s["boot_id"] for s in check["sensors"]] != boot_ids[bi] or any(check["sensors"][a]["origin_ns"] != origin for a, origin in zip(ants, origins)):
                 raise RuntimeError("A transmitter restarted during calibration")
@@ -282,6 +337,7 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
         quality["additional_references"] = extra_references
         if any(q["phase_residual_deg"] > 5 or q["delay_residual_samples"] > 0.3 for q in (quality, checked)):
             raise CalibrationMeasurementError(f"Reciprocal calibration did not validate: {quality}")
+        validated = time.monotonic()
 
         def restore(pair):
             bi, b = pair
@@ -378,7 +434,8 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
         errors = []
         if not success:
             pool._calibration = None
-            for bi in scope.active:
+
+            def restore_failed(bi):
                 b = boards[bi]
                 try:
                     _rpc(
@@ -394,16 +451,21 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
                     b.iq.set_config({**{k: saved_rx[bi][k] for k in ("rf_switch", "adc_decimation", "trigger")}, "receivers": [saved_rx[bi]["receivers"][a] for a in scope.ids[bi]]})
                 except Exception as error:
                     errors.append(f"{b.host}: {error}")
+
+            _map(restore_failed, scope.active)
         try:
             pool.master_board.iq.set_reference()
         except Exception as error:
             errors.append(str(error))
-        for bi in scope.active:
+
+        def restore_monitor(bi):
             b, monitor = boards[bi], monitors[bi]
             try:
                 tx_settings.restore_monitor(b, monitor)
             except Exception as error:
                 errors.append(f"{b.host}: {error}")
+
+        _map(restore_monitor, scope.active)
         capture.close()
         pool._calibrating = False
         if errors:
@@ -414,3 +476,6 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
                 except Exception as error:
                     errors.append(f"{b.host}: could not mute TX ({error})")
             raise RuntimeError("Calibration settings could not be restored: " + "; ".join(errors))
+        if success:
+            pool._logger.info("TX reciprocity timing (setup and reference %.2f s, pilots and validation %.2f s, restore %.2f s)",
+                              synchronized - started, validated - synchronized, time.monotonic() - validated)

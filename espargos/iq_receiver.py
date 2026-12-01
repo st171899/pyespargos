@@ -849,11 +849,12 @@ class IQReceiver(ClusterAssembler):
         if geometry is None or not geometry.groups:
             return
         reference = getattr(self._owner, "reference_controller", None)
+        sources = iq_reference._map(lambda board: int(board.wifi_rx.get_config().get("calib-source", 0)),
+                                    [*self.boards, reference] if reference is not None else self.boards)
         if reference is not None:
-            if reference.wifi_rx.get_config().get("calib-source") != 1 or any(b.wifi_rx.get_config().get("calib-source") != 2 for b in self.boards):
+            if sources[-1] != 1 or any(source != 2 for source in sources[:-1]):
                 raise ValueError("Grouped calibration requires a separate live master and all measurement boards configured as slaves")
             return
-        sources = [int(b.wifi_rx.get_config().get("calib-source", 0)) for b in self.boards]
         masters = [i for i, source in enumerate(sources) if source == 1]
         if len(masters) != 1 or any(source not in (1, 2) for source in sources):
             raise ValueError("Grouped calibration requires one live master and all other boards configured as slaves")
@@ -996,7 +997,7 @@ class IQReceiver(ClusterAssembler):
         from ._iq_calibration.scope import CalibrationScope
 
         scope = scope or CalibrationScope(self)
-        configs = [b.iq.get_config() for b in self.boards]
+        configs = iq_reference._map(lambda board: board.iq.get_config(), self.boards)
         preserve_grid = scope.check_sync(configs)
         # Separate boards can have independently established local grids.
         # Only reuse a local grid for a single board, or a required subgroup.
@@ -1026,6 +1027,8 @@ class IQReceiver(ClusterAssembler):
             timing_center = iq_reference.BLUETOOTH_TIMING_CENTER_HZ if bluetooth else center
             self._calibration = None
             for attempt in range(attempts):
+                attempt_started = time.monotonic()
+                stage = "preparing reference"
                 try:
                     # The transport can time out while a controller services a
                     # firmware update. A new REF acquisition needs a live data
@@ -1037,6 +1040,7 @@ class IQReceiver(ClusterAssembler):
                     if attempt and (bluetooth or retry_gains):
                         gain = coarse_gain if bluetooth else retry_gains[(attempt - 1) % len(retry_gains)]
                         iq_reference.configure_timing_capture(scope, timing_center, gain)
+                    stage = "acquiring reference onset"
                     if keep_bluetooth_epoch and attempt == 0:
                         seqs = None
                     elif preserve_grid or (warm_grid and attempt == 0):
@@ -1044,7 +1048,11 @@ class IQReceiver(ClusterAssembler):
                         scope.apply_rx({"trigger": {"mode": "interval", "interval_chunks": 8192, "burst_chunks": 4}})
                         seqs = None
                     else:
-                        seqs = iq_reference.acquire_grid(self, timing_center, timeout, scope)
+                        # A dedicated source emits the onset once per attempt.
+                        # Retry missing snapshots promptly, with a full
+                        # acquisition window left for the later gain settings.
+                        onset_timeout = min(timeout, 1.2) if retry_gains and attempt < min(3, attempts - 1) else timeout
+                        seqs = iq_reference.acquire_grid(self, timing_center, onset_timeout, scope)
                     if bluetooth:
                         from ._iq_calibration.stream import measure_bluetooth
 
@@ -1052,8 +1060,11 @@ class IQReceiver(ClusterAssembler):
                         scope.apply_rx({"capture_path": "bluetooth", "rf_freq_hz": center, "trigger": trigger})
                         timing, phi, epoch, grid_origin = measure_bluetooth(self, scope, configs, center, fs, iq_ready_timeout, attempt, rx_gain)
                         break
-                    training = iq_reference.collect(self, count=32, timeout=iq_ready_timeout, seqs=seqs, mask=scope.mask)
+                    stage = "fitting reference captures"
+                    training = iq_reference.collect(self, count=32, timeout=iq_ready_timeout, seqs=seqs, mask=scope.mask,
+                                                    retry_gain=bool(retry_gains) and attempt + 1 < attempts)
                     tau, phi, quality = iq_reference.fit(training, ref, scope.mask)
+                    stage = "validating reference captures"
                     validation = iq_reference.collect(self, count=32, timeout=iq_ready_timeout, seqs=seqs, mask=scope.mask)
                     tau2, phi2, _ = iq_reference.fit(validation, ref, scope.mask)
                     if not np.array_equal(training[0].fire_time_ns[scope.mask], validation[0].fire_time_ns[scope.mask]):
@@ -1065,7 +1076,8 @@ class IQReceiver(ClusterAssembler):
                 except RuntimeError as error:
                     if attempt + 1 == attempts:
                         raise IQCalibrationError(str(error)) from error
-                    self._logger.info("Acquiring a fresh broadband grid: %s", error)
+                    self._logger.info("Reference attempt %d failed while %s after %.2f s; acquiring a fresh grid: %s",
+                                      attempt + 1, stage, time.monotonic() - attempt_started, error)
             if not bluetooth:
                 timing = tau / 80e6
                 epoch = np.where(scope.mask, training[0].fire_time_ns, 0).astype(np.uint64).tobytes()

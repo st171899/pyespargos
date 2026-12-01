@@ -169,12 +169,16 @@ def _reference_session(pool, center_hz=None, rx_gain=None, scope=None, keep_blue
     rx_gain = reference_gain(pool, rx_gain)
     from ..iq_tx_control import _rpc, _wait
 
-    muted = {bi: _rpc(pool.boards[bi], "iq/tx")["muted"] for bi in scope.active}
+    muted = dict(zip(scope.active, _map(lambda bi: _rpc(pool.boards[bi], "iq/tx")["muted"], scope.active)))
+
+    def mute_board(bi):
+        board = pool.boards[bi]
+        _rpc(board, "iq/tx", {"muted": True})
+        _wait(board, lambda state: all(not x["enabled"] or abs(x["applied_amplitude"]) < 1e-8 for x in state["sensors"]), 3)
+
     pool._calibrating = True
     try:
-        for bi in scope.active:
-            _rpc(pool.boards[bi], "iq/tx", {"muted": True})
-            _wait(pool.boards[bi], lambda state: all(not x["enabled"] or abs(x["applied_amplitude"]) < 1e-8 for x in state["sensors"]), 3)
+        _map(mute_board, scope.active)
         pool.master_board.iq.set_reference()
         if keep_bluetooth_epoch:
             # The independent pilot measurements below require synchronized
@@ -207,11 +211,14 @@ def _reference_session(pool, center_hz=None, rx_gain=None, scope=None, keep_blue
 
             _map(restore_board, [(bi, saved[bi]) for bi in scope.active])
             pool._calibrating = False
-            for bi, was_muted in muted.items():
+            def restore_mute(pair):
+                bi, was_muted = pair
                 try:
                     _rpc(pool.boards[bi], "iq/tx", {"muted": was_muted})
                 except Exception as error:
                     errors.append(error)
+
+            _map(restore_mute, muted.items())
             if errors:
                 raise RuntimeError(f"Failed to restore reference session settings: {errors}") from errors[0]
 
@@ -234,12 +241,10 @@ def acquire_grid(pool, center, timeout=3.0, scope=None):
     scope = scope or CalibrationScope(pool)
     changed = []
     try:
-        for bi in scope.active:
-            board = pool.boards[bi]
-            bandwidth = board.iq.get_config().get("filter_bw_mhz", 0)
-            if 0 < bandwidth < 40:
-                changed.append((board, bandwidth))
-                board.iq.set_config({"filter_bw_mhz": 40})
+        boards = [pool.boards[bi] for bi in scope.active]
+        bandwidths = _map(lambda board: board.iq.get_config().get("filter_bw_mhz", 0), boards)
+        changed = [(board, bandwidth) for board, bandwidth in zip(boards, bandwidths) if 0 < bandwidth < 40]
+        _map(lambda pair: pair[0].iq.set_config({"filter_bw_mhz": 40}), changed)
         try:
             return _acquire_grid(pool, center, timeout, scope)
         except _ReferenceOnsetMismatch as error:
@@ -250,11 +255,13 @@ def acquire_grid(pool, center, timeout=3.0, scope=None):
             return _acquire_grid(pool, center, timeout, scope, threshold=2 * REFERENCE_THRESHOLD)
     finally:
         errors = []
-        for board, bandwidth in changed:
+        def restore_filter(pair):
+            board, bandwidth = pair
             try:
                 board.iq.set_config({"filter_bw_mhz": bandwidth})
             except Exception as error:
                 errors.append(error)
+        _map(restore_filter, changed)
         if errors:
             raise RuntimeError(f"Failed to restore analog filters after synchronization: {errors}")
 
@@ -356,28 +363,30 @@ def _acquire_grid(pool, center, timeout=3.0, scope=None, *, threshold=REFERENCE_
                 board.unsubscribe_sensor_messages(handle)
 
 
-def collect(pool, count=16, timeout=3.0, seqs=None, mask=None):
+def collect(pool, count=16, timeout=3.0, seqs=None, mask=None, *, retry_gain=False):
     """Wait on useful data, not a fixed dwell or diagnostic polling loop."""
     mask = np.ones(pool.shape, bool) if mask is None else mask
     clusters = []
     rejected = dict(configuration=0, weak=0, clipped=0, sync=0)
     event = threading.Event()
+    consecutive_level_rejections = 0
     generations = np.array(_map(lambda b: b.iq.get_config()["config_generation"], pool.boards))[:, None, None]
 
+    def reject_level(reason):
+        nonlocal consecutive_level_rejections
+        rejected[reason] += 1
+        # A running stream with only unusable levels is different from a
+        # slow or missing stream. Try the next gain after a sustained stall.
+        consecutive_level_rejections += 1
+        if retry_gain and consecutive_level_rejections >= max(32 if clusters else 0, 4 * count):
+            event.set()
+
     def cb(c):
+        nonlocal consecutive_level_rejections
         if event.is_set():
             return
         if not np.all((c.config_generation == generations)[mask]):
             rejected["configuration"] += 1
-            return
-        # Discard quiet/startup data already in transport when TX became ready.
-        ac = c.iq[mask] - np.mean(c.iq[mask], axis=-1, keepdims=True)
-        if np.min(np.mean(np.abs(ac) ** 2, axis=-1)) < 100:
-            rejected["weak"] += 1
-            return
-        # Phase correction rotates I/Q, so only raw components reveal ADC clipping.
-        if np.max(c.adc_peak[mask]) >= 510:
-            rejected["clipped"] += 1
             return
         if not np.all(c.sync_info[mask] & (1 << 16)):
             rejected["sync"] += 1
@@ -388,8 +397,18 @@ def collect(pool, count=16, timeout=3.0, seqs=None, mask=None):
         if seqs is not None and not np.all(((c.sync_info & 0xFFFF) == (np.asarray(seqs)[:, None, None] & 0xFFFF))[mask]):
             rejected["sync"] += 1
             return
+        # Discard quiet/startup data already in transport when TX became ready.
+        ac = c.iq[mask] - np.mean(c.iq[mask], axis=-1, keepdims=True)
+        if np.min(np.mean(np.abs(ac) ** 2, axis=-1)) < 100:
+            reject_level("weak")
+            return
+        # Phase correction rotates I/Q, so only raw components reveal ADC clipping.
+        if np.max(c.adc_peak[mask]) >= 510:
+            reject_level("clipped")
+            return
         if clusters and not np.array_equal(c.fire_time_ns[mask], clusters[0].fire_time_ns[mask]):
             clusters.clear()
+        consecutive_level_rejections = 0
         clusters.append(c)
         if len(clusters) >= count:
             event.set()
@@ -400,13 +419,15 @@ def collect(pool, count=16, timeout=3.0, seqs=None, mask=None):
         while not event.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                detail = ", ".join(f"{n} {reason}" for reason, n in rejected.items() if n)
-                detail = f"; rejected captures: {detail}" if detail else ""
-                raise RuntimeError(f"Only {len(clusters)}/{count} synchronized broadband snapshots received{detail}")
+                break
             if pool.processing:
                 event.wait(remaining)
             else:
                 pool._run(timeout=min(0.05, remaining))
+        if len(clusters) < count:
+            detail = ", ".join(f"{n} {reason}" for reason, n in rejected.items() if n)
+            detail = f"; rejected captures: {detail}" if detail else ""
+            raise RuntimeError(f"Only {len(clusters)}/{count} synchronized broadband snapshots received{detail}")
         return clusters[:count]
     finally:
         pool.remove_callback(handle)
