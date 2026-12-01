@@ -30,6 +30,13 @@ class RadarTxController(IQTxController):
         self.refresh_radar()
 
     def refresh_radar(self):
+        radar_tx = getattr(self.radar, "radar_tx", None)
+        states = getattr(getattr(radar_tx, "session", None), "states", None)
+        if isinstance(states, (list, tuple)) and states and radar_tx.selected:
+            previous = len(self.data["beams"])
+            self._set_beam_limit([states[bi] for bi in sorted({bi for bi, _ in radar_tx.selected})])
+            for beam in self.data["beams"][previous:]:
+                beam["type"] = "lfm"
         for key, target in self.RF_KEYS.items():
             self.data[key] = self.radar._tx_settings[target]
         config = self.radar._tx_settings

@@ -123,6 +123,7 @@ class IQTxController(QObject):
         self.starting = False
         self.poll.start()
         self.data["message"] = "Preparing reference calibration…" if self.all_tx else "Calibrate the aperture, then start transmission."
+        self._set_beam_limit(states)
         first = states[0]["sensors"][0]
         self.data.update(
             frequency=first["frequency_hz"] / 1e6,
@@ -138,6 +139,12 @@ class IQTxController(QObject):
         if self.all_tx and all(authorized):
             self.data.update(calibrating=True)
             self._queue("calibrate", "start", "rf")
+
+    def _set_beam_limit(self, states):
+        limit = min(state.get("max_beams", 4) for state in states)
+        beams = self.data["beams"][:limit]
+        beams.extend(default_beam_settings() for _ in range(limit - len(beams)))
+        self.data.update(beams=beams, count=min(self.data["count"], limit))
 
     def _status(self, states):
         self.data["sensors"] = [dict(name=f"{self.pool.names[i]} / {a}", board=i, antenna=a, phase=state["calibration"]["phase_deg"][a], delay=state["calibration"]["delay_samples"][a]) for i, state in enumerate(states) for a in range(8)]
@@ -215,7 +222,7 @@ class IQTxController(QObject):
         if key in {"gain_a", "gain_b"}:
             maximum = 7 if self.data["unlocked"] else (2 if key == "gain_a" else 0)
             value = min(maximum, max(0, value))
-        if key == "count" and not 1 <= value <= 4 or key == "samples" and value not in (256, 512, 1024, 2048, 4096, 8192):
+        if key == "count" and not 1 <= value <= len(self.data["beams"]) or key == "samples" and value not in (256, 512, 1024, 2048, 4096, 8192):
             return
         if isinstance(value, (int, float)) and not np.isfinite(value):
             return
@@ -248,7 +255,7 @@ class IQTxController(QObject):
 
     @pyqtSlot(int, str, "QVariant")
     def setBeam(self, index, key, value):
-        if self.closing or self.data["exclusive"] or not 0 <= index < 4:
+        if self.closing or self.data["exclusive"] or not 0 <= index < len(self.data["beams"]):
             return
         beam = self.data["beams"][index]
         if key not in beam:

@@ -58,7 +58,7 @@ ColumnLayout {
     RowLayout {
         enabled: !backend.initializing && !backend.txController.state.exclusive
         Label { text: "Beams" }
-        SpinBox { objectName: "radarBeamCount"; from: 1; to: 4; value: backend.txController.state.count; onValueModified: backend.txController.setSetting("count", value) }
+        SpinBox { objectName: "radarBeamCount"; from: 1; to: backend.txController.state.beams.length; value: backend.txController.state.count; onValueModified: backend.txController.setSetting("count", value) }
         Label { text: "Replay buffer [source samples]" }
         ComboBox { model: backend.txController.state.sample_counts; currentIndex: model.indexOf(backend.txController.state.samples); onActivated: backend.txController.setSetting("samples", Number(currentText)) }
     }
