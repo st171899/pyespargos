@@ -71,10 +71,13 @@ def chirp_reference(waveform, config, receive_rate_hz, transmit_rate_hz, *, band
     sequence with its Fourier series. This models an ideal bandlimited DAC;
     analog TX/RX filtering and fractional propagation delay remain in the data.
     """
-    period = 256 // max(1, min(int(config["pings_per_256"]), 256))
-    length = max(1, min(int(config["chirp_frames"]), period))
-    if config.get("waveform_editor"):
-        period = length = len(waveform)
+    if "reference_period_samples" in config:
+        period = config["reference_period_samples"]
+        length = config["chirp_frames"] if config["waveform_type"] == "lfm" else period
+    else:
+        # The Pluto demo still defines chirp count per 256-sample block.
+        period = 256 // max(1, min(int(config["pings_per_256"]), 256))
+        length = max(1, min(int(config["chirp_frames"]), period))
     ratio = float(transmit_rate_hz) / float(receive_rate_hz)
     if not np.isfinite(ratio) or ratio <= 0:
         raise ValueError("TX and RX sample rates must be positive and finite")

@@ -55,44 +55,59 @@ ColumnLayout {
             onClicked: backend.txController.calibrateGroup("rx")
         }
     }
-    RowLayout {
+    GridLayout {
+        Layout.fillWidth: true
+        columns: 2
         enabled: !backend.initializing && !backend.txController.state.exclusive
+        readonly property var txState: backend.txController.state
+        readonly property bool hasChirps: txState.beams.slice(0, txState.count).some(beam => beam.type === "lfm")
+        id: replayControls
+
         Label { text: "Beams" }
-        SpinBox { objectName: "radarBeamCount"; from: 1; to: backend.txController.state.beams.length; value: backend.txController.state.count; onValueModified: backend.txController.setSetting("count", value) }
-        Label { text: "Replay buffer [source samples]" }
-        ComboBox { model: backend.txController.state.sample_counts; currentIndex: model.indexOf(backend.txController.state.samples); onActivated: backend.txController.setSetting("samples", Number(currentText)) }
-    }
-    RowLayout {
-        enabled: !backend.initializing && !backend.txBusy
-        Label { text: "Chirp bandwidth [MHz] / TX rate [MSa/s]" }
+        SpinBox {
+            objectName: "radarBeamCount"
+            from: 1
+            to: backend.txController.state.beams.length
+            value: backend.txController.state.count
+            onValueModified: backend.txController.setSetting("count", value)
+        }
+        Label { text: "TX source rate [MSa/s]" }
         ComboBox {
             objectName: "radarTxSampleRate"
             model: [80, 40, 20, 10, 5, 2.5]
             currentIndex: model.indexOf(backend.txSettings.fs_hz / 1000000)
             onActivated: backend.setTxSetting("fs_hz", model[currentIndex] * 1000000)
         }
-    }
-    Label {
-        Layout.fillWidth: true
-        wrapMode: Text.WordWrap
-        text: "The chirp sweep and TX source rate share this setting. Hardware replay runs at 80 MSa/s."
-    }
-    CheckBox {
-        text: "Use IQ demo waveforms (otherwise radar pulses)"
-        checked: backend.txSettings.waveform_editor
-        onClicked: backend.setTxSetting("waveform_editor", checked)
+        Label { text: "Replay buffer [source samples]" }
+        ComboBox {
+            objectName: "radarReplaySamples"
+            model: backend.txController.state.sample_counts
+            currentIndex: model.indexOf(backend.txController.state.samples)
+            onActivated: backend.txController.setSetting("samples", model[currentIndex])
+        }
+        Label { text: "Chirps per replay buffer"; visible: replayControls.hasChirps }
+        ComboBox {
+            objectName: "radarChirpsPerReplay"
+            visible: replayControls.hasChirps
+            model: replayControls.txState.chirp_counts
+            currentIndex: model.indexOf(replayControls.txState.chirps_per_replay)
+            onActivated: backend.txController.setSetting("chirps_per_replay", model[currentIndex])
+        }
+        Label {
+            Layout.columnSpan: 2
+            text: replayControls.txState.dac_samples + " DAC samples per replay at 80 MSa/s"
+                + (replayControls.hasChirps ? " · " + replayControls.txState.pulse_period + " source samples between chirps" : "")
+        }
     }
     CheckBox {
         text: "Extended power range"
         checked: backend.txController.state.unlocked
         onClicked: backend.txController.setSetting("unlocked", checked)
     }
-    Label { text: "Beam 1 supplies the receive matched-filter reference. Amplitude is applied once. Chirp bandwidth, sample count, delay and repetition also control the preview."; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+    Label { text: "Beam 1 supplies the matched-filter reference."; Layout.fillWidth: true }
     RadarBeamEditor {
         id: beamEditor
         controller: backend.txController
-        steeringFirst: true
-        sampleTiming: true
         Layout.fillWidth: true
     }
     Switch {
@@ -192,7 +207,6 @@ ColumnLayout {
             model: [
                 {key: "tx_bandwidth", label: "TX analog filter [MHz]", values: backend.txRFBandwidths},
                 {key: "tx_output", label: "TX output", values: ["antenna_r", "antenna_l", "reference", "isolated"]},
-                {key: "pings_per_256", label: "Chirps per 256 samples", values: [1, 2, 4, 8, 16, 32, 64, 128, 256]},
                 {key: "tx_calibration", label: "TX calibration", values: ["reciprocity", "monitor"]},
                 {key: "calibration_path", label: "Array calibration path", values: ["reference", "antenna_l", "antenna_r"]},
                 {key: "timing_path", label: "Timing calibration path", values: ["reference", "antenna_r", "antenna_l"]}

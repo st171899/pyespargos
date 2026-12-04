@@ -33,8 +33,7 @@ def calibration_receive_filters(pool):
     if len(bandwidths) != 1:
         raise ValueError("Radar calibration requires matching RX filters across receiving boards")
     bandwidth = next(iter(bandwidths))
-    changed = [(board, config["filter_bw_mhz"]) for board, config in zip(pool.boards, configs)
-               if "iq_tx" in config["modes"] and "iq_rx" not in config["modes"] and config["filter_bw_mhz"] != bandwidth]
+    changed = [(board, config["filter_bw_mhz"]) for board, config in zip(pool.boards, configs) if "iq_tx" in config["modes"] and "iq_rx" not in config["modes"] and config["filter_bw_mhz"] != bandwidth]
     try:
         _map(lambda pair: pair[0].iq.set_config({"filter_bw_mhz": bandwidth}), changed)
         yield
@@ -54,8 +53,7 @@ def prepare_silent_replay(board, antennas, timeout, *, wait=_wait):
     deadline = time.monotonic() + timeout
 
     def idle(state):
-        return all(sensor.get("available", True) and sensor["applied_mode"] == "iq_rx" and not sensor["enabled"]
-                   for sensor in (state["sensors"][a] for a in antennas))
+        return all(sensor.get("available", True) and sensor["applied_mode"] == "iq_rx" and not sensor["enabled"] for sensor in (state["sensors"][a] for a in antennas))
 
     wait(board, idle, max(0, deadline - time.monotonic()))
     try:
@@ -65,7 +63,7 @@ def prepare_silent_replay(board, antennas, timeout, *, wait=_wait):
             raise
         # A fresh ADC chunk can arrive before the controller receives the
         # corresponding TX status report. Retry only this replay-state conflict.
-        time.sleep(.1)
+        time.sleep(0.1)
         wait(board, idle, max(0, deadline - time.monotonic()))
         _waveform(board, recipe, max(0, deadline - time.monotonic()), wait=wait)
 
@@ -78,6 +76,7 @@ def reset_radar_boards(pool, timeout=10):
     Reset in RX after fresh chunks prove the engines have finished restarting;
     never temporarily enable TX. Keep connections alive for acknowledgements.
     """
+
     def reset(board):
         errors = []
         subscription = None
@@ -141,8 +140,7 @@ def calibrate_radar_timing(pool, transmitters, path, logger):
         try:
             result = pool.calibrate_tx_rx_delay(**kwargs, method="interleaved", rx_gain=24)
         except TxRxDelayMeasurementError as error:
-            logger.info("Interleaved range zero unavailable after %.2f s [%s]: %s",
-                        time.monotonic() - started, error.reason, error)
+            logger.info("Interleaved range zero unavailable after %.2f s [%s]: %s", time.monotonic() - started, error.reason, error)
         else:
             logger.info("Range zero verified with interleaved pilots on all %d transmitters", len(transmitters))
             return result
@@ -237,8 +235,7 @@ class RadarTransmitter:
     @selected.setter
     def selected(self, value):
         self._selected = frozenset(value)
-        self._receivers = tuple(tuple(a for a in range(8) if (b,a) not in self._selected)
-                                for b in range(len(self.pool.names)))
+        self._receivers = tuple(tuple(a for a in range(8) if (b, a) not in self._selected) for b in range(len(self.pool.names)))
 
     def receivers(self, board):
         return self._receivers[board]
@@ -249,8 +246,7 @@ class RadarTransmitter:
         from radar_waveform import replay_samples
 
         args = self.args
-        return (args.frequency_mhz, args.tx_bandwidth, args.tx_output, self.selected,
-                replay_samples(vars(args), getattr(args, "samples", 256)))
+        return (args.frequency_mhz, args.tx_bandwidth, args.tx_output, self.selected, replay_samples(vars(args), getattr(args, "samples", 256)))
 
     def configure(self):
         args = self.args
@@ -269,6 +265,7 @@ class RadarTransmitter:
         if args.tx_calibration == "monitor" and args.calibration_path != "reference":
             raise ValueError("Monitor calibration requires the reference path")
         from radar_waveform import replay_samples
+
         replay_samples(vars(args), getattr(args, "samples", 256))
         center = round(args.frequency_mhz * 1e6)
         configs = _map(lambda b: b.iq.get_config(), self.pool.boards)
@@ -279,6 +276,7 @@ class RadarTransmitter:
         prior = [b for b, config in enumerate(configs) if "iq_rx" in config["modes"]]
         receive_config = configs[(surviving or prior or receiving_boards)[0]]
         decimation = receive_config["adc_decimation"]
+
         # Avoid re-firing RX/TX on Start after a calibration. In particular,
         # rewriting every sensor through RX destroys the measured TX origins.
         def configure_rx(entry):
@@ -290,8 +288,7 @@ class RadarTransmitter:
                     update["adc_decimation"] = decimation
                 if bi not in surviving and "iq_tx" in config["modes"]:
                     keys = ("capture_path", "filter_bw_mhz", "trigger")
-                    update.update({k: receive_config[k] for k in keys
-                                   if k in receive_config and receive_config[k] != config.get(k)})
+                    update.update({k: receive_config[k] for k in keys if k in receive_config and receive_config[k] != config.get(k)})
             if "wifi" in config["modes"]:
                 update["modes"] = ["iq_rx"] * 8
             elif not self.antennas and config["modes"] != ["iq_rx"] * 8:
@@ -314,8 +311,7 @@ class RadarTransmitter:
                 steering=dict(phase_deg=[0] * 8, delay_samples=[0] * 8),
             )
             try:
-                states = (self.session.modes(modes) if any(c["modes"] != m for c, m in zip(configs, modes))
-                          else self.session.read())
+                states = self.session.modes(modes) if any(c["modes"] != m for c, m in zip(configs, modes)) else self.session.read()
 
                 def apply(pair):
                     bi, board = pair
@@ -339,46 +335,39 @@ class RadarTransmitter:
             except EspargosHTTPStatusError as error:
                 raise RuntimeError(f"Applying TX RF settings failed: frequency={args.frequency_mhz} MHz, " f"RF filter={args.tx_bandwidth} MHz, gains A/B={args.tx_gain_a}/{args.tx_gain_b}, " f"output={args.tx_output}. {error}") from error
 
-    def prepare(self, waveform, gain_db, *, mute=True):
-        """Prepare a muted replay without measuring or invalidating its timing."""
+    def prepare(self, waveform=None, gain_db=None, *, mute=True):
+        """Prepare muted replay from the same recipes used by the preview."""
         if self.session is None:
             raise ValueError("Choose transmit sensors in the app sidebar")
-        amplitude = 10 ** (gain_db / 20)
-        if not math.isfinite(amplitude) or not 0 < amplitude <= 1.0:
-            raise ValueError("TX digital gain must be at most 0 dB (amplitude ≤ 1)")
-        from demos.custom.common.iq_tx_waveform import synthesized_waveform
+        from radar_waveform import beam_source, prepare_source, replay_samples
 
         beams = getattr(self.args, "beams", None)
         if not beams:
             # UI azimuth is positive screen-right; library u is positive screen-left.
             az, el = np.radians([self.args.tx_azimuth, self.args.tx_elevation])
-            beams = [dict(u=-np.sin(az)*np.cos(el), v=np.sin(el), squint=self.args.tx_squint, amplitude=1)]
-        editor = getattr(self.args, "waveform_editor", False)
+            amplitude = 10 ** (gain_db / 20) if gain_db is not None else 1.0
+            if not math.isfinite(amplitude) or not 0 <= amplitude <= 1.0:
+                raise ValueError("TX digital gain must be at most 0 dB (amplitude ≤ 1)")
+            beams = [dict(u=-np.sin(az) * np.cos(el), v=np.sin(el), squint=self.args.tx_squint, amplitude=amplitude)]
         samples = getattr(self.args, "samples", 256)
-        from radar_waveform import replay_samples, prepare_source
-        hardware_samples = replay_samples(vars(self.args), samples)
+        config = vars(self.args)
+        hardware_samples = replay_samples(config, samples)
         geometry = getattr(self.pool, "_geometry", None)
         groups = getattr(geometry, "groups", {})
-        apertures = [[Antenna(self.pool.hosts[bi], a) for bi, a in sorted(self.selected) if bi in group["boards"]]
-                     for group in groups.values()] if groups else [self.antennas]
+        apertures = [[Antenna(self.pool.hosts[bi], a) for bi, a in sorted(self.selected) if bi in group["boards"]] for group in groups.values()] if groups else [self.antennas]
         sources = []
         reference = None
         for beam in beams:
-            if hasattr(self.args, "chirp_frames") and getattr(self.args, "beams", None):
-                from radar_waveform import beam_source
-                source = beam_source(beam, vars(self.args), samples)
-            else:
-                source = (IQSamples.from_file(beam["file"], normalize=True) if beam["type"] == "file" else synthesized_waveform(beam)) if editor else IQSamples(waveform)
-            source, native = prepare_source(source, vars(self.args), samples)
+            source = beam_source(beam, config, samples) if "type" in beam else IQSamples(waveform)
+            source, native = prepare_source(source, config, samples)
             if reference is None:
                 reference = native
             u, v = beam["u"], beam["v"]
-            az = float(np.degrees(np.arctan2(u, np.sqrt(max(0, 1-u*u-v*v)))))
+            az = float(np.degrees(np.arctan2(u, np.sqrt(max(0, 1 - u * u - v * v)))))
             el = float(np.degrees(np.arcsin(np.clip(v, -1, 1))))
-            level = (beam["amplitude"] if getattr(self.args, "beams", None) else amplitude) / len(beams)
+            level = beam["amplitude"] / len(beams)
             steering = Beamspace(azimuth_deg=az, elevation_deg=el, squint=beam["squint"])
-            sources.extend(dict(waveform=source, amplitude=level, antennas=aperture, steering=steering)
-                           for aperture in apertures if aperture)
+            sources.extend(dict(waveform=source, amplitude=level, antennas=aperture, steering=steering) for aperture in apertures if aperture)
         try:
             if mute:
                 self.session.mute(True)
@@ -397,7 +386,7 @@ class RadarTransmitter:
         # Beam 1 supplies the common, unsteered receive correlation reference.
         return reference
 
-    def start(self, waveform, gain_db):
+    def start(self, waveform=None, gain_db=None):
         """Start immediately; the central Sync + Calibration action measures TX/RX."""
         reference = self.prepare(waveform, gain_db, mute=False)
         self.session.mute(False)
@@ -474,8 +463,7 @@ class RadarTransmitter:
         boards = [board for board in self.pool.boards if board.host in rx_hosts]
         reports = _map(lambda board: (board.host, board.iq.get_rx_status()), boards)
         by_host = dict(reports)
-        if not all(by_host[a.host]["boot_ids"][a.antid] == coverage[a].boot_id
-                   and by_host[a.host]["coarse_synced_mask"] & (1 << a.antid) for a in antennas):
+        if not all(by_host[a.host]["boot_ids"][a.antid] == coverage[a].boot_id and by_host[a.host]["coarse_synced_mask"] & (1 << a.antid) for a in antennas):
             return False
         if not retained and capture_valid is True:
             return True
@@ -555,8 +543,7 @@ class RadarTransmitter:
                 scope = CalibrationScope(receiver, self.rx_antennas)
                 if not self.rx_grid_valid():
                     raise ValueError("Run Sync + Calibration first to establish the mixed-board grid")
-                calibrate_receivers(receiver, round(self.args.frequency_mhz * 1e6),
-                                    scope=scope, **self.pool.reference_cables)
+                calibrate_receivers(receiver, round(self.args.frequency_mhz * 1e6), scope=scope, **self.pool.reference_cables)
                 self.pool.calibrations = self.pool.calibrations.merge(snapshot(receiver, scope=scope))
                 return
             self.pool.select(antennas=self.rx_antennas).calibrate(per_board=False)
@@ -567,8 +554,7 @@ class RadarTransmitter:
             self.pool.calibrations = self.pool.calibrations.without(self.pool.antennas)
             self.prepare_calibration_helpers()
             with calibration_receive_filters(self.pool):
-                self.pool.calibrate(tx_method="reciprocity", path=self.args.calibration_path, per_board=False,
-                                    reference_attempts=2)
+                self.pool.calibrate(tx_method="reciprocity", path=self.args.calibration_path, per_board=False, reference_attempts=2)
 
     def calibrate_tx(self):
         """Measure the transmit aperture, retaining the independent RX model."""
@@ -585,16 +571,14 @@ class RadarTransmitter:
                     self.pool.calibrate(**args)
                 return
 
-            attributes = ("_calibration", "_calibration_epoch", "_calibration_grid_origin",
-                          "_calibration_center_frequency", "_calibration_sample_rate")
+            attributes = ("_calibration", "_calibration_epoch", "_calibration_grid_origin", "_calibration_center_frequency", "_calibration_sample_rate")
             rx_model = {key: getattr(receiver, key) for key in attributes}
             # The TX scope temporarily uses its own antennas as RX pilots.
             # Widen their dormant filters without changing the live RX aperture.
             tx_hosts = {a.host for a in self.antennas}
             boards = [board for board in self.pool.boards if board.host in tx_hosts]
             configs = _map(lambda board: board.iq.get_config(), boards)
-            changes = [(board, config["filter_bw_mhz"]) for board, config in zip(boards, configs)
-                       if 0 < config["filter_bw_mhz"] < 40]
+            changes = [(board, config["filter_bw_mhz"]) for board, config in zip(boards, configs) if 0 < config["filter_bw_mhz"] < 40]
             try:
                 _map(lambda pair: pair[0].iq.set_config({"filter_bw_mhz": 40}), changes)
                 self.pool.select(antennas=self.antennas).calibrate(**args)

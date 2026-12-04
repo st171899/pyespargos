@@ -12,8 +12,6 @@ GridLayout {
     id: root
     required property var controller
     property int beamIndex: 0
-    property bool steeringFirst: false
-    property bool sampleTiming: false
     readonly property var state: controller.state
     readonly property var beam: state.beams[beamIndex]
     onStateChanged: { if (beamIndex >= state.count) beamIndex = state.count-1 }
@@ -38,7 +36,7 @@ GridLayout {
         }
     }
     ColumnLayout {
-        Layout.row: root.columns === 1 && root.steeringFirst ? 2 : 1
+        Layout.row: root.columns === 1 ? 2 : 1
         Layout.column: 0
         Layout.leftMargin: 15
         Layout.rightMargin: root.columns === 1 ? 15 : 0
@@ -84,6 +82,7 @@ GridLayout {
             rowSpacing: 8
             Label { text: "Type" }
             ComboBox {
+                objectName: "radarWaveformType"
                 Layout.fillWidth: true
                 textRole: "label"
                 valueRole: "value"
@@ -98,23 +97,8 @@ GridLayout {
                 currentIndex: ["cw","two-tone","lfm","noise","qpsk","file"].indexOf(root.beam.type)
                 onActivated: root.controller.setBeam(root.beamIndex,"type",currentValue)
             }
-            Label { text: root.sampleTiming ? "Amplitude / digital gain" : "Peak amplitude" }
-            RowLayout {
-                Layout.fillWidth: true
-                visible: !root.sampleTiming
-                Slider {
-                    objectName: "txAmplitude"
-                    Layout.fillWidth: true
-                    from: 0
-                    to: root.state.unlocked ? 1 : 0.4
-                    stepSize: 0.001
-                    value: root.beam.amplitude
-                    onMoved: root.controller.setBeam(root.beamIndex,"amplitude",value)
-                }
-                Label { text: root.beam.amplitude.toFixed(3); Layout.preferredWidth: 48; horizontalAlignment: Text.AlignRight }
-            }
+            Label { text: "Amplitude / digital gain" }
             ColumnLayout {
-                visible: root.sampleTiming
                 Layout.fillWidth: true
                 TX.IQTxNumber {
                     objectName: "radarSignalAmplitude"
@@ -125,38 +109,27 @@ GridLayout {
                 Label { text: root.beam.amplitude > 0 ? (20*Math.log10(root.beam.amplitude)).toFixed(2) + " dB" : "Muted (0 amplitude)" }
             }
             Label { text: "Offset (MHz)"; visible: root.beam.type === "cw" }
-            TX.IQTxNumber { Layout.fillWidth: true; visible: root.beam.type === "cw"; value: root.beam.offset_mhz; minimum: -40; maximum: 40; onEdited: number => root.controller.setBeam(root.beamIndex,"offset_mhz",number) }
+            TX.IQTxNumber { Layout.fillWidth: true; visible: root.beam.type === "cw"; value: root.beam.offset_mhz; minimum: -root.state.fs_hz / 2e6; maximum: root.state.fs_hz / 2e6; onEdited: number => root.controller.setBeam(root.beamIndex,"offset_mhz",number) }
             Label { text: "First offset (MHz)"; visible: root.beam.type === "two-tone" }
-            TX.IQTxNumber { Layout.fillWidth: true; visible: root.beam.type === "two-tone"; value: root.beam.first_mhz; minimum: -40; maximum: 40; onEdited: number => root.controller.setBeam(root.beamIndex,"first_mhz",number) }
+            TX.IQTxNumber { Layout.fillWidth: true; visible: root.beam.type === "two-tone"; value: root.beam.first_mhz; minimum: -root.state.fs_hz / 2e6; maximum: root.state.fs_hz / 2e6; onEdited: number => root.controller.setBeam(root.beamIndex,"first_mhz",number) }
             Label { text: "Second offset (MHz)"; visible: root.beam.type === "two-tone" }
-            TX.IQTxNumber { Layout.fillWidth: true; visible: root.beam.type === "two-tone"; value: root.beam.second_mhz; minimum: -40; maximum: 40; onEdited: number => root.controller.setBeam(root.beamIndex,"second_mhz",number) }
-            Label { text: "Sweep (MHz)"; visible: root.beam.type === "lfm" && !root.sampleTiming }
-            RowLayout {
-                visible: root.beam.type === "lfm" && !root.sampleTiming
-                TX.IQTxNumber { Layout.preferredWidth: 80; value: root.beam.start_mhz; minimum: -40; maximum: 40; onEdited: number => root.controller.setBeam(root.beamIndex,"start_mhz",number) }
-                Label { text: "to" }
-                TX.IQTxNumber { Layout.preferredWidth: 80; value: root.beam.stop_mhz; minimum: -40; maximum: 40; onEdited: number => root.controller.setBeam(root.beamIndex,"stop_mhz",number) }
-            }
-            Label { text: "Duration (µs)"; visible: root.beam.type === "lfm" && !root.sampleTiming }
-            TX.IQTxNumber { Layout.fillWidth: true; visible: root.beam.type === "lfm" && !root.sampleTiming; value: root.beam.duration_us; minimum: 0.0125; maximum: 102.4; decimals: 4; onEdited: number => root.controller.setBeam(root.beamIndex,"duration_us",number) }
-            Label { text: "Delay (µs)"; visible: root.beam.type === "lfm" && !root.sampleTiming }
-            TX.IQTxNumber { Layout.fillWidth: true; visible: root.beam.type === "lfm" && !root.sampleTiming; value: root.beam.delay_us; minimum: 0; maximum: 102.4; decimals: 4; onEdited: number => root.controller.setBeam(root.beamIndex,"delay_us",number) }
-            Label { text: "Sweep (MHz)"; visible: root.sampleTiming && root.beam.type === "lfm" }
-            Label { text: root.beam.start_mhz.toFixed(3) + " to " + root.beam.stop_mhz.toFixed(3); visible: root.sampleTiming && root.beam.type === "lfm" }
-            Label { text: "Pulse length [samples]"; visible: root.sampleTiming && (!root.state.waveform_editor || root.beam.type === "lfm") }
+            TX.IQTxNumber { Layout.fillWidth: true; visible: root.beam.type === "two-tone"; value: root.beam.second_mhz; minimum: -root.state.fs_hz / 2e6; maximum: root.state.fs_hz / 2e6; onEdited: number => root.controller.setBeam(root.beamIndex,"second_mhz",number) }
+            Label { text: "Sweep [MHz]"; visible: root.beam.type === "lfm" }
+            Label { text: root.beam.start_mhz.toFixed(3) + " to " + root.beam.stop_mhz.toFixed(3); visible: root.beam.type === "lfm" }
+            Label { text: "Pulse length [samples]"; visible: root.beam.type === "lfm" }
             SpinBox {
                 objectName: "radarSignalDuration"
-                visible: root.sampleTiming && (!root.state.waveform_editor || root.beam.type === "lfm")
-                from: 1; to: (root.state.pulse_period || 256) - (root.beam.delay_samples || 0)
-                value: root.beam.duration_samples || 1; editable: true
+                visible: root.beam.type === "lfm"
+                from: 1; to: root.state.pulse_period - root.beam.delay_samples
+                value: root.beam.duration_samples; editable: true
                 onValueModified: root.controller.setBeam(root.beamIndex, "duration_samples", value)
             }
-            Label { text: "Delay (samples)"; visible: root.sampleTiming && (!root.state.waveform_editor || root.beam.type === "lfm") }
+            Label { text: "Delay [samples]"; visible: root.beam.type === "lfm" }
             SpinBox {
                 objectName: "radarSignalDelay"
-                visible: root.sampleTiming && (!root.state.waveform_editor || root.beam.type === "lfm")
-                from: 0; to: (root.state.pulse_period || 256) - 1
-                value: root.beam.delay_samples || 0; editable: true
+                visible: root.beam.type === "lfm"
+                from: 0; to: root.state.pulse_period - 1
+                value: root.beam.delay_samples; editable: true
                 onValueModified: root.controller.setBeam(root.beamIndex, "delay_samples", value)
             }
             Button { text: "Upload I/Q file"; visible: root.beam.type === "file"; Layout.columnSpan: 2; onClicked: fileDialog.open() }
@@ -165,7 +138,7 @@ GridLayout {
         Item { Layout.fillHeight: true }
     }
     ColumnLayout {
-        Layout.row: root.columns === 1 && !root.steeringFirst ? 2 : 1
+        Layout.row: 1
         Layout.column: root.columns === 1 ? 0 : 1
         Layout.leftMargin: root.columns === 1 ? 15 : 0
         Layout.rightMargin: 15
