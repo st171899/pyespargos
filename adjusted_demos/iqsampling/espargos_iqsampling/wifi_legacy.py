@@ -25,31 +25,208 @@ __all__ = [
 
 POLARITY = np.array(
     [
-        1, 1, 1, 1, -1, -1, -1, 1, -1, -1, -1, -1, 1, 1, -1, 1,
-        -1, -1, 1, 1, -1, 1, 1, -1, 1, 1, 1, 1, 1, 1, -1, 1,
-        1, 1, -1, 1, 1, -1, -1, 1, 1, 1, -1, 1, -1, -1, -1, 1,
-        -1, 1, -1, -1, 1, -1, -1, 1, 1, 1, 1, 1, -1, -1, 1, 1,
-        -1, -1, 1, -1, 1, -1, 1, 1, -1, -1, -1, 1, 1, -1, -1, -1,
-        -1, 1, -1, -1, 1, -1, 1, 1, 1, 1, -1, 1, -1, 1, -1, 1,
-        -1, -1, -1, -1, -1, 1, -1, 1, 1, -1, 1, -1, 1, 1, 1, -1,
-        -1, 1, -1, -1, -1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1,
+        1,
+        1,
+        1,
+        1,
+        -1,
+        -1,
+        -1,
+        1,
+        -1,
+        -1,
+        -1,
+        -1,
+        1,
+        1,
+        -1,
+        1,
+        -1,
+        -1,
+        1,
+        1,
+        -1,
+        1,
+        1,
+        -1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        -1,
+        1,
+        1,
+        1,
+        -1,
+        1,
+        1,
+        -1,
+        -1,
+        1,
+        1,
+        1,
+        -1,
+        1,
+        -1,
+        -1,
+        -1,
+        1,
+        -1,
+        1,
+        -1,
+        -1,
+        1,
+        -1,
+        -1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        -1,
+        -1,
+        1,
+        1,
+        -1,
+        -1,
+        1,
+        -1,
+        1,
+        -1,
+        1,
+        1,
+        -1,
+        -1,
+        -1,
+        1,
+        1,
+        -1,
+        -1,
+        -1,
+        -1,
+        1,
+        -1,
+        -1,
+        1,
+        -1,
+        1,
+        1,
+        1,
+        1,
+        -1,
+        1,
+        -1,
+        1,
+        -1,
+        1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        1,
+        -1,
+        1,
+        1,
+        -1,
+        1,
+        -1,
+        1,
+        1,
+        1,
+        -1,
+        -1,
+        1,
+        -1,
+        -1,
+        -1,
+        1,
+        1,
+        1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
     ],
     dtype=np.float32,
 )
 
 LONG = np.array(
     [
-        0, 0, 0, 0, 0, 0, 1, 1, -1, -1, 1, 1, -1, 1, -1, 1,
-        1, 1, 1, 1, 1, -1, -1, 1, 1, -1, 1, -1, 1, 1, 1, 1,
-        0, 1, -1, -1, 1, 1, -1, 1, -1, 1, -1, -1, -1, -1, -1, 1,
-        1, -1, -1, 1, -1, 1, -1, 1, 1, 1, 1, 0, 0, 0, 0, 0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        -1,
+        -1,
+        1,
+        1,
+        -1,
+        1,
+        -1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        -1,
+        -1,
+        1,
+        1,
+        -1,
+        1,
+        -1,
+        1,
+        1,
+        1,
+        1,
+        0,
+        1,
+        -1,
+        -1,
+        1,
+        1,
+        -1,
+        1,
+        -1,
+        1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        1,
+        1,
+        -1,
+        -1,
+        1,
+        -1,
+        1,
+        -1,
+        1,
+        1,
+        1,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
     ],
     dtype=np.complex64,
 )
 
-DATA_SUBCARRIERS = np.array(
-    [k for k in range(-26, 27) if k not in (0, -21, -7, 7, 21)], dtype=int
-)
+DATA_SUBCARRIERS = np.array([k for k in range(-26, 27) if k not in (0, -21, -7, 7, 21)], dtype=int)
 PILOT_SUBCARRIERS = np.array((-21, -7, 7, 21), dtype=int)
 PILOT_VALUES = np.array((1, 1, 1, -1), dtype=np.complex64)
 
@@ -150,12 +327,8 @@ def _stf_runs(samples, threshold=0.62):
 def _deinterleave(bits, n_cbps, n_bpsc):
     bits = np.asarray(bits)
     s = max(n_bpsc // 2, 1)
-    first = np.array(
-        [s * (j // s) + ((j + (16 * j) // n_cbps) % s) for j in range(n_cbps)]
-    )
-    second = np.array(
-        [16 * i - (n_cbps - 1) * ((16 * i) // n_cbps) for i in range(n_cbps)]
-    )
+    first = np.array([s * (j // s) + ((j + (16 * j) // n_cbps) % s) for j in range(n_cbps)])
+    second = np.array([16 * i - (n_cbps - 1) * ((16 * i) // n_cbps) for i in range(n_cbps)])
     permutation = second[first]
     output = np.empty_like(bits)
     output[permutation] = bits
@@ -188,10 +361,7 @@ def _viterbi_decode(coded, force_final_zero=False):
                 continue
             for bit in (0, 1):
                 expected = _branch_outputs(state, bit)
-                branch = sum(
-                    int(received[lane] >= 0 and received[lane] != expected[lane])
-                    for lane in (0, 1)
-                )
+                branch = sum(int(received[lane] >= 0 and received[lane] != expected[lane]) for lane in (0, 1))
                 next_state = ((state << 1) | bit) & 0x3F
                 candidate = metrics[state] + branch
                 if candidate < next_metrics[next_state]:
@@ -235,14 +405,13 @@ def _constellation_table(n_bpsc):
     axis_bits = n_bpsc // 2
     levels = {2: (-3, -1, 3, 1), 3: (-7, -5, -1, -3, 7, 5, 1, 3)}[axis_bits]
     norm = math.sqrt(10 if n_bpsc == 4 else 42)
-    return np.array(
-        [
-            levels[value & ((1 << axis_bits) - 1)]
-            + 1j * levels[value >> axis_bits]
-            for value in range(1 << n_bpsc)
-        ],
-        np.complex64,
-    ) / norm
+    return (
+        np.array(
+            [levels[value & ((1 << axis_bits) - 1)] + 1j * levels[value >> axis_bits] for value in range(1 << n_bpsc)],
+            np.complex64,
+        )
+        / norm
+    )
 
 
 def _demap(values, n_bpsc):
@@ -355,11 +524,7 @@ def _synchronize_and_decode_lsig(samples, run):
 
     rate_mbps, n_bpsc, n_cbps, n_dbps, code_rate = RATE_PARAMETERS[rate_field]
     signal_power = float(np.mean(np.abs(signal_points) ** 2))
-    signal_noise = float(
-        np.mean(
-            np.abs(signal_points - np.where(signal_points.real >= 0, 1, -1)) ** 2
-        )
-    )
+    signal_noise = float(np.mean(np.abs(signal_points - np.where(signal_points.real >= 0, 1, -1)) ** 2))
     snr_db = 10 * math.log10(signal_power / max(signal_noise, 1e-12))
     return {
         "corrected": corrected,
@@ -378,11 +543,7 @@ def _synchronize_and_decode_lsig(samples, run):
 
 
 def _expected_lsig_bits(synchronized):
-    rate_field = next(
-        field
-        for field, parameters in RATE_PARAMETERS.items()
-        if parameters[0] == synchronized["rate_mbps"]
-    )
+    rate_field = next(field for field, parameters in RATE_PARAMETERS.items() if parameters[0] == synchronized["rate_mbps"])
     bits = np.zeros(24, dtype=np.uint8)
     for index in range(4):
         bits[index] = (rate_field >> (3 - index)) & 1
@@ -492,9 +653,7 @@ def _decode_at(samples, run, original_ratio):
     received_coded = []
     first_data_useful = ltf_start + 224
     for symbol in range(n_symbols):
-        equalized = _equalized_symbol(
-            corrected, first_data_useful + 80 * symbol, channel, symbol + 1
-        )
+        equalized = _equalized_symbol(corrected, first_data_useful + 80 * symbol, channel, symbol + 1)
         mapped_bits = _demap(equalized[DATA_SUBCARRIERS + 32], n_bpsc)
         received_coded.append(_deinterleave(mapped_bits, n_cbps, n_bpsc))
     received_coded = np.concatenate(received_coded)
@@ -503,11 +662,7 @@ def _decode_at(samples, run, original_ratio):
     scrambled, _data_errors = _viterbi_decode(depunctured)
     data = _descramble(scrambled)
     psdu = _bits_to_bytes(data[16 : 16 + 8 * psdu_length])
-    fcs_ok = (
-        len(psdu) >= 4
-        and (binascii.crc32(psdu[:-4]) & 0xFFFFFFFF)
-        == int.from_bytes(psdu[-4:], "little")
-    )
+    fcs_ok = len(psdu) >= 4 and (binascii.crc32(psdu[:-4]) & 0xFFFFFFFF) == int.from_bytes(psdu[-4:], "little")
     frame_type, subtype, retry, sequence, addresses = _mac_summary(psdu)
     return LegacyOFDMFrame(
         sample_offset=int(max(0, ltf_start - 192) * original_ratio),
@@ -553,13 +708,7 @@ def decode_wifi_ofdm_headers_all(samples, sample_rate_hz):
         headers.append(
             WiFiOFDMHeader(
                 sample_offset=int(max(0, synchronized["ltf_start"] - 192) * ratio),
-                phy_format=(
-                    "HE/EHT family"
-                    if repeated_lsig
-                    else "HT mixed"
-                    if ht is not None
-                    else "legacy-compatible OFDM"
-                ),
+                phy_format=("HE/EHT family" if repeated_lsig else "HT mixed" if ht is not None else "legacy-compatible OFDM"),
                 legacy_rate_mbps=synchronized["rate_mbps"],
                 legacy_length=synchronized["psdu_length"],
                 coarse_cfo_hz=float(synchronized["coarse_omega"] * 20_000_000 / (2 * math.pi)),
@@ -591,9 +740,7 @@ def decode_legacy_ofdm_all(samples, sample_rate_hz):
         except (ValueError, IndexError, FloatingPointError):
             continue
         frames.append(frame)
-        data_samples = math.ceil((16 + 8 * frame.psdu_length + 6) / RATE_PARAMETERS[
-            next(key for key, value in RATE_PARAMETERS.items() if value[0] == frame.rate_mbps)
-        ][3]) * 80
+        data_samples = math.ceil((16 + 8 * frame.psdu_length + 6) / RATE_PARAMETERS[next(key for key, value in RATE_PARAMETERS.items() if value[0] == frame.rate_mbps)][3]) * 80
         occupied_until = frame.sample_offset // ratio + 400 + data_samples
     return frames
 

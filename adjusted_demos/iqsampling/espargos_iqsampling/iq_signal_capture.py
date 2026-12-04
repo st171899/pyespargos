@@ -41,11 +41,7 @@ IQ_SIGNAL_BANK_CHUNKS = 56
 IQ_SIGNAL_MAX_CAPTURE_CHUNKS = 112
 _INVALID_CAPTURE_ID = 0xFFFFFFFF
 _SOURCE_INDEX_MASK = 0x00FFFFFF
-_SIGNAL_FLAG_MASK = (
-    IQ_CHUNK_FLAG_SIGNAL_CAPTURE
-    | IQ_CHUNK_FLAG_SIGNAL_FIRST
-    | IQ_CHUNK_FLAG_SIGNAL_LAST
-)
+_SIGNAL_FLAG_MASK = IQ_CHUNK_FLAG_SIGNAL_CAPTURE | IQ_CHUNK_FLAG_SIGNAL_FIRST | IQ_CHUNK_FLAG_SIGNAL_LAST
 
 
 @dataclass(frozen=True)
@@ -128,9 +124,7 @@ class IQSignalAssembler:
         """Compact sensor-presence diagnostic in row-major array order."""
 
         mask = 0
-        for bit, complete in enumerate(
-            np.asarray(cluster.completion, dtype=bool).flat
-        ):
+        for bit, complete in enumerate(np.asarray(cluster.completion, dtype=bool).flat):
             if complete:
                 mask |= 1 << bit
         return mask
@@ -138,10 +132,7 @@ class IQSignalAssembler:
     @staticmethod
     def _single_source_index(cluster):
         completed = np.asarray(cluster.completion, dtype=bool)
-        values = np.unique(
-            np.asarray(cluster.source_chunk_index, dtype=np.uint32)[completed]
-            & _SOURCE_INDEX_MASK
-        )
+        values = np.unique(np.asarray(cluster.source_chunk_index, dtype=np.uint32)[completed] & _SOURCE_INDEX_MASK)
         return int(values[0]) if values.size == 1 else None
 
     def _source_bank_split_group(self, key, offset):
@@ -159,11 +150,7 @@ class IQSignalAssembler:
         group = [key]
         union_mask = mask
         for peer_key, peer in self._events.items():
-            if (
-                peer_key == key
-                or peer.generation != event.generation
-                or peer.chunk_count != event.chunk_count
-            ):
+            if peer_key == key or peer.generation != event.generation or peer.chunk_count != event.chunk_count:
                 continue
             delta_id = (peer.capture_id - event.capture_id) & 0xFFFFFFFF
             if 1 <= delta_id <= self.max_pending_events:
@@ -185,9 +172,7 @@ class IQSignalAssembler:
             peer_source = self._single_source_index(peer_cluster)
             if peer_source is None:
                 continue
-            expected_source_delta = (
-                signed_delta * IQ_SIGNAL_BANK_CHUNKS
-            ) & _SOURCE_INDEX_MASK
+            expected_source_delta = (signed_delta * IQ_SIGNAL_BANK_CHUNKS) & _SOURCE_INDEX_MASK
             source_delta = (peer_source - source) & _SOURCE_INDEX_MASK
             if source_delta == expected_source_delta:
                 group.append(peer_key)
@@ -227,10 +212,7 @@ class IQSignalAssembler:
         if event is None:
             return False
         now = time.monotonic()
-        if (
-            event.last_replay_monotonic is not None
-            and now - event.last_replay_monotonic < 0.35
-        ):
+        if event.last_replay_monotonic is not None and now - event.last_replay_monotonic < 0.35:
             return True
         if self._on_incomplete_event is None:
             self._drop_event(key, reason)
@@ -273,18 +255,13 @@ class IQSignalAssembler:
                 continue
             self._request_replay(
                 key,
-                event.replay_reason or
-                f"Signal event {event.capture_id} remained incomplete",
+                event.replay_reason or f"Signal event {event.capture_id} remained incomplete",
             )
 
     def has_pending_before(self, generation, capture_id):
         """Whether cumulative ACK of ``capture_id`` would retire an incomplete event."""
 
-        return any(
-            event.generation == generation
-            and self._forward(capture_id, event.capture_id)
-            for event in self._events.values()
-        )
+        return any(event.generation == generation and self._forward(capture_id, event.capture_id) for event in self._events.values())
 
     @staticmethod
     def _identity(cluster):
@@ -294,30 +271,18 @@ class IQSignalAssembler:
         flags = np.asarray(cluster.flags, dtype=np.uint32)[completed]
         if np.any((flags & IQ_CHUNK_FLAG_SIGNAL_CAPTURE) == 0):
             return None
-        generations = np.unique(
-            np.asarray(cluster.config_generation, dtype=np.uint32)[completed]
-        )
-        capture_ids = np.unique(
-            np.asarray(cluster.capture_id, dtype=np.uint32)[completed]
-        )
-        offsets = np.unique(
-            np.asarray(cluster.capture_chunk_offset, dtype=np.uint32)[completed]
-        )
+        generations = np.unique(np.asarray(cluster.config_generation, dtype=np.uint32)[completed])
+        capture_ids = np.unique(np.asarray(cluster.capture_id, dtype=np.uint32)[completed])
+        offsets = np.unique(np.asarray(cluster.capture_chunk_offset, dtype=np.uint32)[completed])
         if generations.size != 1 or capture_ids.size != 1 or offsets.size != 1:
             return None
         capture_id = int(capture_ids[0])
         offset = int(offsets[0])
-        chunk_counts = np.unique(
-            np.asarray(cluster.capture_chunk_count, dtype=np.uint32)[completed]
-        )
+        chunk_counts = np.unique(np.asarray(cluster.capture_chunk_count, dtype=np.uint32)[completed])
         if chunk_counts.size != 1:
             return None
         chunk_count = int(chunk_counts[0])
-        if (
-            capture_id == _INVALID_CAPTURE_ID
-            or not IQ_SIGNAL_BANK_CHUNKS <= chunk_count <= IQ_SIGNAL_MAX_CAPTURE_CHUNKS
-            or not 0 <= offset < chunk_count
-        ):
+        if capture_id == _INVALID_CAPTURE_ID or not IQ_SIGNAL_BANK_CHUNKS <= chunk_count <= IQ_SIGNAL_MAX_CAPTURE_CHUNKS or not 0 <= offset < chunk_count:
             return None
         return int(generations[0]), capture_id, offset, chunk_count
 
@@ -351,10 +316,8 @@ class IQSignalAssembler:
             and int(a.fire_time_ns[position]) == int(b.fire_time_ns[position])
             and int(a.source_chunk_index[position]) == int(b.source_chunk_index[position])
             and int(a.capture_id[position]) == int(b.capture_id[position])
-            and int(a.capture_chunk_offset[position])
-            == int(b.capture_chunk_offset[position])
-            and int(a.capture_chunk_count[position])
-            == int(b.capture_chunk_count[position])
+            and int(a.capture_chunk_offset[position]) == int(b.capture_chunk_offset[position])
+            and int(a.capture_chunk_count[position]) == int(b.capture_chunk_count[position])
         )
 
     def _merge(self, aggregate, incoming):
@@ -405,8 +368,7 @@ class IQSignalAssembler:
         elif event.chunk_count != chunk_count:
             self._drop_event(
                 key,
-                f"Signal event {capture_id} changed length from "
-                f"{event.chunk_count} to {chunk_count}",
+                f"Signal event {capture_id} changed length from " f"{event.chunk_count} to {chunk_count}",
             )
             return []
         aggregate = event.chunks.get(offset)
@@ -418,14 +380,8 @@ class IQSignalAssembler:
 
         split_group = self._source_bank_split_group(key, offset)
         if split_group:
-            capture_ids = sorted(
-                self._events[item].capture_id for item in split_group
-            )
-            reason = (
-                f"divergent source-bank split between Signal events "
-                f"{', '.join(str(value) for value in capture_ids)}, "
-                f"offset {offset}"
-            )
+            capture_ids = sorted(self._events[item].capture_id for item in split_group)
+            reason = f"divergent source-bank split between Signal events " f"{', '.join(str(value) for value in capture_ids)}, " f"offset {offset}"
             for split_key in split_group:
                 self._drop_event(split_key, reason)
             return []
@@ -435,19 +391,11 @@ class IQSignalAssembler:
         # fill the missing sensor positions without weakening completeness.
         if cluster.settled and not cluster.is_complete:
             completed = np.asarray(cluster.completion, dtype=bool)
-            source_indices = np.asarray(
-                cluster.source_chunk_index, dtype=np.uint32
-            )[completed]
-            source_text = ",".join(
-                str(int(value) & _SOURCE_INDEX_MASK)
-                for value in np.unique(source_indices)
-            )
+            source_indices = np.asarray(cluster.source_chunk_index, dtype=np.uint32)[completed]
+            source_text = ",".join(str(int(value) & _SOURCE_INDEX_MASK) for value in np.unique(source_indices))
             self._request_replay(
                 key,
-                f"settled incomplete sensor set in Signal event "
-                f"{capture_id}, offset {offset}, present mask "
-                f"0x{self._completion_mask(cluster):02x}, source "
-                f"{source_text}",
+                f"settled incomplete sensor set in Signal event " f"{capture_id}, offset {offset}, present mask " f"0x{self._completion_mask(cluster):02x}, source " f"{source_text}",
             )
             return []
 
@@ -460,14 +408,10 @@ class IQSignalAssembler:
         # older event has ended. Request its retained snapshot immediately;
         # the pool delays cumulative ACK of this newer event until repair.
         for other_key, other in list(self._events.items()):
-            if (
-                other.generation == generation
-                and self._forward(capture_id, other.capture_id)
-            ):
+            if other.generation == generation and self._forward(capture_id, other.capture_id):
                 self._request_replay(
                     other_key,
-                    f"Signal event {other.capture_id} incomplete when event "
-                    f"{capture_id} completed",
+                    f"Signal event {other.capture_id} incomplete when event " f"{capture_id} completed",
                 )
         return [capture]
 
@@ -475,10 +419,7 @@ class IQSignalAssembler:
         event = self._events[key]
         if len(event.chunks) != event.chunk_count:
             return None
-        if any(
-            offset not in event.chunks or not event.chunks[offset].is_complete
-            for offset in range(event.chunk_count)
-        ):
+        if any(offset not in event.chunks or not event.chunks[offset].is_complete for offset in range(event.chunk_count)):
             return None
 
         run = [event.chunks[offset] for offset in range(event.chunk_count)]
@@ -523,20 +464,14 @@ class IQSignalAssembler:
                 sample_rate, center_freq, sync_info = scalar_values[:3]
                 generations = np.asarray(cluster.config_generation, dtype=np.uint32).copy()
                 fire_times = np.asarray(cluster.fire_time_ns, dtype=np.uint64).copy()
-                source_start = (
-                    np.asarray(cluster.source_chunk_index, dtype=np.uint32)
-                    & _SOURCE_INDEX_MASK
-                )
+                source_start = np.asarray(cluster.source_chunk_index, dtype=np.uint32) & _SOURCE_INDEX_MASK
                 if np.unique(source_start).size != 1:
                     self._drop_event(
                         key,
                         f"array source epoch mismatch in Signal event {event.capture_id}",
                     )
                     return None
-            elif (
-                not np.array_equal(cluster.config_generation, generations)
-                or not np.array_equal(cluster.fire_time_ns, fire_times)
-            ):
+            elif not np.array_equal(cluster.config_generation, generations) or not np.array_equal(cluster.fire_time_ns, fire_times):
                 self._drop_event(
                     key,
                     f"per-sensor metadata changed inside Signal event {event.capture_id}",
@@ -561,10 +496,7 @@ class IQSignalAssembler:
                 return None
 
             expected_source = (source_start + offset) & _SOURCE_INDEX_MASK
-            actual_source = (
-                np.asarray(cluster.source_chunk_index, dtype=np.uint32)
-                & _SOURCE_INDEX_MASK
-            )
+            actual_source = np.asarray(cluster.source_chunk_index, dtype=np.uint32) & _SOURCE_INDEX_MASK
             if not np.array_equal(actual_source, expected_source):
                 self._drop_event(
                     key,
@@ -580,13 +512,9 @@ class IQSignalAssembler:
             fire_time_ns=fire_times,
             sync_info=sync_info,
             source_chunk_start=source_start.copy().reshape(sensor_shape),
-            source_chunk_end=(
-                (source_start + event.chunk_count - 1) & _SOURCE_INDEX_MASK
-            ).astype(np.uint32).reshape(sensor_shape),
+            source_chunk_end=((source_start + event.chunk_count - 1) & _SOURCE_INDEX_MASK).astype(np.uint32).reshape(sensor_shape),
             iq=np.concatenate([part.iq for part in run], axis=-1),
-            sample_rx_gain=np.concatenate(
-                [part.sample_rx_gain for part in run], axis=-1
-            ),
+            sample_rx_gain=np.concatenate([part.sample_rx_gain for part in run], axis=-1),
         )
         self._events.pop(key, None)
         self._remember_finished(key)

@@ -69,8 +69,7 @@ def _round_phase_shift_deg(first, second, valid):
 def _stable_pilot_links(first, second, valid):
     """Screen individual links using only the two pre-validation capture sets."""
     cross = np.sum(np.where(valid, second * first.conj(), 0), axis=0)
-    return ((np.count_nonzero(valid, axis=0) >= 6) & (abs(cross) > 0)
-            & (abs(np.angle(cross, deg=True)) <= _OTA_MAX_LINK_SHIFT_DEG))
+    return (np.count_nonzero(valid, axis=0) >= 6) & (abs(cross) > 0) & (abs(np.angle(cross, deg=True)) <= _OTA_MAX_LINK_SHIFT_DEG)
 
 
 def _pilot_retry_pairs(groups, participants, response, valid, validation, validation_valid):
@@ -126,8 +125,7 @@ def calibrate(pool, **kwargs):
             pool._logger.info("Retrying reciprocal calibration with %s helper boards: %s", helper_scope, error)
 
 
-def _calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=None, timeout=10.0,
-               pilot_output="reference", scope=None, helper_scope, reference_attempts=None):
+def _calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=None, timeout=10.0, pilot_output="reference", scope=None, helper_scope, reference_attempts=None):
     """Calibrate the currently selected transmitters and restore RX/TX operation.
 
     Selected transmitters need a waveform with a common replay length and
@@ -259,9 +257,14 @@ def _calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors
         # from boards that never send or receive a reciprocal pilot.
         pilot_boards = {bi for bi, _ in participants}
         quiet_boards = [bi for bi in scope.active if len(participants) > 1 and bi not in pilot_boards and len(scope.ids[bi]) == 8]
-        _map(lambda bi: boards[bi].iq.set_config({
-            "trigger": {"mode": "interval", "interval_chunks": 65536, "burst_chunks": 1},
-        }), quiet_boards)
+        _map(
+            lambda bi: boards[bi].iq.set_config(
+                {
+                    "trigger": {"mode": "interval", "interval_chunks": 65536, "burst_chunks": 1},
+                }
+            ),
+            quiet_boards,
+        )
         rx_origins = pool._calibration_grid_origin.copy()
         pool._calibration = None
         reference = np.array([rx_origins[p] for p in positions], dtype=np.int64)
@@ -316,8 +319,7 @@ def _calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors
             bi = participants[group[0]][0]
             board = boards[bi]
             ants = [participants[i][1] for i in group]
-            receiving = [i for i, (bi, _) in enumerate(participants)
-                         if i not in group and (receiver_boards is None or bi in receiver_boards)]
+            receiving = [i for i, (bi, _) in enumerate(participants) if i not in group and (receiver_boards is None or bi in receiver_boards)]
             pilot_labels = ", ".join(map(label_participant, group))
             pool._logger.info("TX calibration: simultaneous sensors %s", pilot_labels)
             _rpc(
@@ -349,8 +351,7 @@ def _calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors
                     if actual == expected:
                         return
                     error = RuntimeError("A transmitter restarted during calibration")
-                    error.add_note(f"Pilot sensors {pilot_labels}: replay origins {origins} → {actual[1]}, "
-                                   f"boot IDs {boot_ids[bi]} → {actual[0]}")
+                    error.add_note(f"Pilot sensors {pilot_labels}: replay origins {origins} → {actual[1]}, " f"boot IDs {boot_ids[bi]} → {actual[0]}")
                     raise error
 
             verify_replay(state)
@@ -360,9 +361,7 @@ def _calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors
             latency = ((latency_ns + period * 6.25) % (period * 12.5) - period * 6.25) * 1e-9
             tx_rotation = np.exp(1j * omega[:, None] * latency)
             selected = np.ones((len(bins), len(group)), bool) if dense else owners[:, None] == np.arange(len(group))
-            receiving_boards = {
-                k: [i for i in receiving if participants[i][0] == k] for k in {participants[i][0] for i in receiving}
-            }
+            receiving_boards = {k: [i for i in receiving if participants[i][0] == k] for k in {participants[i][0] for i in receiving}}
             receiver_slices = {k: np.ix_(np.arange(len(bins)), lanes, group) for k, lanes in receiving_boards.items()}
             attempts = _OTA_CAPTURE_ATTEMPTS if pilot_output != "reference" else 1
             best = {}
@@ -378,15 +377,13 @@ def _calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors
             for attempt in range(attempts):
                 active_lanes = [rx for lanes in active_receivers.values() for rx in lanes]
                 ids = [target_ids[rx] for rx in active_lanes]
-                frames = capture.collect(ids, period, len(outputs) * repeats, min(timeout, 1.5),
-                                         not_before=earliest, allow_missing=True)
+                frames = capture.collect(ids, period, len(outputs) * repeats, min(timeout, 1.5), not_before=earliest, allow_missing=True)
                 for rx in active_lanes:
                     for _, accepted, slots in outputs:
                         accepted[:, rx, slots] = False
                     if target_ids[rx] not in frames:
                         continue
-                    spectra = _pilot_spectra(frames[target_ids[rx]], period, repeats, bins, int(reference[rx]),
-                                             rx_phase[rx], frequencies, compensate_gain=compensate_gain)
+                    spectra = _pilot_spectra(frames[target_ids[rx]], period, repeats, bins, int(reference[rx]), rx_phase[rx], frequencies, compensate_gain=compensate_gain)
                     for measurement, (output, accepted, slots) in zip(spectra, outputs):
                         if measurement is None:
                             continue
@@ -411,16 +408,18 @@ def _calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors
                         best[receiver_board] = score, first, first_valid & stable, validation[ix], validation_valid[ix] & stable
                 # Missing directions contribute no links. The independent
                 # fit and validation must still connect every transmitter.
-                unstable = {bi: lanes for bi, lanes in active_receivers.items()
-                            if shifts[bi] > _OTA_PHASE_SHIFT_DEG
-                            or (not attempt and any(target_ids[rx] not in frames for rx in lanes))}
+                unstable = {bi: lanes for bi, lanes in active_receivers.items() if shifts[bi] > _OTA_PHASE_SHIFT_DEG or (not attempt and any(target_ids[rx] not in frames for rx in lanes))}
                 if not unstable or attempt + 1 == attempts:
                     break
                 active_receivers = unstable
                 worst = max(shifts.values(), default=0)
                 pool._logger.info(
                     "TX pilot %s phase shift up to %.1f°, %d/%d complete; recapturing %s",
-                    pilot_labels, worst, len(frames), len(ids), ", ".join(boards[bi].host for bi in active_receivers),
+                    pilot_labels,
+                    worst,
+                    len(frames),
+                    len(ids),
+                    ", ".join(boards[bi].host for bi in active_receivers),
                 )
                 for sensor, batches in frames.items():
                     last = batches[-1][-1]
@@ -448,8 +447,7 @@ def _calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors
             for indices, affected_boards in repairs.items():
                 group = list(indices)
                 affected = ", ".join(f"{boards[bi].host} ({drift:.1f}°)" for bi, drift in affected_boards.items())
-                pool._logger.info("Rechecking TX pilot %s at %s on the same REF grid",
-                                  ", ".join(map(label_participant, group)), affected)
+                pool._logger.info("Rechecking TX pilot %s at %s on the same REF grid", ", ".join(map(label_participant, group)), affected)
                 measure(group, group[0] in hubs, receiver_boards=affected_boards)
             if repairs:
                 repairs_left -= 1
@@ -461,7 +459,7 @@ def _calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors
             hubs.append(candidate)
             i = next(i for i, group in enumerate(groups) if candidate in group)
             peers = [p for p in groups[i] if p != candidate]
-            groups[i:i + 1] = [[candidate]] + ([peers] if peers else [])
+            groups[i : i + 1] = [[candidate]] + ([peers] if peers else [])
             prepare_group([candidate], True)
             measure([candidate], True)
             # Former simultaneous peers can now receive the dense pilot.
@@ -488,16 +486,19 @@ def _calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors
             quality["additional_references"] = extra_references
             if wider_scope == "aperture" and checked["minimum_sensor_links"] < min(2, len(targets) - 1):
                 raise CalibrationMeasurementError(f"Reciprocal calibration needs redundant direct links: {quality}")
-            if (quality["phase_residual_deg"] <= 5 and quality["delay_residual_samples"] <= 0.3
-                    and checked["phase_residual_deg"] <= 5 and checked["delay_residual_samples"] <= 0.3
-                    and checked["worst_sensor_phase_residual_deg"] <= 8
-                    and checked["worst_sensor_delay_residual_samples"] <= 0.45):
+            if (
+                quality["phase_residual_deg"] <= 5
+                and quality["delay_residual_samples"] <= 0.3
+                and checked["phase_residual_deg"] <= 5
+                and checked["delay_residual_samples"] <= 0.3
+                and checked["worst_sensor_phase_residual_deg"] <= 8
+                and checked["worst_sensor_delay_residual_samples"] <= 0.45
+            ):
                 break
             if repair_pilots():
                 continue
             hub_boards = {participants[i][0] for i in hubs}
-            alternate = next((g[0] for g in groups if len(g) > 1 and g[0] < len(targets)
-                              and participants[g[0]][0] not in hub_boards), None)
+            alternate = next((g[0] for g in groups if len(g) > 1 and g[0] < len(targets) and participants[g[0]][0] not in hub_boards), None)
             if alternate is None or extra_references >= 2 or pilot_output == "reference":
                 raise CalibrationMeasurementError(f"Reciprocal calibration did not validate: {quality}")
             add_reference(alternate)
@@ -505,10 +506,12 @@ def _calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors
             pool._logger.info("One TX antenna provides the relative phase and delay reference")
         else:
             pool._logger.info(
-                "TX reciprocity holdout: %d links, %.2f° phase and %.3f samples delay RMS "
-                "(worst TX: %.2f°, %.3f samples)",
-                checked["links"], checked["phase_residual_deg"], checked["delay_residual_samples"],
-                checked["worst_sensor_phase_residual_deg"], checked["worst_sensor_delay_residual_samples"],
+                "TX reciprocity holdout: %d links, %.2f° phase and %.3f samples delay RMS " "(worst TX: %.2f°, %.3f samples)",
+                checked["links"],
+                checked["phase_residual_deg"],
+                checked["delay_residual_samples"],
+                checked["worst_sensor_phase_residual_deg"],
+                checked["worst_sensor_delay_residual_samples"],
             )
         validated = time.monotonic()
 
@@ -627,14 +630,15 @@ def _calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors
                         _restore_pilots(b, bi, pilots, saved_tx, timeout, _wait)
                     tx_settings.restore_tx(b, saved_tx[bi])
                     config = saved_rx[bi]
-                    b.iq.set_config({
-                        **{k: config[k] for k in ("rf_switch", "adc_decimation", "trigger")},
-                        "receivers": [config["receivers"][a] for a in scope.ids[bi]],
-                        **({"modes": config["modes"]} if expand_helpers else {}),
-                    })
+                    b.iq.set_config(
+                        {
+                            **{k: config[k] for k in ("rf_switch", "adc_decimation", "trigger")},
+                            "receivers": [config["receivers"][a] for a in scope.ids[bi]],
+                            **({"modes": config["modes"]} if expand_helpers else {}),
+                        }
+                    )
                     if expand_helpers:
-                        _wait(b, lambda state: all(state["sensors"][a]["applied_mode"] == config["modes"][a]
-                                                  for a in scope.ids[bi]), timeout)
+                        _wait(b, lambda state: all(state["sensors"][a]["applied_mode"] == config["modes"][a] for a in scope.ids[bi]), timeout)
                 except Exception as error:
                     errors.append(f"{b.host}: {error}")
 
@@ -663,5 +667,4 @@ def _calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors
                     errors.append(f"{b.host}: could not mute TX ({error})")
             raise RuntimeError("Calibration settings could not be restored: " + "; ".join(errors))
         if success:
-            pool._logger.info("TX reciprocity timing (setup and reference %.2f s, pilots and validation %.2f s, restore %.2f s)",
-                              synchronized - started, validated - synchronized, time.monotonic() - validated)
+            pool._logger.info("TX reciprocity timing (setup and reference %.2f s, pilots and validation %.2f s, restore %.2f s)", synchronized - started, validated - synchronized, time.monotonic() - validated)

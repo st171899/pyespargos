@@ -67,11 +67,7 @@ class IQChunkPacket:
         ) = (int(x) for x in hdr)
         # Signal mode reuses the old wake-pointer diagnostic word for the
         # event's explicit total length without changing the IQC2 wire size.
-        self.capture_chunk_count = (
-            self.producer_wake_write_ptr
-            if self.flags & IQ_CHUNK_FLAG_SIGNAL_CAPTURE
-            else 0
-        )
+        self.capture_chunk_count = self.producer_wake_write_ptr if self.flags & IQ_CHUNK_FLAG_SIGNAL_CAPTURE else 0
         self.center_freq_mhz = self.center_freq_hz / 1e6
         self.fire_time_ns = (fire_hi << 32) | fire_lo
         self.samples = np.frombuffer(pktbuf[72 : 72 + 4 * IQ_CHUNK_SAMPLE_WORDS], dtype="<u4").copy()

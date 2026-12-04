@@ -59,9 +59,7 @@ class IQCluster(SensorCluster):
         self._dropped_chunks = np.zeros(self.shape, dtype=np.uint32)
         self._source_chunk_index = np.zeros(self.shape, dtype=np.uint32)
         self._capture_id = np.full(self.shape, 0xFFFFFFFF, dtype=np.uint32)
-        self._capture_chunk_offset = np.full(
-            self.shape, 0xFFFFFFFF, dtype=np.uint32
-        )
+        self._capture_chunk_offset = np.full(self.shape, 0xFFFFFFFF, dtype=np.uint32)
         self._capture_chunk_count = np.zeros(self.shape, dtype=np.uint32)
 
     def add_message(self, board_index: int, sensor_message: sensor.SensorMessage) -> bool:
@@ -91,16 +89,10 @@ class IQCluster(SensorCluster):
         self._sync_info[position] = int(getattr(payload, "sync_info", 0))
         self._fire_time_ns[position] = int(getattr(payload, "fire_time_ns", 0))
         self._dropped_chunks[position] = int(getattr(payload, "dropped_chunks", 0))
-        self._source_chunk_index[position] = int(
-            getattr(payload, "source_chunk_index", 0)
-        )
+        self._source_chunk_index[position] = int(getattr(payload, "source_chunk_index", 0))
         self._capture_id[position] = int(getattr(payload, "capture_id", 0xFFFFFFFF))
-        self._capture_chunk_offset[position] = int(
-            getattr(payload, "capture_chunk_offset", 0xFFFFFFFF)
-        )
-        self._capture_chunk_count[position] = int(
-            getattr(payload, "capture_chunk_count", 0)
-        )
+        self._capture_chunk_offset[position] = int(getattr(payload, "capture_chunk_offset", 0xFFFFFFFF))
+        self._capture_chunk_count[position] = int(getattr(payload, "capture_chunk_count", 0))
         self._mark_sensor_position_complete(position)
         return True
 

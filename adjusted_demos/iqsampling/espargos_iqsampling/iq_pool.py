@@ -71,6 +71,8 @@ SENSOR_COUNT = 8
 # adc_decimation -> complex sample rate (matches adc_dump_sample_cycles in fw)
 DECIM_TO_FS = {1: 80e6, 2: 40e6, 4: 20e6, 6: 10e6, 8: 8e6, 10: 4e6}
 _CALIBRATION_MAX_RESIDUAL_RAD = 0.30
+
+
 def iq_receiver_config(config, antenna_id=0):
     """Return one receiver from a canonical controller IQ config."""
     for receiver in config.get("receivers", []):
@@ -255,9 +257,7 @@ class IQPool(Pool):
         generations = np.unique(np.asarray(capture.config_generation, dtype=np.uint32))
         if generations.size != 1:
             raise ValueError("Signal capture has inconsistent configuration generations")
-        self.boards[0].iq.acknowledge_signal_capture(
-            int(generations[0]), int(capture.capture_id)
-        )
+        self.boards[0].iq.acknowledge_signal_capture(int(generations[0]), int(capture.capture_id))
 
     @property
     def signal_capture_stats(self):
@@ -273,10 +273,12 @@ class IQPool(Pool):
                 "drop_reasons": dict(self._signal_assembler.drop_reasons),
             }
         with self._signal_recovery_lock:
-            stats.update({
-                "recovery_running": self._signal_recovery_running,
-                "replay_requests": self._signal_replay_requests,
-            })
+            stats.update(
+                {
+                    "recovery_running": self._signal_recovery_running,
+                    "replay_requests": self._signal_replay_requests,
+                }
+            )
         return stats
 
     def _auto_acknowledge_signal_identity(self, generation, capture_id, context):
@@ -284,9 +286,7 @@ class IQPool(Pool):
 
         for attempt in range(3):
             try:
-                self.boards[0].iq.acknowledge_signal_capture(
-                    int(generation), int(capture_id)
-                )
+                self.boards[0].iq.acknowledge_signal_capture(int(generation), int(capture_id))
                 return True
             except Exception as error:
                 if attempt == 2:
@@ -316,12 +316,7 @@ class IQPool(Pool):
                 if get_config is not None:
                     config = get_config()
                     trigger_config = config.get("trigger_config") or [0, 0]
-                    if (
-                        config.get("mode") != "iq"
-                        or config.get("trigger_mode") != _TRIGGER_MODE_SIGNAL
-                        or len(trigger_config) < 2
-                        or not trigger_config[1]
-                    ):
+                    if config.get("mode") != "iq" or config.get("trigger_mode") != _TRIGGER_MODE_SIGNAL or len(trigger_config) < 2 or not trigger_config[1]:
                         self._logger.info(
                             "Signal rearm (%s) skipped: array no longer in Signal mode",
                             context,
@@ -354,7 +349,7 @@ class IQPool(Pool):
     def _signal_watchdog_loop(self):
         while not self._signal_watchdog_stop.wait(0.025):
             if not self._signal_automatic_maintenance_enabled():
-                continue   # a coordinator holds ACKs deliberately
+                continue  # a coordinator holds ACKs deliberately
             with self._signal_assembler_lock:
                 self._signal_assembler.retry_pending()
             self._signal_flush_deferred_ack()
@@ -365,9 +360,7 @@ class IQPool(Pool):
             if quiet < _SIGNAL_WATCHDOG_QUIET_SECONDS:
                 continue
             with self._signal_recovery_lock:
-                if self._signal_recovery_running or time.monotonic() < (
-                    self._signal_recovery_not_before
-                ):
+                if self._signal_recovery_running or time.monotonic() < (self._signal_recovery_not_before):
                     continue
                 self._signal_recovery_running = True
                 # Whatever the check concludes, do not re-inspect (or hammer a
@@ -385,19 +378,14 @@ class IQPool(Pool):
         except Exception:
             return
         trigger_config = config.get("trigger_config") or [0, 0, 0]
-        if (
-            config.get("mode") != "iq"
-            or config.get("trigger_mode") != _TRIGGER_MODE_SIGNAL
-            or len(trigger_config) < 3
-            or not trigger_config[1]
-        ):
+        if config.get("mode") != "iq" or config.get("trigger_mode") != _TRIGGER_MODE_SIGNAL or len(trigger_config) < 3 or not trigger_config[1]:
             # No longer in Signal mode: disarm until Signal traffic returns.
             self._signal_last_signal_monotonic = None
             return
         if quiet < trigger_config[2] / 1000.0 + _SIGNAL_WATCHDOG_QUIET_SECONDS:
-            return   # a long configured holdoff is legitimate dead time
+            return  # a long configured holdoff is legitimate dead time
         if not config.get("boot_released", False):
-            return   # controller-held start barrier in progress
+            return  # controller-held start barrier in progress
         if config.get("boot_line_high", False):
             # Armed with the shared net high: the RF environment is genuinely
             # quiet. Restamp so the next check needs another full quiet window.
@@ -407,8 +395,7 @@ class IQPool(Pool):
         # holds the shared BOOT net low: the fail-closed barrier is wedged
         # (e.g. an ACK lost in transit, or a local capture fault). Reset it.
         self._logger.warning(
-            "Signal capture pipeline silent for %.1f s with the BOOT net held "
-            "low; resetting the array-wide capture barrier",
+            "Signal capture pipeline silent for %.1f s with the BOOT net held " "low; resetting the array-wide capture barrier",
             quiet,
         )
         self._signal_try_rearm("liveness watchdog")
@@ -421,9 +408,7 @@ class IQPool(Pool):
         # event which is waiting for replay.
         self._signal_queue_ack_candidate(generation, capture_id)
 
-    def _signal_event_incomplete(
-        self, generation, capture_id, sensor_mask, reason, replay_attempt
-    ):
+    def _signal_event_incomplete(self, generation, capture_id, sensor_mask, reason, replay_attempt):
         """Request loss recovery without blocking the pool processing thread."""
 
         identity = (int(generation), int(capture_id))
@@ -437,21 +422,23 @@ class IQPool(Pool):
             try:
                 for attempt in range(3):
                     try:
-                        self.boards[0].iq.replay_signal_capture(
-                            *identity, sensor_mask
-                        )
+                        self.boards[0].iq.replay_signal_capture(*identity, sensor_mask)
                         self._logger.info(
-                            "Replaying retained Signal event %d:%d from sensor "
-                            "mask 0x%02x after %s",
-                            identity[0], identity[1], sensor_mask, reason,
+                            "Replaying retained Signal event %d:%d from sensor " "mask 0x%02x after %s",
+                            identity[0],
+                            identity[1],
+                            sensor_mask,
+                            reason,
                         )
                         return
                     except Exception as error:
                         if attempt == 2:
                             self._logger.warning(
-                                "Could not replay retained Signal event %d:%d "
-                                "(attempt %d): %s",
-                                identity[0], identity[1], replay_attempt, error,
+                                "Could not replay retained Signal event %d:%d " "(attempt %d): %s",
+                                identity[0],
+                                identity[1],
+                                replay_attempt,
+                                error,
                             )
                             return
                         time.sleep(0.02 * (attempt + 1))
@@ -471,9 +458,7 @@ class IQPool(Pool):
         candidate = (int(generation), int(capture_id))
         with self._signal_ack_lock:
             current = self._signal_deferred_ack
-            if current is None or current[0] != candidate[0] or IQSignalAssembler._forward(
-                candidate[1], current[1]
-            ):
+            if current is None or current[0] != candidate[0] or IQSignalAssembler._forward(candidate[1], current[1]):
                 self._signal_deferred_ack = candidate
 
     def _signal_flush_deferred_ack(self):
@@ -491,9 +476,7 @@ class IQPool(Pool):
             if self._signal_deferred_ack != candidate:
                 return False
             self._signal_deferred_ack = None
-        return self._auto_acknowledge_signal_identity(
-            candidate[0], candidate[1], "acceptance/replay completion"
-        )
+        return self._auto_acknowledge_signal_identity(candidate[0], candidate[1], "acceptance/replay completion")
 
     def _signal_defer_or_ack(self, generation, capture_id):
         """Keep a cumulative ACK behind every older pending repair."""
@@ -510,18 +493,14 @@ class IQPool(Pool):
         if self._signal_assembler is None:
             return
         if bool(np.all(np.asarray(cluster.capture_id) == 0xFFFFFFFF)):
-            return   # ordinary interval traffic carries no Signal identity
+            return  # ordinary interval traffic carries no Signal identity
         with self._signal_assembler_lock:
             captures = list(self._signal_assembler.add_cluster(cluster))
         for capture in captures:
             automatic = self._signal_automatic_maintenance_enabled()
             if automatic:
-                generations = np.unique(
-                    np.asarray(capture.config_generation, dtype=np.uint32)
-                )
-                self._signal_defer_or_ack(
-                    int(generations[0]), int(capture.capture_id)
-                )
+                generations = np.unique(np.asarray(capture.config_generation, dtype=np.uint32))
+                self._signal_defer_or_ack(int(generations[0]), int(capture.capture_id))
             with self._signal_capture_subscriptions_lock:
                 subscriptions = list(self._signal_capture_subscriptions)
             for subscription in subscriptions:
@@ -550,10 +529,7 @@ class IQPool(Pool):
         """
 
         if len(self.boards) != 1 or self._signal_assembler is None:
-            raise ValueError(
-                "Signal capture consensus is local to one board's shared BOOT net; "
-                "use one IQPool per board"
-            )
+            raise ValueError("Signal capture consensus is local to one board's shared BOOT net; " "use one IQPool per board")
         subscription = _SignalCaptureSubscription(callback, auto_acknowledge)
         with self._signal_capture_subscriptions_lock:
             self._signal_capture_subscriptions.append(subscription)
@@ -647,19 +623,13 @@ class IQPool(Pool):
                 int(payload.vector_chunks),
             )
         payload = sensor_message.payload
-        if (payload.is_signal_capture and payload.capture_id != 0xFFFFFFFF):
+        if payload.is_signal_capture and payload.capture_id != 0xFFFFFFFF:
             # Signal association is defined by the wired-BOOT consensus event,
             # so a bad source epoch cannot split one event into misleading
             # partial chunk clusters. IQSignalAssembler independently requires
             # all eight source epochs to agree before it publishes the event;
             # this synthetic, contiguous key is association-only.
-            return (
-                (1 << 128)
-                | (int(board_index) << 96)
-                | (int(payload.config_generation) << 64)
-                | (int(payload.capture_id) << 32)
-                | int(payload.capture_chunk_offset)
-            )
+            return (1 << 128) | (int(board_index) << 96) | (int(payload.config_generation) << 64) | (int(payload.capture_id) << 32) | int(payload.capture_chunk_offset)
         # A watchdog/fallback engine restart can briefly produce a local,
         # free-running index (GRID_SYNCED clear). Such an index is not an
         # array identity: accepting it can combine unrelated samples from
@@ -672,10 +642,7 @@ class IQPool(Pool):
         with self._unwrap_lock:
             expected_sync_seq = self._sync_seq_by_board[board_index]
             packet_sync_seq = int(payload.sync_info) & IQ_SYNC_INFO_SEQ_MASK
-            if (
-                expected_sync_seq is not None
-                and packet_sync_seq != expected_sync_seq
-            ):
+            if expected_sync_seq is not None and packet_sync_seq != expected_sync_seq:
                 # A WiFi round-trip leaves old IQ frames in sensor, controller,
                 # and host queues. They can arrive after the new
                 # cache/unwrap epoch starts and often reuse small raw indices.
@@ -744,11 +711,7 @@ class IQPool(Pool):
         if cache_name == _CACHE_SIGNAL_CHUNKS:
             self._signal_feed(sensor_cluster)
         self._try_callbacks(sensor_cluster)
-        return (
-            cache_name == _CACHE_SIGNAL_CHUNKS
-            and not was_settled
-            and not sensor_cluster.is_complete
-        )
+        return cache_name == _CACHE_SIGNAL_CHUNKS and not was_settled and not sensor_cluster.is_complete
 
     def _get_cluster_cache_timeout(self, cache_name: str) -> float | None:
         if cache_name == _CACHE_SIGNAL_CHUNKS:
@@ -823,10 +786,7 @@ class IQPool(Pool):
 
         baselines = [None] * len(self.boards)
         baseline_deadline = time.monotonic() + min(float(timeout), 10.0)
-        while (
-            any(baseline is None for baseline in baselines)
-            and time.monotonic() < baseline_deadline
-        ):
+        while any(baseline is None for baseline in baselines) and time.monotonic() < baseline_deadline:
             for index, board in enumerate(self.boards):
                 if baselines[index] is not None:
                     continue
@@ -836,16 +796,9 @@ class IQPool(Pool):
                     pass
             if any(baseline is None for baseline in baselines):
                 time.sleep(0.1)
-        incomplete = [
-            self.boards[index].host
-            for index, baseline in enumerate(baselines)
-            if baseline is None
-        ]
+        incomplete = [self.boards[index].host for index, baseline in enumerate(baselines) if baseline is None]
         if incomplete:
-            raise RuntimeError(
-                "incomplete sensor diagnostics before entering IQ mode: "
-                + ", ".join(incomplete)
-            )
+            raise RuntimeError("incomplete sensor diagnostics before entering IQ mode: " + ", ".join(incomplete))
         self.apply_config({"mode": "iq"})
         self._wait_for_fresh_iq_sync(
             baselines,
@@ -957,15 +910,7 @@ class IQPool(Pool):
         version-info snapshot from being mistaken for sensor readiness.
         """
         sensors = board_obj.control.get_json("get_sensor_debug").get("sensors", [])
-        state = {
-            int(sensor["antid"]): (
-                int(sensor["uptime_ms"]), int(sensor["iq_timed_syncs"])
-            )
-            for sensor in sensors
-            if "antid" in sensor
-            and "uptime_ms" in sensor
-            and "iq_timed_syncs" in sensor
-        }
+        state = {int(sensor["antid"]): (int(sensor["uptime_ms"]), int(sensor["iq_timed_syncs"])) for sensor in sensors if "antid" in sensor and "uptime_ms" in sensor and "iq_timed_syncs" in sensor}
         return state if set(state) == set(range(SENSOR_COUNT)) else None
 
     @staticmethod
@@ -978,28 +923,13 @@ class IQPool(Pool):
         stale packet as a time anchor produces a foreign/future MAC-time epoch
         and makes the following IQ grid fire fail closed.
         """
-        sensors = board_obj.control.get_json("get_sensor_debug").get(
-            "sensors", []
-        )
-        state = {
-            int(sensor["antid"]): (
-                int(sensor["uptime_ms"]), int(sensor["wifi_promisc_cb"])
-            )
-            for sensor in sensors
-            if "antid" in sensor
-            and "uptime_ms" in sensor
-            and "wifi_promisc_cb" in sensor
-        }
+        sensors = board_obj.control.get_json("get_sensor_debug").get("sensors", [])
+        state = {int(sensor["antid"]): (int(sensor["uptime_ms"]), int(sensor["wifi_promisc_cb"])) for sensor in sensors if "antid" in sensor and "uptime_ms" in sensor and "wifi_promisc_cb" in sensor}
         return state if set(state) == set(range(SENSOR_COUNT)) else None
 
     def _wait_for_fresh_wifi_rx(self, baselines, only, timeout):
         """Wait until every selected sensor reports post-transition WiFi RX."""
-        selected_sensors = {
-            (board_index, antenna_id)
-            for board_index, selected in enumerate(only)
-            if selected
-            for antenna_id in range(SENSOR_COUNT)
-        }
+        selected_sensors = {(board_index, antenna_id) for board_index, selected in enumerate(only) if selected for antenna_id in range(SENSOR_COUNT)}
         pending = set(selected_sensors)
         deadline = time.monotonic() + float(timeout)
         while time.monotonic() < deadline:
@@ -1008,9 +938,7 @@ class IQPool(Pool):
                 if not selected:
                     continue
                 try:
-                    current = self._sensor_wifi_state(
-                        self.boards[board_index]
-                    )
+                    current = self._sensor_wifi_state(self.boards[board_index])
                 except Exception:
                     continue
                 if current is None:
@@ -1019,34 +947,18 @@ class IQPool(Pool):
                 for antenna_id in range(SENSOR_COUNT):
                     uptime, count = current[antenna_id]
                     old_uptime, old_count = baseline[antenna_id]
-                    ready = (
-                        count != old_count if uptime >= old_uptime
-                        else count != 0
-                    )
+                    ready = count != old_count if uptime >= old_uptime else count != 0
                     if ready:
                         pending.discard((board_index, antenna_id))
             if not pending:
                 return
             time.sleep(0.1)
-        names = [
-            f"{self.boards[board_index].host}/ant{antenna_id}"
-            for board_index, antenna_id in sorted(pending)
-        ]
-        raise RuntimeError(
-            "timed out waiting for fresh WiFi receive activity after mode "
-            "transition: " + ", ".join(names)
-        )
+        names = [f"{self.boards[board_index].host}/ant{antenna_id}" for board_index, antenna_id in sorted(pending)]
+        raise RuntimeError("timed out waiting for fresh WiFi receive activity after mode " "transition: " + ", ".join(names))
 
-    def _wait_for_fresh_iq_sync(
-        self, baselines, only, timeout, stability_time=0.5
-    ):
+    def _wait_for_fresh_iq_sync(self, baselines, only, timeout, stability_time=0.5):
         """Wait for a fresh grid fire that remains valid on every sensor."""
-        selected_sensors = {
-            (board_index, antenna_id)
-            for board_index, selected in enumerate(only)
-            if selected
-            for antenna_id in range(SENSOR_COUNT)
-        }
+        selected_sensors = {(board_index, antenna_id) for board_index, selected in enumerate(only) if selected for antenna_id in range(SENSOR_COUNT)}
         pending = set(selected_sensors)
         deadline = time.monotonic() + float(timeout)
         last_errors = {}
@@ -1096,26 +1008,12 @@ class IQPool(Pool):
             time.sleep(0.1)
         if not pending:
             pending = set(selected_sensors)
-            last_errors[-1] = RuntimeError(
-                "fresh grid fire did not remain stable long enough"
-            )
+            last_errors[-1] = RuntimeError("fresh grid fire did not remain stable long enough")
         if pending:
-            names = [
-                f"{self.boards[board_index].host}/ant{antenna_id}"
-                for board_index, antenna_id in sorted(pending)
-            ]
-            detail = "; ".join(
-                (
-                    f"{self.boards[index].host}: {error}"
-                    if index >= 0 else str(error)
-                )
-                for index, error in sorted(last_errors.items())
-            )
+            names = [f"{self.boards[board_index].host}/ant{antenna_id}" for board_index, antenna_id in sorted(pending)]
+            detail = "; ".join((f"{self.boards[index].host}: {error}" if index >= 0 else str(error)) for index, error in sorted(last_errors.items()))
             suffix = f" ({detail})" if detail else ""
-            raise RuntimeError(
-                "timed out waiting for sensors to re-enter synchronized IQ mode: "
-                + ", ".join(names) + suffix
-            )
+            raise RuntimeError("timed out waiting for sensors to re-enter synchronized IQ mode: " + ", ".join(names) + suffix)
 
     def sync(self, timeout=15.0, iq_ready_timeout=25.0):
         """Array-wide coarse time sync: ONE reference packet (master REFTX ->
@@ -1148,23 +1046,15 @@ class IQPool(Pool):
             # not acquisition latency, so wait long enough for the last SPI
             # slot rather than spuriously failing a valid mode switch.
             baseline_deadline = time.monotonic() + 10.0
-            while (
-                wifi_baselines[board_index] is None
-                and time.monotonic() < baseline_deadline
-            ):
+            while wifi_baselines[board_index] is None and time.monotonic() < baseline_deadline:
                 try:
-                    wifi_baselines[board_index] = self._sensor_wifi_state(
-                        self.boards[board_index]
-                    )
+                    wifi_baselines[board_index] = self._sensor_wifi_state(self.boards[board_index])
                 except Exception:
                     pass
                 if wifi_baselines[board_index] is None:
                     time.sleep(0.1)
             if wifi_baselines[board_index] is None:
-                raise RuntimeError(
-                    f"incomplete sensor diagnostics before WiFi transition "
-                    f"on {self.boards[board_index].host}"
-                )
+                raise RuntimeError(f"incomplete sensor diagnostics before WiFi transition " f"on {self.boards[board_index].host}")
         baselines = [None] * len(self.boards)
         try:
             if any(was_iq):
@@ -1173,13 +1063,8 @@ class IQPool(Pool):
             if any(errors):
                 raise RuntimeError(f"WiFi-mode round-trip failed: {[str(e) for e in errors if e]}")
             if any(was_iq):
-                self._logger.info(
-                    "sync: waiting for fresh WiFi receive activity on every "
-                    "sensor"
-                )
-                self._wait_for_fresh_wifi_rx(
-                    wifi_baselines, was_iq, timeout=min(float(timeout), 15.0)
-                )
+                self._logger.info("sync: waiting for fresh WiFi receive activity on every " "sensor")
+                self._wait_for_fresh_wifi_rx(wifi_baselines, was_iq, timeout=min(float(timeout), 15.0))
             # Transient pool: the anchor acquisition needs the clustered-CSI
             # view of the stream; close() detaches its subscriptions again
             # afterwards (the boards' shared streams keep running).
@@ -1187,9 +1072,7 @@ class IQPool(Pool):
             try:
                 anchors, seqs = iq_sync.post_sync_anchors(pool, self.boards, timeout=timeout, log=self._logger.info)
                 with self._unwrap_lock:
-                    self._sync_seq_by_board = [
-                        int(seq) & IQ_SYNC_INFO_SEQ_MASK for seq in seqs
-                    ]
+                    self._sync_seq_by_board = [int(seq) & IQ_SYNC_INFO_SEQ_MASK for seq in seqs]
             finally:
                 pool.close()
         finally:
@@ -1204,18 +1087,13 @@ class IQPool(Pool):
                 baseline_deadline = time.monotonic() + 10.0
                 while baselines[board_index] is None and time.monotonic() < baseline_deadline:
                     try:
-                        baselines[board_index] = self._sensor_sync_state(
-                            self.boards[board_index]
-                        )
+                        baselines[board_index] = self._sensor_sync_state(self.boards[board_index])
                     except Exception:
                         pass
                     if baselines[board_index] is None:
                         time.sleep(0.1)
                 if baselines[board_index] is None:
-                    raise RuntimeError(
-                        f"incomplete sensor diagnostics before IQ re-entry on "
-                        f"{self.boards[board_index].host}"
-                    )
+                    raise RuntimeError(f"incomplete sensor diagnostics before IQ re-entry on " f"{self.boards[board_index].host}")
             reentry_errors = [None] * len(self.boards)
             for attempt in range(3):
                 reentry_errors = self._fanout(
@@ -1224,28 +1102,15 @@ class IQPool(Pool):
                 )
                 if not any(reentry_errors):
                     break
-                failed = [
-                    f"{self.boards[index].host}: {error}"
-                    for index, error in enumerate(reentry_errors)
-                    if error is not None
-                ]
-                self._logger.warning(
-                    f"IQ re-entry attempt {attempt + 1}/3 failed: "
-                    + "; ".join(failed)
-                )
+                failed = [f"{self.boards[index].host}: {error}" for index, error in enumerate(reentry_errors) if error is not None]
+                self._logger.warning(f"IQ re-entry attempt {attempt + 1}/3 failed: " + "; ".join(failed))
                 if attempt != 2:
                     time.sleep(0.5)
             if any(reentry_errors):
-                failed = [
-                    f"{self.boards[index].host}: {error}"
-                    for index, error in enumerate(reentry_errors)
-                    if error is not None
-                ]
+                failed = [f"{self.boards[index].host}: {error}" for index, error in enumerate(reentry_errors) if error is not None]
                 raise RuntimeError("IQ re-entry failed on " + "; ".join(failed))
             if any(was_iq):
-                self._wait_for_fresh_iq_sync(
-                    baselines, was_iq, timeout=iq_ready_timeout
-                )
+                self._wait_for_fresh_iq_sync(baselines, was_iq, timeout=iq_ready_timeout)
         self.clear_chunks()
         self._logger.info(f"array-wide anchored time sync posted ({len(self.boards)} board(s), sync_seq {seqs})")
         return seqs

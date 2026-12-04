@@ -1,4 +1,5 @@
 """RX controls for mixed-role radar pools; the reference master may transmit."""
+
 import json
 
 from PyQt6.QtCore import pyqtSlot
@@ -25,8 +26,7 @@ class RadarIQController(IQController):
                 ids = {a for a, mode in enumerate(config["modes"]) if mode == "iq_rx"}
                 if not ids:
                     continue
-                config = dict(config, receivers=[r for a, r in enumerate(config["receivers"])
-                                                 if r.get("antid", a) in ids])
+                config = dict(config, receivers=[r for a, r in enumerate(config["receivers"]) if r.get("antid", a) in ids])
                 self._check_calibration_config(config)
                 self.configChanged.emit(config)
                 return json.dumps(config)

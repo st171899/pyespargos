@@ -849,8 +849,7 @@ class IQReceiver(ClusterAssembler):
         if geometry is None or not geometry.groups:
             return
         reference = getattr(self._owner, "reference_controller", None)
-        sources = iq_reference._map(lambda board: int(board.wifi_rx.get_config().get("calib-source", 0)),
-                                    [*self.boards, reference] if reference is not None else self.boards)
+        sources = iq_reference._map(lambda board: int(board.wifi_rx.get_config().get("calib-source", 0)), [*self.boards, reference] if reference is not None else self.boards)
         if reference is not None:
             if sources[-1] != 1 or any(source != 2 for source in sources[:-1]):
                 raise ValueError("Grouped calibration requires a separate live master and all measurement boards configured as slaves")
@@ -1008,9 +1007,7 @@ class IQReceiver(ClusterAssembler):
         streaming = configs[bi].get("trigger", {}).get("mode") == "downsample"
         bluetooth = configs[bi].get("capture_path") == "bluetooth" or streaming
         sequence = getattr(self, "_reference_sequence", 0)
-        common_grid = (not bluetooth and len(scope.active) > 1 and sequence
-                       and all(configs[idx].get("sync_seq") == sequence for idx in scope.active)
-                       and scope.has_grid(configs))
+        common_grid = not bluetooth and len(scope.active) > 1 and sequence and all(configs[idx].get("sync_seq") == sequence for idx in scope.active) and scope.has_grid(configs)
 
         def capture_profile(config):
             downsample = config.get("trigger", {}).get("mode") == "downsample"
@@ -1079,8 +1076,7 @@ class IQReceiver(ClusterAssembler):
                             onset_timeout = min(timeout, 1.2) if retry_gains and attempt < min(3, attempts - 1) else timeout
                             options = {}
                             if vary_gain and gain < iq_reference.REFERENCE_EXTERNAL_RX_GAIN:
-                                options["threshold"] = max(16, round(iq_reference.REFERENCE_THRESHOLD
-                                                              * 10 ** ((gain - iq_reference.REFERENCE_EXTERNAL_RX_GAIN) / 20)))
+                                options["threshold"] = max(16, round(iq_reference.REFERENCE_THRESHOLD * 10 ** ((gain - iq_reference.REFERENCE_EXTERNAL_RX_GAIN) / 20)))
                             seqs = iq_reference.acquire_grid(self, timing_center, onset_timeout, scope, **options)
                     if bluetooth:
                         from ._iq_calibration.stream import measure_bluetooth
@@ -1090,15 +1086,11 @@ class IQReceiver(ClusterAssembler):
                         timing, phi, epoch, grid_origin = measure_bluetooth(self, scope, configs, center, fs, iq_ready_timeout, attempt, rx_gain)
                         break
                     stage = "fitting reference captures"
-                    training = iq_reference.collect(self, count=32, timeout=iq_ready_timeout, seqs=seqs, mask=scope.mask,
-                                                    retry_gain=bool(retry_gains) and attempt + 1 < attempts)
-                    tau, phi, quality = iq_reference.fit(training, ref, scope.mask, max_delay_samples=delay_limit,
-                                                         label_sensor=scope.label_sensor)
+                    training = iq_reference.collect(self, count=32, timeout=iq_ready_timeout, seqs=seqs, mask=scope.mask, retry_gain=bool(retry_gains) and attempt + 1 < attempts)
+                    tau, phi, quality = iq_reference.fit(training, ref, scope.mask, max_delay_samples=delay_limit, label_sensor=scope.label_sensor)
                     stage = "validating reference captures"
-                    validation = iq_reference.collect(self, count=32, timeout=iq_ready_timeout, seqs=seqs, mask=scope.mask,
-                                                      retry_gain=bool(retry_gains) and attempt + 1 < attempts)
-                    tau2, phi2, _ = iq_reference.fit(validation, ref, scope.mask, max_delay_samples=delay_limit,
-                                                     label_sensor=scope.label_sensor)
+                    validation = iq_reference.collect(self, count=32, timeout=iq_ready_timeout, seqs=seqs, mask=scope.mask, retry_gain=bool(retry_gains) and attempt + 1 < attempts)
+                    tau2, phi2, _ = iq_reference.fit(validation, ref, scope.mask, max_delay_samples=delay_limit, label_sensor=scope.label_sensor)
                     if not np.array_equal(training[0].fire_time_ns[scope.mask], validation[0].fire_time_ns[scope.mask]):
                         raise IQCalibrationError("Capture epoch changed during calibration")
                     residual = np.abs(np.angle(np.exp(1j * (phi2 - phi)))) + np.pi * np.abs(tau2 - tau) * (36e6 / 80e6)
@@ -1113,9 +1105,14 @@ class IQReceiver(ClusterAssembler):
                         retry_on_grid = False
                         silent = error.silent_boards - reconnected
                         if silent:
-                            iq_reference._map(lambda idx: iq_reference.reconnect_stream(
-                                self.boards[idx], getattr(owner, "_transports", None), self._logger,
-                            ), silent)
+                            iq_reference._map(
+                                lambda idx: iq_reference.reconnect_stream(
+                                    self.boards[idx],
+                                    getattr(owner, "_transports", None),
+                                    self._logger,
+                                ),
+                                silent,
+                            )
                             reconnected.update(silent)
                             continue
                     weak = getattr(error, "sensors", ())
@@ -1129,14 +1126,12 @@ class IQReceiver(ClusterAssembler):
                                 lane_updates.setdefault(idx, []).append(dict(antid=antid, gain_mode="manual", rx_gain=lane_gains[flat]))
                     if lane_updates:
                         retry_on_grid = True
-                        self._logger.info("Reference attempt %d rejected weak RX sensors %s; adjusting only their gain on the same grid",
-                                          attempt + 1, ", ".join(map(scope.label_sensor, weak)))
+                        self._logger.info("Reference attempt %d rejected weak RX sensors %s; adjusting only their gain on the same grid", attempt + 1, ", ".join(map(scope.label_sensor, weak)))
                         continue
                     reuse_grid = False
                     if retry_gains:
                         level = getattr(error, "level", None)
-                        preferred = [value for value in retry_gains
-                                     if (level == "clipped" and value < gain) or (level == "weak" and value > gain)]
+                        preferred = [value for value in retry_gains if (level == "clipped" and value < gain) or (level == "weak" and value > gain)]
                         # The onset already qualified this sequence. A
                         # gain-only retry still has to pass both fresh fits on
                         # that sequence. Reacquire if the retry also fails.
@@ -1145,9 +1140,7 @@ class IQReceiver(ClusterAssembler):
                         retry_gains.remove(gain)
                         self._logger.info("Retrying broadband REF at %d dB RX gain", gain)
                     retry_on_grid = reuse_grid
-                    self._logger.info("Reference attempt %d failed while %s after %.2f s; %s: %s",
-                                      attempt + 1, stage, time.monotonic() - attempt_started,
-                                      "keeping the reference grid" if retry_on_grid else "acquiring a fresh grid", error)
+                    self._logger.info("Reference attempt %d failed while %s after %.2f s; %s: %s", attempt + 1, stage, time.monotonic() - attempt_started, "keeping the reference grid" if retry_on_grid else "acquiring a fresh grid", error)
             if not bluetooth:
                 timing = tau / 80e6
                 epoch = np.where(scope.mask, training[0].fire_time_ns, 0).astype(np.uint64).tobytes()

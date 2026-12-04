@@ -228,8 +228,7 @@ class AntennaSelection:
 
         with owner._lock:
             owner.open()
-            configs = _map(lambda board: board.iq.get_config() if board.api_version[0] >= 4 else {"modes": ["wifi"] * 8},
-                           owner.boards)
+            configs = _map(lambda board: board.iq.get_config() if board.api_version[0] >= 4 else {"modes": ["wifi"] * 8}, owner.boards)
             owner._refresh_receivers(configs)
             selected = set(self.antennas)
             roles = {Antenna(b.host, a): c["modes"][a] for b, c in zip(owner.boards, configs) for a in range(8)}

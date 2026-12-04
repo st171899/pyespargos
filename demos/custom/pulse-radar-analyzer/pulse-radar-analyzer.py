@@ -1198,12 +1198,12 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             for a in range(SENSOR_COUNT):
                 if present[a]:
                     values = np.concatenate([block[a][k] for k in range(B)])
-                    window[a, :values.size] = values
+                    window[a, : values.size] = values
             windows.append(window)
             masks.append(present)
         if windows:
             length = B * CHUNK_SAMPLES
-            taper = self._win if length == self.fft_size else np.pad(np.hanning(length), (0, self.fft_size-length))
+            taper = self._win if length == self.fft_size else np.pad(np.hanning(length), (0, self.fft_size - length))
             scale = max(float(np.sum(taper)) * ADC_FULL_SCALE, 1.0)
             spectra = np.fft.fftshift(np.fft.fft(np.asarray(windows) * taper, axis=-1), axes=-1)
             masks = np.asarray(masks)

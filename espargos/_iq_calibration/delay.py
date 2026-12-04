@@ -50,8 +50,7 @@ def _checked_delay(first, second, sample_rate, ambiguity, near=None):
     difference = (checked - delay + ambiguity / 2) % ambiguity - ambiguity / 2
     if abs(difference) > 1 / sample_rate:
         error = TxRxDelayMeasurementError("TX–RX timing changed between reference captures", reason="unstable")
-        error.add_note(f"Delay estimates {delay*1e9:.2f} and {checked*1e9:.2f} ns "
-                       f"(wrapped difference {difference*1e9:+.2f} ns)")
+        error.add_note(f"Delay estimates {delay*1e9:.2f} and {checked*1e9:.2f} ns " f"(wrapped difference {difference*1e9:+.2f} ns)")
         raise error
     return (delay + difference / 2) % ambiguity
 
@@ -208,6 +207,7 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
     measured = {}
     success = False
     try:
+
         def configure(pair):
             bi, b = pair
             _rpc(b, "iq/tx", {"muted": True, "steering": {"phase_deg": [0] * 8, "delay_samples": [0] * 8}})
@@ -252,14 +252,19 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
             transmitter = participants[0]
             bi = board_index[transmitter.host]
             prepared[transmitter.host].update(participants)
-            _waveform(boards[bi], {
-                "type": "calibration",
-                "samples": tx_states[bi]["sensors"][transmitter.antid]["samples"],
-                "amplitude": 0.25 if dense else 0.125,
-                "pilot_mask": 255 if dense else 0,
-                "pilot_samples": periods[transmitter][0],
-                "antennas": sorted(a.antid for a in participants),
-            }, timeout, wait=capture.wait)
+            _waveform(
+                boards[bi],
+                {
+                    "type": "calibration",
+                    "samples": tx_states[bi]["sensors"][transmitter.antid]["samples"],
+                    "amplitude": 0.25 if dense else 0.125,
+                    "pilot_mask": 255 if dense else 0,
+                    "pilot_samples": periods[transmitter][0],
+                    "antennas": sorted(a.antid for a in participants),
+                },
+                timeout,
+                wait=capture.wait,
+            )
 
         preloaded = 0
         if interleaved:
@@ -282,7 +287,9 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
             for antenna, error in failures.items():
                 logging.getLogger("pyespargos.iq_receiver").info(
                     "Range-zero comb on %s failed [%s]; retrying with a dense pilot: %s",
-                    sensor_label(boards[board_index[antenna.host]], antenna.antid), error.reason, error,
+                    sensor_label(boards[board_index[antenna.host]], antenna.antid),
+                    error.reason,
+                    error,
                 )
                 rounds.append(([antenna], True))
 
@@ -334,8 +341,7 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
                         rx_board = boards[board_index[host]]
                         receivers_label = ", ".join(sensor_label(rx_board, i % 8) for i in sorted(lanes))
                         raise TxRxDelayMeasurementError(
-                            f"Pilots {pilots_label}: RX {receivers_label} had {clean}/{len(lanes)} complete, unclipped captures "
-                            f"({len(lanes - frames.keys())} incomplete, {len(lanes & clipped)} clipped)",
+                            f"Pilots {pilots_label}: RX {receivers_label} had {clean}/{len(lanes)} complete, unclipped captures " f"({len(lanes - frames.keys())} incomplete, {len(lanes & clipped)} clipped)",
                             reason="clipped" if lanes & clipped else "weak",
                         )
             ambiguity = rx_period / 80e6
@@ -351,8 +357,7 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
                 for receiver, values in observed.items():
                     h = np.zeros_like(values)
                     correction_s = corrections[a, "tx"].delay_s if interleaved else 0
-                    h[:, indices] = values[:, indices] / spectrum[bins % period] * np.exp(
-                        2j * np.pi * frequencies[indices] * (delays[a, receiver] - correction_s))
+                    h[:, indices] = values[:, indices] / spectrum[bins % period] * np.exp(2j * np.pi * frequencies[indices] * (delays[a, receiver] - correction_s))
                     responses.append(h)
                 if interleaved:
                     combs[a] = responses
@@ -363,7 +368,8 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
                     except TxRxDelayMeasurementError as error:
                         label = "dense anchor" if anchor is None or b.host in awaiting_anchor else "dense retry"
                         raise TxRxDelayMeasurementError(
-                            f"{sensor_label(b, transmitter.antid)} {label} with {len(responses)} RX channels: {error}", reason=error.reason,
+                            f"{sensor_label(b, transmitter.antid)} {label} with {len(responses)} RX channels: {error}",
+                            reason=error.reason,
                         ) from error
                     measured[transmitter] = (delay - corrections[transmitter, "tx"].delay_s) % ambiguity
                     if anchor is None:
@@ -381,7 +387,10 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
                         seed = next(iter(failures))
                         awaiting_anchor[b.host] = {a: responses for a, responses in combs.items() if a != seed}
                         logging.getLogger("pyespargos.iq_receiver").info(
-                            "Range zero: re-anchoring %s after %d/%d combs failed", b.host, len(failures), len(combs),
+                            "Range zero: re-anchoring %s after %d/%d combs failed",
+                            b.host,
+                            len(failures),
+                            len(combs),
                         )
                         rounds.append(([seed], True))
                     else:

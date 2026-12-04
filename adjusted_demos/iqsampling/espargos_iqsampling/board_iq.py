@@ -70,9 +70,7 @@ class IQCapability(BoardCapability):
             },
         )
 
-    def replay_signal_capture(
-        self, config_generation: int, capture_id: int, sensor_mask: int
-    ):
+    def replay_signal_capture(self, config_generation: int, capture_id: int, sensor_mask: int):
         """Ask only missing sensors to re-emit a retained Signal snapshot."""
 
         self._board.control.command(

@@ -8,13 +8,16 @@ def demo_iq_config(config):
     if trigger.get("mode") != "batched_accumulate":
         return config
     interval = trigger["profile_period_chunks"]
-    return {**config, "trigger": dict(
-        mode="radar",
-        vector_chunks=trigger["profile_length_chunks"],
-        interval_chunks=interval,
-        pulses=trigger["profiles_per_batch"],
-        cycle_windows=trigger.get("batch_period_chunks", 0) // interval,
-    )}
+    return {
+        **config,
+        "trigger": dict(
+            mode="radar",
+            vector_chunks=trigger["profile_length_chunks"],
+            interval_chunks=interval,
+            pulses=trigger["profiles_per_batch"],
+            cycle_windows=trigger.get("batch_period_chunks", 0) // interval,
+        ),
+    }
 
 
 def set_iq_config(board, config):

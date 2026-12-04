@@ -10,9 +10,13 @@ class ReferenceOnlyRadarPool(Pool):
         master = config.pop("reference-master")
         boards = dict(config["boards"])
         controller = boards.pop(master)
-        return super().from_config({
-            **config, "boards": boards, "reference_controller": controller["host"],
-        })
+        return super().from_config(
+            {
+                **config,
+                "boards": boards,
+                "reference_controller": controller["host"],
+            }
+        )
 
     def configure_monitor(self, config):
         if config.get("enabled", True):

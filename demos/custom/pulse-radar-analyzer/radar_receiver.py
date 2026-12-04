@@ -1,4 +1,5 @@
 """IQ receiver buffering and housekeeping for the custom radar analyzer."""
+
 from dataclasses import replace
 import time
 
@@ -11,6 +12,7 @@ class RadarReceiverMaintenance:
     Check on this cadence even if the selected board is in Interval. Other
     boards can keep streaming Radar profiles. Calibration uses full cadence.
     """
+
     def __init__(self, receiver):
         self.receiver = receiver
         self.original = receiver._expire_cluster_caches
@@ -19,12 +21,12 @@ class RadarReceiverMaintenance:
     def expire(self):
         now = time.monotonic()
         if self.receiver.calibrating or now >= self.next_scan:
-            self.next_scan = now + .02
+            self.next_scan = now + 0.02
             return self.original()
 
 
 def install_radar_maintenance(receiver):
-    maintenance = getattr(receiver, '_radar_maintenance', None)
+    maintenance = getattr(receiver, "_radar_maintenance", None)
     if maintenance is None:
         maintenance = RadarReceiverMaintenance(receiver)
         receiver._radar_maintenance = maintenance
@@ -32,6 +34,4 @@ def install_radar_maintenance(receiver):
         # A synchronized multi-board burst can exceed the library's 4096
         # pending reports before the shared worker catches up.
         policy = receiver.buffer_policy
-        receiver.configure_buffering(replace(
-            policy, capacity=None if policy.capacity is None else max(policy.capacity, 16384),
-            batch_size=max(policy.batch_size, 512)))
+        receiver.configure_buffering(replace(policy, capacity=None if policy.capacity is None else max(policy.capacity, 16384), batch_size=max(policy.batch_size, 512)))

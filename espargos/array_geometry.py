@@ -42,9 +42,8 @@ class ArrayGeometry:
                         raise ValueError("Unknown board in aperture group")
                     subset = {"boards": {m: data["boards"][m] for m in members}, "array": group["array"]}
                     grid, _, _, _, _, _, orientation = parse_combined_array_config(subset)
-                    remap = np.array([self.names.index(m)*8+a for m in members for a in range(8)])
-                    self.groups[name] = {"boards": tuple(self.names.index(m) for m in members),
-                                         "indices": remap[grid], "orientations": orientation}
+                    remap = np.array([self.names.index(m) * 8 + a for m in members for a in range(8)])
+                    self.groups[name] = {"boards": tuple(self.names.index(m) for m in members), "indices": remap[grid], "orientations": orientation}
                     used.update(members)
                 if used != set(self.names):
                     raise ValueError("Every configured board must belong to one aperture group")

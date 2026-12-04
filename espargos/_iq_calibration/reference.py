@@ -238,6 +238,7 @@ def _reference_session(pool, center_hz=None, rx_gain=None, scope=None, keep_blue
 
             _map(restore_board, [(bi, saved[bi]) for bi in scope.active])
             pool._calibrating = False
+
             def restore_mute(pair):
                 bi, was_muted = pair
                 try:
@@ -283,12 +284,14 @@ def acquire_grid(pool, center, timeout=3.0, scope=None, *, threshold=REFERENCE_T
             return _acquire_grid(pool, center, timeout, scope, threshold=2 * threshold)
     finally:
         errors = []
+
         def restore_filter(pair):
             board, bandwidth = pair
             try:
                 board.iq.set_config({"filter_bw_mhz": bandwidth})
             except Exception as error:
                 errors.append(error)
+
         _map(restore_filter, changed)
         if errors:
             raise RuntimeError(f"Failed to restore analog filters after synchronization: {errors}")
@@ -349,8 +352,7 @@ def _acquire_grid(pool, center, timeout=3.0, scope=None, *, threshold=REFERENCE_
         configs = dict(zip(scope.active, _map(lambda i: pool.boards[i].iq.get_config(), scope.active)))
         generations = {i: cfg["config_generation"] for i, cfg in configs.items()}
         wait(lambda: all(ready.get((bi, a)) == generations[bi] for bi, a in scope.pairs), "quiet REF readiness")
-        boots = dict(_map(lambda i: (i, pool.boards[i].iq.get_rx_status()["boot_ids"]),
-                          [i for i, cfg in configs.items() if cfg.get("format_version", 0) >= 4]))
+        boots = dict(_map(lambda i: (i, pool.boards[i].iq.get_rx_status()["boot_ids"]), [i for i, cfg in configs.items() if cfg.get("format_version", 0) >= 4]))
         pool.master_board._resources.command("reference/iq/gate", {"open": True})
         wait(lambda: all(len(snapshots.get(((bi, a), generations[bi]), {})) == 4 for bi, a in scope.pairs), "reference onset snapshots")
         ref_bi, ref_a = scope.pairs[0]

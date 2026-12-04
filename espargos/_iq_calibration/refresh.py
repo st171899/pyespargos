@@ -26,6 +26,7 @@ def refresh(owner, timeout):
     capture = _Captures(boards)
     changed = sorted({bi for bi, _ in receivers})
     try:
+
         def configure(bi):
             boards[bi].iq.set_config({"trigger": {"mode": "interval", "interval_chunks": 2048, "offset_chunks": 0, "burst_chunks": 1}})
             return bi, boards[bi].iq.get_config()["config_generation"]
@@ -107,6 +108,7 @@ def refresh(owner, timeout):
         raise
     finally:
         errors = []
+
         def restore(bi):
             try:
                 boards[bi].iq.set_config({"trigger": configs[bi]["trigger"]})

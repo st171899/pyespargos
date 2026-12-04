@@ -17,8 +17,7 @@ def _fit_restored_grid(pool, mask, timeout, *, retry_gain, label_sensor=str):
     fits = []
     for _ in range(2):
         frames = iq_reference.collect(pool, count=32, timeout=timeout, mask=mask, retry_gain=retry_gain)
-        fits.append((frames[0], iq_reference.fit(frames, ref, mask=mask, max_delay_samples=63.5,
-                                                label_sensor=label_sensor)))
+        fits.append((frames[0], iq_reference.fit(frames, ref, mask=mask, max_delay_samples=63.5, label_sensor=label_sensor)))
     (training, (tau, phi, quality)), (validation, (tau2, phi2, _)) = fits
     if not np.array_equal(training.fire_time_ns[mask], validation.fire_time_ns[mask]):
         raise iq_reference.ReferenceMeasurementError("RX capture epoch changed during final calibration")
@@ -96,7 +95,9 @@ def calibrate_receivers(pool, center, timeout=10.0, rx_gain=None, cable_lengths=
             pool.clear_chunks()
             try:
                 training_grid, tau, phi, quality, residual = _fit_restored_grid(
-                    pool, mask, min(2.0, timeout) if not attempt else timeout,
+                    pool,
+                    mask,
+                    min(2.0, timeout) if not attempt else timeout,
                     retry_gain=adjust_gain and rx_gain is None and not attempt,
                     label_sensor=scope.label_sensor,
                 )

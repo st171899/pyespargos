@@ -76,8 +76,7 @@ class _Captures(TXStatus):
                     if left <= 0:
                         if allow_missing:
                             break
-                        missing = ", ".join(sensor_label(self.boards[i // 8], i % 8)
-                                            for i, v in self.frames.items() if len(v) < count)
+                        missing = ", ".join(sensor_label(self.boards[i // 8], i % 8) for i, v in self.frames.items() if len(v) < count)
                         raise RuntimeError(f"Missing calibration captures from sensors {missing}")
                     self.changed.wait(left)
                 return {i: list(v) for i, v in self.frames.items() if len(v) == count}

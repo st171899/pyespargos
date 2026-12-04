@@ -130,10 +130,7 @@ class LegacyOFDMDecoder(ProtocolDecoder):
             if is_he_eht:
                 protocol = "IEEE 802.11ax/be HE/EHT"
                 bitrate = "HE/EHT"
-                summary = (
-                    f"validated repeated L-SIG · compatibility length "
-                    f"{header.legacy_length}"
-                )
+                summary = f"validated repeated L-SIG · compatibility length " f"{header.legacy_length}"
             elif is_ht:
                 protocol = "IEEE 802.11n HT"
                 bitrate = f"MCS {header.mcs_index}"

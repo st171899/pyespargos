@@ -36,6 +36,7 @@ class CalibrationScope:
         config = dict(config)
         settings = {k: config.pop(k) for k in ("rf_freq_hz", "gain_mode", "rx_gain") if k in config}
         mode = config.pop("mode", None)
+
         def apply(bi):
             payload = dict(config)
             if settings:

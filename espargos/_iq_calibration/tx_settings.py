@@ -31,10 +31,7 @@ def prepare_board(board, modes, antennas, bandwidth_mhz, *, silence=(), frequenc
         try:
             state = _rpc(board, "iq/tx")
             applied = all(state.get(key) == value for key, value in payload.items() if key != "transmitters")
-            applied = applied and all(
-                all(state["sensors"][entry["antid"]].get(key) == value for key, value in entry.items())
-                for entry in transmitters
-            )
+            applied = applied and all(all(state["sensors"][entry["antid"]].get(key) == value for key, value in entry.items()) for entry in transmitters)
             if applied:
                 logger.info("%s: muted TX calibration setup verified after HTTP timeout", board.host)
             else:

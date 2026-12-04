@@ -39,10 +39,7 @@ def horizontal_mean_power(snapshots, frequency_hz, spacing_m, bins=256):
     conjugate = snapshots.conj()
     # Group cross products by column separation. Scan each direction only
     # once after averaging, independent of the number of snapshots.
-    lag_power = np.stack([
-        np.einsum("nrct,nrct->t", snapshots[:, :, lag:], conjugate[:, :, :columns-lag])
-        for lag in range(columns)
-    ]) / len(snapshots)
+    lag_power = np.stack([np.einsum("nrct,nrct->t", snapshots[:, :, lag:], conjugate[:, :, : columns - lag]) for lag in range(columns)]) / len(snapshots)
     phase = 2 * np.pi * frequency_hz * spacing_m / SPEED_OF_LIGHT
     u = np.linspace(-1.0, 1.0, bins)
     steering = np.exp(-1j * phase * u[:, None] * np.arange(1, columns))
@@ -94,21 +91,21 @@ def range_angle_power(spectra, frequency_hz, spacing_m, bins=256):
     best_score = 0.0
     strongest = None
     for start in range(0, delays, 8):
-        block = spectra[..., start:start + 8]
+        block = spectra[..., start : start + 8]
         conjugate = block.conj()
         lags = np.empty((dopplers, block.shape[-1], columns), np.complex64)
         for lag in range(columns):
-            lags[..., lag] = np.einsum("frct,frct->ft", block[:, :, lag:], conjugate[:, :, :columns-lag])
+            lags[..., lag] = np.einsum("frct,frct->ft", block[:, :, lag:], conjugate[:, :, : columns - lag])
         beams = fft.hfft(lags, n=fft_size, axis=-1)
         # Project on the FFT grid first. Only the projected map needs
         # interpolation to the display's uniform direction-cosine bins.
         projected = beams.max(axis=0)
         visible = projected[:, left] * (1 - fraction) + projected[:, right] * fraction
-        mapped = power[:, start:start + block.shape[-1]]
+        mapped = power[:, start : start + block.shape[-1]]
         np.maximum(visible.T, 0, out=mapped)
         # Compare each candidate with the typical Doppler power at its
         # range. Direct-path fluctuations can raise that floor sharply.
-        local_peak = beams[..., :edge + 1].max(axis=-1)
+        local_peak = beams[..., : edge + 1].max(axis=-1)
         if edge:
             np.maximum(local_peak, beams[..., -edge:].max(axis=-1), out=local_peak)
         pedestal = lags[..., 0].real

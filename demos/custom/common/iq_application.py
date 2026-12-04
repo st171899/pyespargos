@@ -155,8 +155,7 @@ class IQController(PyQt6.QtCore.QObject):
                     if capture:
                         self.receiver.apply_config(capture)
                     errors = self.receiver._fanout(lambda board: set_iq_config(board, {"trigger": trigger}))
-                    failures = [f"{board.host}: {error}" for board, error in zip(self.receiver.boards, errors)
-                                if error is not None]
+                    failures = [f"{board.host}: {error}" for board, error in zip(self.receiver.boards, errors) if error is not None]
                     if failures:
                         raise RuntimeError("set_iq_control failed on " + "; ".join(failures))
                 elif capture:
@@ -330,8 +329,7 @@ class ESPARGOSIQApplication(ESPARGOSApplication):
         # Ctrl+C must take the regular shutdown path, which returns the array
         # to WiFi mode. Python only notices the signal while it executes, hence
         # the idle timer.
-        signal.signal(signal.SIGINT, lambda *_: PyQt6.QtCore.QMetaObject.invokeMethod(
-            self, "quit", PyQt6.QtCore.Qt.ConnectionType.QueuedConnection))
+        signal.signal(signal.SIGINT, lambda *_: PyQt6.QtCore.QMetaObject.invokeMethod(self, "quit", PyQt6.QtCore.Qt.ConnectionType.QueuedConnection))
         self._interrupt_timer = PyQt6.QtCore.QTimer(self)
         self._interrupt_timer.timeout.connect(lambda: None)
         self._interrupt_timer.start(200)

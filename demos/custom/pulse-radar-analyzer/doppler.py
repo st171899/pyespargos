@@ -4,6 +4,7 @@ Times are unwrapped source chunk indices, never host arrival times. Accumulated
 vectors contribute lane zero once per window; other lanes are boxcar averages,
 not additional consecutive slow-time measurements.
 """
+
 from collections import deque
 import numpy as np
 
@@ -35,8 +36,7 @@ class DopplerHistory:
                     self.frames[-1] = np.where(added, frame, self.frames[-1])
                     return True
             return False
-        if self.indices and (frame.shape != self.frames[-1].shape or
-                             (self.uniform and (stride != self.stride or index - self.indices[-1] != stride))):
+        if self.indices and (frame.shape != self.frames[-1].shape or (self.uniform and (stride != self.stride or index - self.indices[-1] != stride))):
             self.clear()  # A gap must never masquerade as contiguous slow time.
         self.stride = int(stride)
         self.indices.append(int(index))
@@ -57,8 +57,7 @@ class DopplerHistory:
         data = np.asarray(self.frames)
         valid = np.isfinite(data)
         count = valid.sum(axis=0)
-        mean = np.divide(np.where(valid, data, 0).sum(axis=0), count,
-                         out=np.zeros(data.shape[1:], np.complex64), where=count > 0)
+        mean = np.divide(np.where(valid, data, 0).sum(axis=0), count, out=np.zeros(data.shape[1:], np.complex64), where=count > 0)
         return mean
 
     def latest_residual(self):
@@ -79,9 +78,9 @@ class DopplerHistory:
             return None
         data = self.residual() if suppress else np.asarray(self.frames)
         weight = np.hanning(count)
-        spectrum = np.fft.fftshift(np.fft.fft(data * weight[:, None, None], n=2*count, axis=0), axes=0) / weight.sum()
+        spectrum = np.fft.fftshift(np.fft.fft(data * weight[:, None, None], n=2 * count, axis=0), axes=0) / weight.sum()
         if suppress:
             spectrum[count] = 0  # Explicitly blank DC even with window leakage.
         dt = self.stride * 256 / sample_rate
-        velocity = -np.fft.fftshift(np.fft.fftfreq(2*count, dt)) * C / (2*frequency)
+        velocity = -np.fft.fftshift(np.fft.fftfreq(2 * count, dt)) * C / (2 * frequency)
         return velocity[::-1], spectrum[::-1]
