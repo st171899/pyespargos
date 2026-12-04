@@ -25,6 +25,13 @@ Common.ESPARGOSApplication {
 	// Front view of the array: top row antids 4..7, bottom row 0..3
 	property var frontViewRows: [[4, 5, 6, 7], [0, 1, 2, 3]]
 
+	property int requestedPingFirstSample: 0
+	property int requestedPingLastSample: -1
+	readonly property int lastTraceSample: Math.max(1, backend.traceSampleCount - 1)
+	readonly property int pingLastSample: requestedPingLastSample < 0
+		? lastTraceSample : Math.min(requestedPingLastSample, lastTraceSample)
+	readonly property int pingFirstSample: Math.min(requestedPingFirstSample, pingLastSample - 1)
+
     component RadarRangeField: TextField {
         id: rangeField
         required property bool upperBound
@@ -383,6 +390,46 @@ Common.ESPARGOSApplication {
 				}
 			}
 		}
+		RowLayout {
+			objectName: "pingTraceControls"
+			visible: backend.pingMode
+			spacing: 8
+
+			Label { text: "First sample" }
+			SpinBox {
+				objectName: "pingFirstSample"
+				Accessible.name: "First sample"
+				Layout.preferredWidth: 160
+				from: 0
+				to: window.pingLastSample - 1
+				value: window.pingFirstSample
+				editable: true
+				onValueModified: window.requestedPingFirstSample = value
+			}
+			Label { text: "Last sample" }
+			SpinBox {
+				objectName: "pingLastSample"
+				Accessible.name: "Last sample"
+				Layout.preferredWidth: 160
+				from: window.pingFirstSample + 1
+				to: window.lastTraceSample
+				value: window.pingLastSample
+				editable: true
+				onValueModified: window.requestedPingLastSample = value
+			}
+			Button {
+				objectName: "pingFullRange"
+				text: "Full range"
+				enabled: window.requestedPingFirstSample !== 0 || window.requestedPingLastSample >= 0
+				onClicked: {
+					window.requestedPingFirstSample = 0
+					window.requestedPingLastSample = -1
+				}
+			}
+			CheckBox { id: showPingI; objectName: "showPingI"; text: "I"; checked: true }
+			CheckBox { id: showPingQ; objectName: "showPingQ"; text: "Q"; checked: true }
+			CheckBox { id: showPingFilter; objectName: "showPingFilter"; text: "Matched filter"; checked: true }
+		}
 		StackLayout {
 			Layout.fillWidth: true
 			Layout.fillHeight: true
@@ -469,8 +516,8 @@ Common.ESPARGOSApplication {
 
 											ValueAxis {
 												id: sampleAxis
-												min: 0
-												max: Math.max(1, backend.traceSampleCount - 1)
+												min: backend.pingMode ? window.pingFirstSample : 0
+												max: backend.pingMode ? window.pingLastSample : window.lastTraceSample
 												labelsVisible: false
 												gridVisible: false
 												lineVisible: false
@@ -501,6 +548,7 @@ Common.ESPARGOSApplication {
 												axisY: adcAxis
 												color: "#2c7fb8"
 												width: 1.25
+												visible: !backend.pingMode || showPingI.checked
 												useOpenGL: Qt.platform.os === "linux"
 											}
 
@@ -510,6 +558,7 @@ Common.ESPARGOSApplication {
 												axisY: adcAxis
 												color: "#d95f0e"
 												width: 1.25
+												visible: !backend.pingMode || showPingQ.checked
 												useOpenGL: Qt.platform.os === "linux"
 											}
 
@@ -519,7 +568,7 @@ Common.ESPARGOSApplication {
 												axisY: correlationAxis
 												color: "#f2c14e"
 												width: 1.5
-												visible: backend.pingMode
+												visible: backend.pingMode && showPingFilter.checked
 											}
 
 											ScatterSeries {
@@ -529,7 +578,7 @@ Common.ESPARGOSApplication {
 												color: "#ffffff"
 												borderColor: "#f2c14e"
 												markerSize: 8
-												visible: backend.pingMode
+												visible: backend.pingMode && showPingFilter.checked
 											}
 
 											Timer {
@@ -638,7 +687,7 @@ Common.ESPARGOSApplication {
 									visible: backend.timeDomain
 									z: 2
 									text: "RMS   " + window.formatDbfs(rmsDbfs) + "\nPeak  " + window.formatDbfs(peakDbfs)
-										+ (backend.pingMode ? "\nPeak indices  " + pingIndices : "")
+										+ (backend.pingMode && showPingFilter.checked ? "\nPeak indices  " + pingIndices : "")
 									color: "#d8dee9"
 									font.family: "monospace"
 									font.pixelSize: 11
