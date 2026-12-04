@@ -3,7 +3,7 @@
 import numpy as np
 
 from ..calibration import Antenna
-from .reference import _map
+from .reference import _map, sensor_label
 
 
 class CalibrationScope:
@@ -18,8 +18,15 @@ class CalibrationScope:
         self.active = [bi for bi, ids in enumerate(self.ids) if ids]
         self.pairs = [(bi, a) for bi in self.active for a in self.ids[bi]]
         self.mask = np.zeros((len(self.boards), 2, 4), bool)
+        self._firmware_ids = {}
         for bi, a in self.pairs:
-            self.mask[bi, *self.boards[bi].revision.antenna_id_to_row_col(a)] = True
+            row, col = self.boards[bi].revision.antenna_id_to_row_col(a)
+            self.mask[bi, row, col] = True
+            self._firmware_ids[8 * bi + 4 * row + col] = a
+
+    def label_sensor(self, flat_index):
+        """Translate a position in the RX fit to its firmware antenna ID."""
+        return sensor_label(self.boards[flat_index // 8], self._firmware_ids[flat_index])
 
     def modes(self, bi, saved, mode="iq_rx"):
         return [mode if a in self.ids[bi] else m for a, m in enumerate(saved)]

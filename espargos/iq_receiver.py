@@ -1007,6 +1007,10 @@ class IQReceiver(ClusterAssembler):
         ref = bi * 8 + row * 4 + col
         streaming = configs[bi].get("trigger", {}).get("mode") == "downsample"
         bluetooth = configs[bi].get("capture_path") == "bluetooth" or streaming
+        sequence = getattr(self, "_reference_sequence", 0)
+        common_grid = (not bluetooth and len(scope.active) > 1 and sequence
+                       and all(configs[idx].get("sync_seq") == sequence for idx in scope.active)
+                       and scope.has_grid(configs))
 
         def capture_profile(config):
             downsample = config.get("trigger", {}).get("mode") == "downsample"
@@ -1020,12 +1024,25 @@ class IQReceiver(ClusterAssembler):
         # A separate reference can have appreciably different splitter/cable
         # loss. Try different gains within one reference session if the first
         # fit does not validate, so RX/TX restoration runs only once.
-        retry_gains = ()
-        if not bluetooth and rx_gain is None and getattr(self._owner, "reference_controller", None) is not None:
-            retry_gains = (48, 54, 36, iq_reference.REFERENCE_EXTERNAL_RX_GAIN)
+        owner = getattr(self, "_owner", None)
+        dedicated_reference = getattr(owner, "reference_controller", None) is not None
+        vary_gain = dedicated_reference and not bluetooth and rx_gain is None
+        retry_gains = []
+        if vary_gain:
+            coarse_gain = iq_reference.reference_gain(self, rx_gain)
+            retry_gains = [value for value in (36, 48, 30, 54) if value != coarse_gain]
+        gain = coarse_gain
+        reconnected = set()
+        # A separate wired source can leave a larger aperture-wide offset
+        # after onset; both fits still have to agree on the acquired grid.
+        delay_limit = 47.5 if dedicated_reference else 31.5
         with iq_reference.reference_session(self, center_hz, coarse_gain, scope, keep_bluetooth_epoch) as (center, fs):
             timing_center = iq_reference.BLUETOOTH_TIMING_CENTER_HZ if bluetooth else center
             self._calibration = None
+            seqs = None
+            retry_on_grid = False
+            lane_gains = {}
+            lane_updates = {}
             for attempt in range(attempts):
                 attempt_started = time.monotonic()
                 stage = "preparing reference"
@@ -1037,22 +1054,34 @@ class IQReceiver(ClusterAssembler):
                         board = self.boards[board_index]
                         if not board.is_stream_connected:
                             board.start(transports=self._owner._transports)
-                    if attempt and (bluetooth or retry_gains):
-                        gain = coarse_gain if bluetooth else retry_gains[(attempt - 1) % len(retry_gains)]
-                        iq_reference.configure_timing_capture(scope, timing_center, gain)
+                    if attempt and (bluetooth or vary_gain):
+                        if lane_updates:
+                            iq_reference._map(lambda item: self.boards[item[0]].iq.set_config({"receivers": item[1]}), lane_updates.items())
+                            self.clear_chunks()
+                        elif retry_on_grid:
+                            scope.apply_rx({"gain_mode": "manual", "rx_gain": gain})
+                            self.clear_chunks()
+                        else:
+                            iq_reference.configure_timing_capture(scope, timing_center, gain)
+                        if not lane_updates:
+                            lane_gains.clear()
                     stage = "acquiring reference onset"
-                    if keep_bluetooth_epoch and attempt == 0:
+                    if not retry_on_grid and not (keep_bluetooth_epoch and attempt == 0):
                         seqs = None
-                    elif preserve_grid or (warm_grid and attempt == 0):
-                        self.master_board.iq.set_reference("iq", timing_center, iq_reference.REFERENCE_BACKOFF)
-                        scope.apply_rx({"trigger": {"mode": "interval", "interval_chunks": 8192, "burst_chunks": 4}})
-                        seqs = None
-                    else:
-                        # A dedicated source emits the onset once per attempt.
-                        # Retry missing snapshots promptly, with a full
-                        # acquisition window left for the later gain settings.
-                        onset_timeout = min(timeout, 1.2) if retry_gains and attempt < min(3, attempts - 1) else timeout
-                        seqs = iq_reference.acquire_grid(self, timing_center, onset_timeout, scope)
+                        if preserve_grid or ((warm_grid or common_grid) and attempt == 0):
+                            self.master_board.iq.set_reference("iq", timing_center, iq_reference.REFERENCE_BACKOFF)
+                            scope.apply_rx({"trigger": {"mode": "interval", "interval_chunks": 8192, "burst_chunks": 4}})
+                            if common_grid:
+                                seqs = [sequence] * len(self.boards)
+                        else:
+                            # Leave a full acquisition window for later gain
+                            # settings, even if an earlier onset missed packets.
+                            onset_timeout = min(timeout, 1.2) if retry_gains and attempt < min(3, attempts - 1) else timeout
+                            options = {}
+                            if vary_gain and gain < iq_reference.REFERENCE_EXTERNAL_RX_GAIN:
+                                options["threshold"] = max(16, round(iq_reference.REFERENCE_THRESHOLD
+                                                              * 10 ** ((gain - iq_reference.REFERENCE_EXTERNAL_RX_GAIN) / 20)))
+                            seqs = iq_reference.acquire_grid(self, timing_center, onset_timeout, scope, **options)
                     if bluetooth:
                         from ._iq_calibration.stream import measure_bluetooth
 
@@ -1063,10 +1092,13 @@ class IQReceiver(ClusterAssembler):
                     stage = "fitting reference captures"
                     training = iq_reference.collect(self, count=32, timeout=iq_ready_timeout, seqs=seqs, mask=scope.mask,
                                                     retry_gain=bool(retry_gains) and attempt + 1 < attempts)
-                    tau, phi, quality = iq_reference.fit(training, ref, scope.mask)
+                    tau, phi, quality = iq_reference.fit(training, ref, scope.mask, max_delay_samples=delay_limit,
+                                                         label_sensor=scope.label_sensor)
                     stage = "validating reference captures"
-                    validation = iq_reference.collect(self, count=32, timeout=iq_ready_timeout, seqs=seqs, mask=scope.mask)
-                    tau2, phi2, _ = iq_reference.fit(validation, ref, scope.mask)
+                    validation = iq_reference.collect(self, count=32, timeout=iq_ready_timeout, seqs=seqs, mask=scope.mask,
+                                                      retry_gain=bool(retry_gains) and attempt + 1 < attempts)
+                    tau2, phi2, _ = iq_reference.fit(validation, ref, scope.mask, max_delay_samples=delay_limit,
+                                                     label_sensor=scope.label_sensor)
                     if not np.array_equal(training[0].fire_time_ns[scope.mask], validation[0].fire_time_ns[scope.mask]):
                         raise IQCalibrationError("Capture epoch changed during calibration")
                     residual = np.abs(np.angle(np.exp(1j * (phi2 - phi)))) + np.pi * np.abs(tau2 - tau) * (36e6 / 80e6)
@@ -1076,8 +1108,46 @@ class IQReceiver(ClusterAssembler):
                 except RuntimeError as error:
                     if attempt + 1 == attempts:
                         raise IQCalibrationError(str(error)) from error
-                    self._logger.info("Reference attempt %d failed while %s after %.2f s; acquiring a fresh grid: %s",
-                                      attempt + 1, stage, time.monotonic() - attempt_started, error)
+                    lane_updates = {}
+                    if isinstance(error, iq_reference.ReferenceReadinessError):
+                        retry_on_grid = False
+                        silent = error.silent_boards - reconnected
+                        if silent:
+                            iq_reference._map(lambda idx: iq_reference.reconnect_stream(
+                                self.boards[idx], getattr(owner, "_transports", None), self._logger,
+                            ), silent)
+                            reconnected.update(silent)
+                            continue
+                    weak = getattr(error, "sensors", ())
+                    if vary_gain and seqs is not None and weak and self.gain_phase_compensation:
+                        for idx, antid in scope.pairs:
+                            row, col = self.boards[idx].revision.antenna_id_to_row_col(antid)
+                            flat = idx * 8 + row * 4 + col
+                            old_gain = lane_gains.get(flat, gain)
+                            if flat in weak and old_gain < 54:
+                                lane_gains[flat] = min(54, old_gain + 6)
+                                lane_updates.setdefault(idx, []).append(dict(antid=antid, gain_mode="manual", rx_gain=lane_gains[flat]))
+                    if lane_updates:
+                        retry_on_grid = True
+                        self._logger.info("Reference attempt %d rejected weak RX sensors %s; adjusting only their gain on the same grid",
+                                          attempt + 1, ", ".join(map(scope.label_sensor, weak)))
+                        continue
+                    reuse_grid = False
+                    if retry_gains:
+                        level = getattr(error, "level", None)
+                        preferred = [value for value in retry_gains
+                                     if (level == "clipped" and value < gain) or (level == "weak" and value > gain)]
+                        # The onset already qualified this sequence. A
+                        # gain-only retry still has to pass both fresh fits on
+                        # that sequence. Reacquire if the retry also fails.
+                        reuse_grid = seqs is not None and not retry_on_grid and bool(preferred)
+                        gain = min(preferred, key=lambda value: abs(value - gain)) if preferred else retry_gains[0]
+                        retry_gains.remove(gain)
+                        self._logger.info("Retrying broadband REF at %d dB RX gain", gain)
+                    retry_on_grid = reuse_grid
+                    self._logger.info("Reference attempt %d failed while %s after %.2f s; %s: %s",
+                                      attempt + 1, stage, time.monotonic() - attempt_started,
+                                      "keeping the reference grid" if retry_on_grid else "acquiring a fresh grid", error)
             if not bluetooth:
                 timing = tau / 80e6
                 epoch = np.where(scope.mask, training[0].fire_time_ns, 0).astype(np.uint64).tobytes()

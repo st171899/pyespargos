@@ -5,13 +5,15 @@ from collections import deque
 
 from ..iq_tx_control import TXStatus
 from ..iq_packet import IQChunkPacket, IQ_CHUNK_TYPE_HEADER, IQ_CHUNK_FLAG_REFERENCE, IQ_CHUNK_FLAG_REFERENCE_READY
+from .reference import sensor_label
 
 
 class _Captures(TXStatus):
     """Collect consecutive chunks from selected sensors."""
 
     def __init__(self, boards):
-        super().__init__(boards)
+        self.boards = tuple(boards)
+        super().__init__(self.boards)
         self.ids = set()
         self.pending = {}
         self.frames = {}
@@ -19,7 +21,7 @@ class _Captures(TXStatus):
         self.generations = {}
         self.not_before = {}
         try:
-            for bi, b in enumerate(boards):
+            for bi, b in enumerate(self.boards):
                 self.subscriptions.append((b, b.subscribe_sensor_messages(IQ_CHUNK_TYPE_HEADER, lambda m, bi=bi: self.receive(8 * bi + m.antenna_id, m))))
         except Exception:
             self.close()
@@ -74,7 +76,8 @@ class _Captures(TXStatus):
                     if left <= 0:
                         if allow_missing:
                             break
-                        missing = [i for i, v in self.frames.items() if len(v) < count]
+                        missing = ", ".join(sensor_label(self.boards[i // 8], i % 8)
+                                            for i, v in self.frames.items() if len(v) < count)
                         raise RuntimeError(f"Missing calibration captures from sensors {missing}")
                     self.changed.wait(left)
                 return {i: list(v) for i, v in self.frames.items() if len(v) == count}

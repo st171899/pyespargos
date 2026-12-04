@@ -7,7 +7,7 @@ import numpy as np
 
 from ..calibration import Antenna
 from .capture import _Captures, _grid_origin
-from .reference import _map
+from .reference import _map, sensor_label
 from ..iq_tx_rx_delay import TxRxDelayCalibration, TxRxDelayMeasurementError
 from ..iq_tx_control import _rpc, _waveform
 from .pilots import pilots
@@ -35,6 +35,8 @@ def _delay(response, sample_rate, near=None):
         if not 0 < peak < len(grid) - 1:
             raise TxRxDelayMeasurementError("Interleaved timing peak lies outside the anchor gate", reason="unstable")
         index = int(grid[peak])
+        if power[index] < 0.5 * power.max():
+            raise TxRxDelayMeasurementError("Interleaved timing anchor selects a sidelobe", reason="unstable")
     if not np.isfinite(power).all() or power[index] <= 0 or power[index] < 8 * np.median(power):
         raise TxRxDelayMeasurementError("No clear reference path for TX–RX timing", reason="weak")
     left, middle, right = power[(index - 1) % len(power)], power[index], power[(index + 1) % len(power)]
@@ -51,7 +53,7 @@ def _checked_delay(first, second, sample_rate, ambiguity, near=None):
         error.add_note(f"Delay estimates {delay*1e9:.2f} and {checked*1e9:.2f} ns "
                        f"(wrapped difference {difference*1e9:+.2f} ns)")
         raise error
-    return delay
+    return (delay + difference / 2) % ambiguity
 
 
 def _probe_delay(responses, sample_rate, ambiguity, *, over_air, near=None):
@@ -73,6 +75,16 @@ def _probe_delay(responses, sample_rate, ambiguity, *, over_air, near=None):
             for note in getattr(coherent_error, "__notes__", ()):
                 power_error.add_note(note)
             raise power_error from coherent_error
+
+
+def _comb_delays(observations, ambiguity, anchor, *, over_air):
+    delays, failures = {}, {}
+    for antenna, responses in observations.items():
+        try:
+            delays[antenna] = _probe_delay(responses, 80e6, ambiguity, over_air=over_air, near=anchor)
+        except TxRxDelayMeasurementError as error:
+            failures[antenna] = error
+    return delays, failures
 
 
 def _delay_cluster(values, period):
@@ -192,7 +204,7 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
     burst_chunks = max(v[2] for v in periods.values()) // 256
     interval_chunks = 4096 if interleaved and burst_chunks <= 2 else 8192
     capture = _Captures(boards)
-    prepared = set()
+    prepared = {board.host: set() for board in boards}
     measured = {}
     success = False
     try:
@@ -227,20 +239,60 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
         rounds = [([a], True) for a in probe_tx]
         if interleaved:
             rounds = [([probe_tx[0]], True)]
-            rounds.extend((sorted(a for a in probe_tx if a.host == b.host), False)
-                          for b in boards if any(a.host == b.host for a in probe_tx))
+            for board in boards:
+                combs = sorted(a for a in probe_tx[1:] if a.host == board.host)
+                if combs:
+                    rounds.append((combs, False))
         anchor = None
+        awaiting_anchor = {}
+        over_air = path != "reference"
         pilot_models = {}
-        for participants, dense in rounds:
+
+        def prepare_probe(participants, dense):
+            transmitter = participants[0]
+            bi = board_index[transmitter.host]
+            prepared[transmitter.host].update(participants)
+            _waveform(boards[bi], {
+                "type": "calibration",
+                "samples": tx_states[bi]["sensors"][transmitter.antid]["samples"],
+                "amplitude": 0.25 if dense else 0.125,
+                "pilot_mask": 255 if dense else 0,
+                "pilot_samples": periods[transmitter][0],
+                "antennas": sorted(a.antid for a in participants),
+            }, timeout, wait=capture.wait)
+
+        preloaded = 0
+        if interleaved:
+            by_host = {}
+            for participants, dense in rounds:
+                by_host.setdefault(participants[0].host, []).append((participants, dense))
+
+            def preload(probes):
+                for participants, dense in probes:
+                    prepare_probe(participants, dense)
+
+            # Stage disjoint transmit boards in parallel while they are muted.
+            # The dense anchor and combs on its board share the controller.
+            _map(preload, by_host.values())
+            preloaded = len(rounds)
+
+        def finish_combs(estimates, failures, ambiguity):
+            for antenna, delay in estimates.items():
+                measured[antenna] = (delay - corrections[antenna, "tx"].delay_s) % ambiguity
+            for antenna, error in failures.items():
+                logging.getLogger("pyespargos.iq_receiver").info(
+                    "Range-zero comb on %s failed [%s]; retrying with a dense pilot: %s",
+                    sensor_label(boards[board_index[antenna.host]], antenna.antid), error.reason, error,
+                )
+                rounds.append(([antenna], True))
+
+        for index, (participants, dense) in enumerate(rounds):
             transmitter = participants[0]
             bi = board_index[transmitter.host]
             b = boards[bi]
-            length = tx_states[bi]["sensors"][transmitter.antid]["samples"]
             antenna_ids = {a.antid for a in participants}
-            prepared.update(participants)
-            _waveform(b, {"type": "calibration", "samples": length, "amplitude": 0.25 if dense else 0.125,
-                          "pilot_mask": 255 if dense else 0, "pilot_samples": periods[transmitter][0],
-                          "antennas": sorted(antenna_ids)}, timeout, wait=capture.wait)
+            if index >= preloaded:
+                prepare_probe(participants, dense)
             set_probe_tx(b, {"muted": False, "transmitters": [{"antid": a, "amplitude": int(a in antenna_ids), "output": path, "rf_gain": {"a": 0, "b": 0}} for a in range(8)]})
             capture.wait(b, lambda s: all(abs(s["sensors"][a]["applied_amplitude"] - 1) < 1e-6 for a in antenna_ids), timeout)
             # Discard buffered captures from before the pilot started.
@@ -278,8 +330,11 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
                 for host, lanes in sorted(lanes_by_host.items()):
                     clean = len(lanes & clean_ids)
                     if clean < min(2, len(lanes)):
+                        pilots_label = ", ".join(sensor_label(b, a) for a in sorted(antenna_ids))
+                        rx_board = boards[board_index[host]]
+                        receivers_label = ", ".join(sensor_label(rx_board, i % 8) for i in sorted(lanes))
                         raise TxRxDelayMeasurementError(
-                            f"{transmitter.host} pilot: RX {host} had {clean}/{len(lanes)} complete, unclipped captures "
+                            f"Pilots {pilots_label}: RX {receivers_label} had {clean}/{len(lanes)} complete, unclipped captures "
                             f"({len(lanes - frames.keys())} incomplete, {len(lanes & clipped)} clipped)",
                             reason="clipped" if lanes & clipped else "weak",
                         )
@@ -288,6 +343,7 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
             if key not in pilot_models:
                 pilot_models[key] = pilots(period, peak=128 if dense else 64, mask=255 if dense else None)
             recipes = pilot_models[key]
+            combs = {}
             for slot, a in enumerate(participants):
                 bins, spectrum, _ = recipes[slot]
                 indices = (bins * (capture_period // rx_period)) % capture_period
@@ -299,27 +355,37 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
                         2j * np.pi * frequencies[indices] * (delays[a, receiver] - correction_s))
                     responses.append(h)
                 if interleaved:
+                    combs[a] = responses
+            if interleaved:
+                if dense:
                     try:
-                        delay = _probe_delay(responses, 80e6, ambiguity, over_air=path != "reference",
-                                             near=None if dense else anchor)
+                        delay = _probe_delay(responses, 80e6, ambiguity, over_air=over_air)
                     except TxRxDelayMeasurementError as error:
-                        if not dense:
-                            logging.getLogger("pyespargos.iq_receiver").info(
-                                "Range-zero comb %d on %s/%d failed [%s]; retrying this transmitter with a dense pilot: %s",
-                                slot, a.host, a.antid, error.reason, error,
-                            )
-                            rounds.append(([a], True))
-                            continue
-                        label = "dense anchor" if anchor is None else "dense retry"
+                        label = "dense anchor" if anchor is None or b.host in awaiting_anchor else "dense retry"
                         raise TxRxDelayMeasurementError(
-                            f"{a.host}/{a.antid} {label} with {len(responses)} RX channels: {error}", reason=error.reason,
+                            f"{sensor_label(b, transmitter.antid)} {label} with {len(responses)} RX channels: {error}", reason=error.reason,
                         ) from error
+                    measured[transmitter] = (delay - corrections[transmitter, "tx"].delay_s) % ambiguity
                     if anchor is None:
                         anchor = delay
+                    pending = awaiting_anchor.pop(b.host, None)
+                    if pending is not None:
+                        estimates, failures = _comb_delays(pending, ambiguity, delay, over_air=over_air)
+                        finish_combs(estimates, failures, ambiguity)
+                else:
+                    estimates, failures = _comb_delays(combs, ambiguity, anchor, over_air=over_air)
+                    if len(failures) >= 2 and len(failures) * 2 >= len(combs):
+                        # A common anchor can select the wrong lobe for this
+                        # board. One verified dense probe can resolve the
+                        # stored combs before any per-antenna retries.
+                        seed = next(iter(failures))
+                        awaiting_anchor[b.host] = {a: responses for a, responses in combs.items() if a != seed}
+                        logging.getLogger("pyespargos.iq_receiver").info(
+                            "Range zero: re-anchoring %s after %d/%d combs failed", b.host, len(failures), len(combs),
+                        )
+                        rounds.append(([seed], True))
                     else:
-                        measured[a] = (delay - corrections[a, "tx"].delay_s) % ambiguity
-                    continue
-            if interleaved:
+                        finish_combs(estimates, failures, ambiguity)
                 continue
             if group:
                 delay = _group_probe_delay(responses, capture_period, ambiguity, over_air=path != "reference")
@@ -328,14 +394,15 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
                 cluster = _delay_cluster(list(measured.values()), ambiguity)
                 support = len(cluster)
                 dissent = len(measured) - support
+                probed = index + 1
                 if support >= minimum_tx and support > dissent:
-                    logging.getLogger("pyespargos.iq_receiver").info("Group range zero: %d TX agree after probing %d of %d", support, len(prepared), len(tx))
+                    logging.getLogger("pyespargos.iq_receiver").info("Group range zero: %d TX agree after probing %d of %d", support, probed, len(tx))
                     measured = dict.fromkeys(tx, float(np.median(cluster) % ambiguity))
                     break
                 # Even unanimous remaining probes cannot rescue this measurement.
-                remaining = len(probe_tx) - len(prepared)
+                remaining = len(probe_tx) - probed
                 if support + remaining < minimum_tx or support + remaining <= dissent:
-                    raise TxRxDelayMeasurementError(f"No common TX–RX delay: {support} agreeing TXs, {len(measured)} usable, {len(prepared)} probed", reason="group_disagreement")
+                    raise TxRxDelayMeasurementError(f"No common TX–RX delay: {support} agreeing TXs, {len(measured)} usable, {probed} probed", reason="group_disagreement")
             else:
                 measured[transmitter] = _probe_delay(responses, 80e6, ambiguity, over_air=path != "reference")
         final = _map(lambda board: _rpc(board, "iq/tx"), boards)
@@ -359,13 +426,12 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
             bi, board = pair
             attempt(_rpc, board, "iq/tx", {"muted": True})
             replay_lengths = {}
-            for transmitter in prepared:
-                if transmitter.host == board.host:
-                    length = tx_states[bi]["sensors"][transmitter.antid]["samples"]
-                    # Isolate restore requests after failures so a failed
-                    # sensor never prevents its neighbours from being restored.
-                    key = (length, None if success else transmitter.antid)
-                    replay_lengths.setdefault(key, []).append(transmitter.antid)
+            for transmitter in prepared[board.host]:
+                length = tx_states[bi]["sensors"][transmitter.antid]["samples"]
+                # Isolate restore requests after failures so a failed
+                # sensor never prevents its neighbours from being restored.
+                key = (length, None if success else transmitter.antid)
+                replay_lengths.setdefault(key, []).append(transmitter.antid)
             for (length, _), antennas in replay_lengths.items():
                 attempt(_waveform, board, {"type": "restore", "samples": length, "antennas": sorted(antennas)}, timeout, wait=capture.wait)
             keys = ("antid", "output", "amplitude", "rf_gain")

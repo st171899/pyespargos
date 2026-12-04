@@ -13,6 +13,7 @@ from .iq_tx_control import _rpc, estimated_playback_sample
 from .iq_stream_protocol import Command
 from .stream_sources import Stream
 from .steering import Beamspace, Weights, antenna_weight
+from .sensor import format_sensor
 
 _PAYLOAD_BYTES = 1024
 _BEST_EFFORT = 1
@@ -104,7 +105,7 @@ class IQTxStream:
                 state = transmitter.states[bi]
                 for a in ids:
                     sensor = state["sensors"][a]
-                    label = f"{board.host}/{a}"
+                    label = format_sensor(board, a)
                     if sensor["applied_mode"] != "iq_tx":
                         raise ValueError(f"{label}: sensor mode is {sensor['applied_mode']}. Select IQ TX for this sensor before streaming.")
                     if sensor["applied_sample_rate_hz"] != self.RATE:
@@ -180,11 +181,11 @@ class IQTxStream:
             for a, boot in zip(ids, boots):
                 state = states[a]
                 if not state["available"] or state["boot_id"] != boot:
-                    raise RuntimeError(f"{board.host}/{a}: sensor restarted or streaming status disappeared")
+                    raise RuntimeError(f"{format_sensor(board, a)}: sensor restarted or streaming status disappeared")
                 if not opening and state["session"] != self.session:
-                    raise RuntimeError(f"{board.host}/{a}: stream session changed")
+                    raise RuntimeError(f"{format_sensor(board, a)}: stream session changed")
                 if not opening and state["state"] == "closed":
-                    raise RuntimeError(f"{board.host}/{a}: stream closed on sensor")
+                    raise RuntimeError(f"{format_sensor(board, a)}: stream closed on sensor")
                 if state["session"] == self.session and (state["state"] == "fault" or state["error"]):
                     detail = {0x101: "insufficient sensor memory", 0x107: "stream start or refill deadline missed", 0x10C: "input FIFO underrun"}.get(state["error"], "stream configuration/state error")
                     if state["error"] == 0x106:
@@ -194,7 +195,7 @@ class IQTxStream:
                                 detail += " To play a cyclic waveform alongside the stream, set Sample rate to 8 kSa/s on IQ Transmit Streaming." " To keep this input rate, set Cyclic beams to 0 on IQ Transmission."
                         else:
                             detail = f"Sensor rejected the {self.mode} stream at {self.sample_rate_hz:g} symbols/s with the prepared waveform."
-                    raise RuntimeError(f"{board.host}/{a}: {detail} ({state['error']:#x})")
+                    raise RuntimeError(f"{format_sensor(board, a)}: {detail} ({state['error']:#x})")
                 result.append(dict(state))
         return result
 
@@ -206,7 +207,7 @@ class IQTxStream:
             if all(map(predicate, states)):
                 return states
             if time.monotonic() >= deadline:
-                sensors = (f"{board.host}/{a}" for board, ids, _ in self.targets for a in ids)
+                sensors = (format_sensor(board, a) for board, ids, _ in self.targets for a in ids)
                 missing = ", ".join(label for label, state in zip(sensors, states) if not predicate(state))
                 raise TimeoutError(f"Timed out waiting for sensor stream acknowledgement from {missing}")
             time.sleep(0.02)
@@ -446,9 +447,9 @@ class IQTxStream:
                 sensors = state["sensors"]
                 for a in ids:
                     if not sensors[a]["enabled"]:
-                        raise ValueError(f"{board.host}/{a}: TX replay is stopped. Start playback on IQ Transmission and retry.")
+                        raise ValueError(f"{format_sensor(board, a)}: TX replay is stopped. Start playback on IQ Transmission and retry.")
                     if not sensors[a]["sync_seq"]:
-                        raise ValueError(f"{board.host}/{a}: sensor timing is unsynchronized. Run Calibrate array before streaming.")
+                        raise ValueError(f"{format_sensor(board, a)}: sensor timing is unsynchronized. Run Calibrate array before streaming.")
                     sequences.add(sensors[a]["sync_seq"])
                     positions.append((estimated_playback_sample(sensors[a]), read_started))
                 plans.append((target, [s["epoch"] for s in sensors]))

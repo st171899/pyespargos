@@ -17,6 +17,7 @@ from .iq_stream_protocol import Command, HEADER, MAGIC, VERSION
 from .iq_tx_control import _rpc, _wait, estimated_playback_sample
 from .steering import Beamspace, Weights, antenna_weight
 from .stream_sources import Stream
+from .sensor import format_sensor
 
 _ASAP = 2**64 - 1
 _MAX_SAMPLE = 2**53
@@ -223,7 +224,7 @@ class SteeringProgram:
             except TimeoutError:
                 sensors = progress(_rpc(board, "iq/tx"))
                 if attempt:
-                    details = ", ".join(f"{a}: {s['steer_stored_rows']}/{self.rows}, error {s['steer_program_error']:#x}" for a, s in zip(antennas, sensors))
+                    details = ", ".join(f"{format_sensor(board, a)}: {s['steer_stored_rows']}/{self.rows}, error {s['steer_program_error']:#x}" for a, s in zip(antennas, sensors))
                     raise TimeoutError(f"{board.host}: steering table was not acknowledged ({details})") from None
                 # A controller write acknowledges forwarding. If a sensor missed a
                 # UART chunk, resume at its cursor using the original chunk boundaries.
@@ -321,17 +322,17 @@ class SteeringRun:
             s = state["sensors"][a]
             epoch, generation, _ = self._targets[board, a]
             if (s.get("boot_id"), s.get("applied_generation"), s.get("epoch")) != (scene.generations[board, a][0], generation, epoch):
-                raise RuntimeError(f"{board.host} antenna {a}: steering scene changed")
+                raise RuntimeError(f"{format_sensor(board, a)}: steering scene changed")
             if s["steer_finished"] == self.id:
                 continue
             if s.get("steer_rejected_owner") == self.id:
-                raise RuntimeError(f"{board.host} antenna {a}: steering request rejected ({s['steer_rejected_error']:#x})")
+                raise RuntimeError(f"{format_sensor(board, a)}: steering request rejected ({s['steer_rejected_error']:#x})")
             if s.get("steer_cancelled") == self.id:
-                raise RuntimeError(f"{board.host} antenna {a}: steering run cancelled")
+                raise RuntimeError(f"{format_sensor(board, a)}: steering run cancelled")
             if s["steer_id"] == self.id and s["steer_error"]:
-                raise RuntimeError(f"{board.host} antenna {a}: steering error {s['steer_error']:#x}")
+                raise RuntimeError(f"{format_sensor(board, a)}: steering error {s['steer_error']:#x}")
             if self._armed and s["steer_id"] != self.id:
-                raise RuntimeError(f"{board.host} antenna {a}: steering run superseded")
+                raise RuntimeError(f"{format_sensor(board, a)}: steering run superseded")
             complete &= s["steer_id"] == self.id and not finished
         return complete
 
@@ -397,17 +398,17 @@ class SteeringUpdate:
                 for a in scene.beams[board]:
                     s = state["sensors"][a]
                     if s["boot_id"] != scene.generations[board, a][0]:
-                        raise RuntimeError(f"{board.host} antenna {a} restarted")
+                        raise RuntimeError(f"{format_sensor(board, a)} restarted")
                     owner, expected = self._receipts[board, a]
                     if s.get("steer_rejected_owner") == owner and s["steer_rejected_ordinal"] == expected:
-                        raise RuntimeError(f"{board.host} antenna {a}: steering update rejected ({s['steer_rejected_error']:#x})")
+                        raise RuntimeError(f"{format_sensor(board, a)}: steering update rejected ({s['steer_rejected_error']:#x})")
                     if s["steer_id"] == owner and s["steer_error"]:
-                        raise RuntimeError(f"{board.host} antenna {a}: steering error {s['steer_error']:#x}")
+                        raise RuntimeError(f"{format_sensor(board, a)}: steering error {s['steer_error']:#x}")
                     if s["steer_last_owner"] != owner:
                         complete = False
                         continue
                     if s["steer_last_ordinal"] > expected:
-                        raise RuntimeError(f"{board.host} antenna {a}: a later steering update has already applied")
+                        raise RuntimeError(f"{format_sensor(board, a)}: a later steering update has already applied")
                     complete &= s["steer_last_ordinal"] == expected
                 return complete
 

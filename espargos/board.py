@@ -301,6 +301,12 @@ class Board(object):
             self.close()
             raise
 
+    @property
+    def ip_address(self) -> str | None:
+        """Return the numeric address of the last HTTP connection."""
+        peer = getattr(self, "_http_peer", None)
+        return peer[1][0] if peer is not None else None
+
     def _identify(self):
         if uart.is_uart_host(self.host):
             self._transport_kind = "uart"

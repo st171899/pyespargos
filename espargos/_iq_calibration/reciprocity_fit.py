@@ -43,8 +43,9 @@ def _fit_link(frequencies, response, bin_hz):
 class DisconnectedLinks(RuntimeError):
     """Accepted reciprocal measurements do not connect the selected sensors."""
 
-    def __init__(self, components):
-        super().__init__(f"Reciprocal links do not connect every selected transmitter (components={components})")
+    def __init__(self, components, *, label_sensor=str):
+        groups = ", ".join("[" + ", ".join(map(label_sensor, group)) + "]" for group in components)
+        super().__init__(f"Reciprocal links do not connect every selected transmitter (groups: {groups})")
         self.components = components
 
 
@@ -81,15 +82,25 @@ def _links(frequencies, response, valid):
     return links
 
 
-def _residuals(links, phase, delay):
+def _residuals(links, phase, delay, target_count=None):
     # phase is in radians and delay in samples, in the measured-link convention.
     p = [np.angle(np.exp(1j * (value - phase[i] + phase[j]))) for i, j, value, _, _ in links]
     d = [value - delay[i] + delay[j] for i, j, _, value, _ in links]
-    return {
+    result = {
         "links": len(links),
         "phase_residual_deg": float(np.rad2deg(np.sqrt(np.mean(np.square(p))))) if p else 0.0,
         "delay_residual_samples": float(np.sqrt(np.mean(np.square(d)))) if d else 0.0,
     }
+    if links:
+        endpoints = np.asarray([(i, j) for i, j, *_ in links]).ravel()
+        counts = np.bincount(endpoints, minlength=len(phase))
+        result["minimum_sensor_links"] = int(counts[:target_count].min())
+        for key, errors in (("phase_residual_deg", np.rad2deg(p)), ("delay_residual_samples", d)):
+            power = np.bincount(endpoints, np.repeat(np.square(errors), 2), minlength=len(phase))
+            result["worst_sensor_" + key] = float(np.sqrt((power / counts)[:target_count]).max())
+    else:
+        result.update(minimum_sensor_links=0, worst_sensor_phase_residual_deg=0.0, worst_sensor_delay_residual_samples=0.0)
+    return result
 
 
 def fit_links(frequencies, response, valid):
@@ -129,9 +140,9 @@ def fit_links(frequencies, response, valid):
     return -np.rad2deg(phase), delay, _residuals(links, phase, delay)
 
 
-def validate_links(frequencies, response, valid, phase_deg, delay_samples):
+def validate_links(frequencies, response, valid, phase_deg, delay_samples, *, target_count=None):
     """Check fixed corrections against separate captures, without refitting."""
-    return _residuals(_links(frequencies, response, valid), -np.deg2rad(phase_deg), delay_samples)
+    return _residuals(_links(frequencies, response, valid), -np.deg2rad(phase_deg), delay_samples, target_count)
 
 
 def additional_reference(components, measured, valid):

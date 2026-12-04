@@ -313,6 +313,9 @@ take fresh captures in place when a receive board's phase moves between
 capture sets. The reciprocal fit is still checked against independent
 captures. When TX and RX share a board, initial synchronization
 uses a shared board grid and may require a coordinated TX/RX measurement.
+With a single transmit antenna, calibration verifies the grid and replay
+timestamp. That antenna defines the relative TX phase and delay, and
+range zero is still measured against the active receivers.
 
 All TX settings are available in the tab. The earlier TX command-line options
 remain optional initial values for scripted launches, including
@@ -325,6 +328,9 @@ retain calibration when boot IDs and replay origins still match. Frequency,
 RF path and filter, sensor roles, or a changed hardware replay length can
 require a new measurement. Calibration temporarily uses interval captures and
 restores the operating trigger afterward.
+When a board returns to RX, it inherits the active aperture's sampling rate,
+filter, and capture mode. If TX spans multiple configured physical apertures,
+the same beam settings are applied using each aperture's local geometry.
 
 TX and RX phase calibration align channels within each aperture. Range-zero
 calibration also measures the common offset between the TX replay and RX sample
@@ -387,22 +393,29 @@ The timing measurement subtracts modeled cable and board-trace propagation
 delays, using the YAML cable lengths and velocity factors. It restores the
 prepared chirps, replay length, RX gain, capture settings, and RF routing.
 
-With more than three calibrated transmitters and a common reference path, the
-analyzer first uses the library's group timing method. On a reference-only
-setup with separate apertures, a cold reciprocity calibration synchronizes
+On a reference-only setup with separate apertures, a cold reciprocity calibration synchronizes
 and fits both apertures from one reference onset. Reciprocity then uses
 alternating transmit/receive rounds because the sensors are half duplex.
+An existing common reference grid can be reused when the controller sequence
+and sensor boot status match. A fresh broadband fit and independent
+validation are still required when remeasuring on that grid.
+Over-the-air reciprocity reserves a separate capture set for validation and
+checks the residual across the array and at each transmitter. Within a pilot
+round, only receiver boards with unstable captures are measured again.
+After moving some receivers to TX in Interval mode, the analyzer retains
+the other RX corrections if fresh packets match their calibrated epochs.
 
-For over-the-air range zero with more than three TX channels, including
+For range zero with more than three TX channels, including
 boards that share TX and RX roles, the analyzer first measures a dense
 OFDM pilot to locate the absolute peak within the replay period. The TX
 boards then take turns sending up to eight interleaved combs. Every RX
 board captures each round simultaneously. Each comb supplies an independent
 delay for its transmitter. The dense pilot resolves the comb ambiguities,
-and a second set of captures checks each delay. A failed comb is measured
-again with a dense pilot from that transmitter only. If timing still
-fails, eligible separate apertures can try a shared estimate from
-representative antennas before the individual-transmitter sweep. The log
+and a second set of captures checks each delay. When most combs on a board
+fail near the common anchor, one dense probe from that board supplies a
+local anchor for checking the stored captures again. Remaining failed combs
+receive individual dense probes. If timing still fails, the analyzer measures
+every transmitter individually. The log
 records the time spent before a fallback and identifies missing or clipped
 captures, unstable comb estimates, or unsupported replay settings.
 Per-transmitter timing starts at 24 dB

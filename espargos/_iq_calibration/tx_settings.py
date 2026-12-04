@@ -1,12 +1,13 @@
 """Board settings shared by monitor and reciprocity TX calibration."""
 
+import logging
+
 from ..iq_tx_control import _rpc
 from .reference import _map
 
 
 def snapshot(boards):
-    rx = _map(lambda board: board.iq.get_config(), boards)
-    tx = _map(lambda board: _rpc(board, "iq/tx"), boards)
+    rx, tx = zip(*_map(lambda board: (board.iq.get_config(), _rpc(board, "iq/tx")), boards))
     return rx, tx
 
 
@@ -20,7 +21,27 @@ def prepare_board(board, modes, antennas, bandwidth_mhz, *, silence=(), frequenc
     # RX-only boards still change mode. Firmware accepts an omitted list.
     if transmitters:
         settings["transmitters"] = transmitters
-    _rpc(board, "iq/tx", {"muted": True, "modes": modes, **settings})
+    payload = {"muted": True, "modes": modes, **settings}
+    try:
+        _rpc(board, "iq/tx", payload)
+    except TimeoutError:
+        # A timed-out POST can already have changed the controller's state.
+        # Check it before resending this muted, absolute configuration.
+        logger = logging.getLogger("pyespargos.tx_calibration")
+        try:
+            state = _rpc(board, "iq/tx")
+            applied = all(state.get(key) == value for key, value in payload.items() if key != "transmitters")
+            applied = applied and all(
+                all(state["sensors"][entry["antid"]].get(key) == value for key, value in entry.items())
+                for entry in transmitters
+            )
+            if applied:
+                logger.info("%s: muted TX calibration setup verified after HTTP timeout", board.host)
+            else:
+                logger.info("%s: retrying muted TX calibration setup after HTTP timeout", board.host)
+                _rpc(board, "iq/tx", payload)
+        except TimeoutError as error:
+            raise TimeoutError(f"{board.host}: controller did not respond during muted TX calibration setup") from error
 
 
 def restore_tx(board, saved, *, calibration=None):

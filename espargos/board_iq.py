@@ -12,7 +12,7 @@ import time
 from typing import Any, Callable
 
 from espargos.board import BoardCapability, SensorMessageSubscription
-from espargos.sensor import SensorMessage
+from espargos.sensor import SensorMessage, format_sensor
 
 from .iq_rx_stream import IQStreamPacket, IQ_RX_STREAM_TYPE_HEADER
 from .iq_packet import (
@@ -80,7 +80,8 @@ class IQCapability(BoardCapability):
                 return generation
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError(f"IQ generation {generation} unconfirmed on sensors {pending}")
+                missing = ", ".join(format_sensor(self._board, a) for a in pending)
+                raise TimeoutError(f"IQ generation {generation} unconfirmed on sensors {missing}")
             time.sleep(min(0.1, remaining))
 
     def get_rx_status(self) -> dict:

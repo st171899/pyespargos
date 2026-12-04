@@ -247,7 +247,8 @@ def measure(receiver, scope, center, rate, backoff, timeout, bandwidth=None, bel
     if residual > 0.15:
         pilot, channel = np.unravel_index(errors.argmax(), errors.shape)
         bi, row, col = np.argwhere(scope.mask)[channel]
-        raise RuntimeError(f"Narrowband reference validation residual {residual:.3f} rad on " f"{receiver.boards[bi].host} row {row}, column {col} at {f[pilot]:+.0f} Hz")
+        sensor = scope.label_sensor(8 * bi + 4 * row + col)
+        raise RuntimeError(f"Narrowband reference validation residual {residual:.3f} rad on {sensor} at {f[pilot]:+.0f} Hz")
     delay, phi = (np.full(scope.mask.shape, np.nan) for _ in range(2))
     delay[scope.mask], phi[scope.mask] = slope / (2 * np.pi), intercept
     return delay, phi, np.where(scope.mask, epochs[0], 0).tobytes(), origins[0]

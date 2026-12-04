@@ -9,6 +9,7 @@ import numpy as np
 
 from ..board import EspargosHTTPStatusError
 from ..iq_packet import IQChunkPacket, IQ_CHUNK_TYPE_HEADER, IQ_CHUNK_FLAG_REFERENCE, IQ_CHUNK_FLAG_REFERENCE_READY
+from ..sensor import format_sensor
 
 REFERENCE = IQ_CHUNK_FLAG_REFERENCE
 READY = IQ_CHUNK_FLAG_REFERENCE_READY
@@ -21,10 +22,36 @@ REFERENCE_THRESHOLD = 48
 REFERENCE_BACKOFF = 0
 
 
+class ReferenceMeasurementError(RuntimeError):
+    def __init__(self, message, *, level=None, sensors=()):
+        super().__init__(message)
+        self.level = level
+        self.sensors = tuple(sensors)
+
+
+class ReferenceReadinessError(ReferenceMeasurementError):
+    def __init__(self, message, silent_boards):
+        super().__init__(message)
+        self.silent_boards = silent_boards
+
+
+def sensor_label(board, antid):
+    """Display a controller address and its firmware antenna ID."""
+    return format_sensor(board, antid)
+
+
+def reconnect_stream(board, transports, logger):
+    logger.info("Reconnecting %s sensor stream after no IQ packets", board.host)
+    board.stop()
+    board.start(transports=transports)
+
+
 def _map(function, values):
     """Independent controller operations, joined before returning or raising."""
     values = list(values)
-    with ThreadPoolExecutor(max_workers=max(1, len(values))) as executor:
+    if len(values) < 2:
+        return [function(value) for value in values]
+    with ThreadPoolExecutor(max_workers=len(values)) as executor:
         return list(executor.map(function, values))
 
 
@@ -227,7 +254,7 @@ class _ReferenceOnsetMismatch(RuntimeError):
     """At least one receiver captured a different waveform at the trigger."""
 
 
-def acquire_grid(pool, center, timeout=3.0, scope=None):
+def acquire_grid(pool, center, timeout=3.0, scope=None, *, threshold=REFERENCE_THRESHOLD):
     """Acquire the wideband onset, then restore the operating receive filters.
 
     The firmware onset qualifier distinguishes REF from WiFi by its energy
@@ -246,13 +273,14 @@ def acquire_grid(pool, center, timeout=3.0, scope=None):
         changed = [(board, bandwidth) for board, bandwidth in zip(boards, bandwidths) if 0 < bandwidth < 40]
         _map(lambda pair: pair[0].iq.set_config({"filter_bw_mhz": 40}), changed)
         try:
-            return _acquire_grid(pool, center, timeout, scope)
+            settings = {"threshold": threshold} if threshold != REFERENCE_THRESHOLD else {}
+            return _acquire_grid(pool, center, timeout, scope, **settings)
         except _ReferenceOnsetMismatch as error:
             # An antenna signal leaking through the RF switch can arm one
             # receiver before the wired REF gate opens. Retry at a higher
             # trigger level, keeping the same timing and validation criteria.
             pool._logger.info("Retrying with a higher REF onset threshold: %s", error)
-            return _acquire_grid(pool, center, timeout, scope, threshold=2 * REFERENCE_THRESHOLD)
+            return _acquire_grid(pool, center, timeout, scope, threshold=2 * threshold)
     finally:
         errors = []
         def restore_filter(pair):
@@ -273,6 +301,7 @@ def _acquire_grid(pool, center, timeout=3.0, scope=None, *, threshold=REFERENCE_
     scope = scope or CalibrationScope(pool)
     count = len(pool.boards)
     ready, snapshots, generations = {}, {}, {}
+    observed_boards = set()
     changed = threading.Condition()
     subscriptions = []
 
@@ -281,10 +310,11 @@ def _acquire_grid(pool, center, timeout=3.0, scope=None, *, threshold=REFERENCE_
             p = IQChunkPacket(message.payload)
         except ValueError:
             return
-        if not p.flags & (REFERENCE | READY):
-            return
         key = (board_index, message.antenna_id)
         with changed:
+            observed_boards.add(board_index)
+            if not p.flags & (REFERENCE | READY):
+                return
             if p.flags & READY:
                 ready[key] = p.config_generation
             elif p.capture_chunk_offset < 4:
@@ -302,8 +332,11 @@ def _acquire_grid(pool, center, timeout=3.0, scope=None, *, threshold=REFERENCE_
                     pool._logger.debug("REF timeout: generations=%s, ready=%s, captured=%s", generations, ready, captured)
                     if not missing:
                         missing = [(bi, a) for bi, a in scope.pairs if len(snapshots.get(((bi, a), generations.get(bi)), {})) != 4]
-                    antennas = ", ".join(f"{pool.boards[bi].host}/{a}" for bi, a in missing)
-                    raise RuntimeError(f"Broadband sync timed out waiting for {detail}: {antennas}")
+                    antennas = ", ".join(sensor_label(pool.boards[bi], a) for bi, a in missing)
+                    message = f"Broadband sync timed out waiting for {detail}: {antennas}"
+                    if detail == "quiet REF readiness":
+                        raise ReferenceReadinessError(message, set(scope.active) - observed_boards)
+                    raise ReferenceMeasurementError(message, level="weak")
                 changed.wait(left)
 
     try:
@@ -316,7 +349,8 @@ def _acquire_grid(pool, center, timeout=3.0, scope=None, *, threshold=REFERENCE_
         configs = dict(zip(scope.active, _map(lambda i: pool.boards[i].iq.get_config(), scope.active)))
         generations = {i: cfg["config_generation"] for i, cfg in configs.items()}
         wait(lambda: all(ready.get((bi, a)) == generations[bi] for bi, a in scope.pairs), "quiet REF readiness")
-        boots = {i: pool.boards[i].iq.get_rx_status()["boot_ids"] for i, cfg in configs.items() if cfg.get("format_version", 0) >= 4}
+        boots = dict(_map(lambda i: (i, pool.boards[i].iq.get_rx_status()["boot_ids"]),
+                          [i for i, cfg in configs.items() if cfg.get("format_version", 0) >= 4]))
         pool.master_board._resources.command("reference/iq/gate", {"open": True})
         wait(lambda: all(len(snapshots.get(((bi, a), generations[bi]), {})) == 4 for bi, a in scope.pairs), "reference onset snapshots")
         ref_bi, ref_a = scope.pairs[0]
@@ -332,7 +366,7 @@ def _acquire_grid(pool, center, timeout=3.0, scope=None, *, threshold=REFERENCE_
                 try:
                     lag, score = relative_lag(samples, reference, packets[0].producer_wake_write_ptr - ref_edge)
                 except RuntimeError as error:
-                    raise _ReferenceOnsetMismatch(f"{pool.boards[bi].host} antenna {a} at {center / 1e6:g} MHz: {error}") from error
+                    raise _ReferenceOnsetMismatch(f"{sensor_label(pool.boards[bi], a)} at {center / 1e6:g} MHz: {error}") from error
                 values[a] = packets[0].fire_time_ns + round(lag * 1e9 / 80e6)
                 scores.append(score)
             anchors.append(values)
@@ -427,32 +461,44 @@ def collect(pool, count=16, timeout=3.0, seqs=None, mask=None, *, retry_gain=Fal
         if len(clusters) < count:
             detail = ", ".join(f"{n} {reason}" for reason, n in rejected.items() if n)
             detail = f"; rejected captures: {detail}" if detail else ""
-            raise RuntimeError(f"Only {len(clusters)}/{count} synchronized broadband snapshots received{detail}")
+            level = max(("clipped", "weak"), key=rejected.get)
+            raise ReferenceMeasurementError(
+                f"Only {len(clusters)}/{count} synchronized broadband snapshots received{detail}",
+                level=level if rejected[level] and rejected[level] >= sum(rejected.values()) / 2 else None,
+            )
         return clusters[:count]
     finally:
         pool.remove_callback(handle)
 
 
-def fit(clusters, ref_flat, mask=None):
-    """Coherence-selected cross-spectral phase and delay, in sample units."""
-    x = np.stack([c.iq.reshape(-1, 256) for c in clusters])
-    selected = np.ones(x.shape[1], bool) if mask is None else np.asarray(mask).reshape(-1)
+def fit(clusters, ref_flat, mask=None, *, max_delay_samples=31.5, label_sensor=str):
+    """Fit cross-spectral phase and delay, using sensor labels in diagnostics."""
+    size = clusters[0].iq.size // 256
+    selected = np.arange(size) if mask is None else np.flatnonzero(mask)
+    ref = int(np.searchsorted(selected, ref_flat))
+    if ref == len(selected) or selected[ref] != ref_flat:
+        raise ValueError("Reference antenna is outside the calibration scope")
+    x = np.stack([c.iq.reshape(-1, 256)[selected] for c in clusters])
     x -= np.mean(x, axis=-1, keepdims=True)
     F = np.fft.fftshift(np.fft.fft(x * np.hanning(256), axis=-1), axes=-1)
-    cross = np.mean(F * np.conj(F[:, ref_flat : ref_flat + 1]), axis=0)
+    cross = np.mean(F * np.conj(F[:, ref : ref + 1]), axis=0)
     power = np.mean(np.abs(F) ** 2, axis=0)
-    coherence = np.abs(cross) ** 2 / np.maximum(power * power[ref_flat], 1e-20)
+    coherence = np.abs(cross) ** 2 / np.maximum(power * power[ref], 1e-20)
+    # A narrow interferer can dominate the peak power and phase slope even
+    # when the broadband reference is otherwise usable. Reject strong lines
+    # and their Hann-window leakage before evaluating the usual fit gates.
+    peak_floor = np.partition(power, -8, axis=-1)[:, -8:]
+    lines = (power > 0.10 * power.sum(axis=-1, keepdims=True)) & (power > 12 * peak_floor[:, :1])
+    nearby_lines = np.logical_or.reduce([np.roll(lines, offset, axis=-1) for offset in range(-3, 4)])
+    usable = ~(nearby_lines | nearby_lines[ref])
     f = np.fft.fftshift(np.fft.fftfreq(256))
-    taus, phases, qualities = [], [], []
-    for a, z in enumerate(cross):
-        if not selected[a]:
-            taus.append(np.nan)
-            phases.append(np.nan)
-            qualities.append(np.nan)
-            continue
-        valid = (coherence[a] > 0.75) & (power[a] > np.max(power[a]) * 0.01) & (np.abs(f) > 2 / 256)
+    taus, phases, qualities = np.full((3, size), np.nan)
+    weak = []
+    for a, z, p, c, clean in zip(selected, cross, power, coherence, usable):
+        valid = clean & (c > 0.75) & (p > p[clean].max(initial=0) * 0.01) & (np.abs(f) > 2 / 256)
         if np.count_nonzero(valid) < 8 or np.ptp(f[valid]) < 0.08:
-            raise RuntimeError(f"Sensor {a}: insufficient coherent reference bandwidth")
+            weak.append(int(a))
+            continue
         zz, ff = z[valid], f[valid]
         # Estimate the slope from the closest coherent frequency pairs, then
         # remove it before unwrapping across gaps (including excluded DC).
@@ -464,9 +510,10 @@ def fit(clusters, ref_flat, mask=None):
         tau = tau0 + slope / (2 * np.pi)
         response = np.sum(zz * np.exp(-2j * np.pi * ff * tau))
         quality = abs(response) / np.sum(np.abs(zz))
-        if quality < 0.95 or abs(tau) > 31.5:
-            raise RuntimeError(f"Sensor {a}: reference delay fit failed (delay {tau:.2f}, coherence {quality:.3f})")
-        taus.append(tau)
-        phases.append(np.angle(response))
-        qualities.append(quality)
-    return np.array(taus), np.array(phases), np.array(qualities)
+        if quality < 0.95 or abs(tau) > max_delay_samples:
+            raise ReferenceMeasurementError(f"Sensor {label_sensor(a)}: reference delay fit failed (delay {tau:.2f}, coherence {quality:.3f})")
+        taus[a], phases[a], qualities[a] = tau, np.angle(response), quality
+    if weak:
+        lanes = ", ".join(map(label_sensor, weak))
+        raise ReferenceMeasurementError(f"Sensors {lanes} have insufficient coherent reference bandwidth", level="weak", sensors=weak)
+    return taus, phases, qualities

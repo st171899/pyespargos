@@ -424,7 +424,7 @@ Common.ESPARGOSApplication {
 							spacing: 4
 
 							Label {
-								text: "Antenna " + antennaPanel.antid
+								text: backend.rxSensorLabels[antennaPanel.antid] || ""
 								color: window.antennaColor(antennaPanel.antid)
 								font.bold: true
 								font.pixelSize: 13

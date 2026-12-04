@@ -67,7 +67,7 @@ def snapshot(pool, tx_result=None, method="rx", scope=None):
     return result
 
 
-def calibrate(pool, *, method="monitor", path="reference", scope=None, **kwargs):
+def calibrate(pool, *, method="monitor", path="reference", scope=None, reference_attempts=None, **kwargs):
     """Calibrate current IQ TX sensors, preserving waveforms and receiver roles.
 
     ``monitor`` needs a bidirectional RF path back to the master controller.
@@ -80,14 +80,15 @@ def calibrate(pool, *, method="monitor", path="reference", scope=None, **kwargs)
         raise ValueError("method must be monitor or reciprocity")
     if path not in ("reference", "antenna_l", "antenna_r") or method == "monitor" and path != "reference":
         raise ValueError("Monitor calibration requires reference; reciprocity also supports antenna_l/antenna_r")
+    attempts = {} if reference_attempts is None else {"reference_attempts": reference_attempts}
     if method == "monitor":
         from .monitor import calibrate as run
 
-        result = run(pool, scope=scope, **kwargs)
+        result = run(pool, scope=scope, **kwargs, **attempts)
     else:
         from .reciprocity import calibrate as run
 
-        result = run(pool, pilot_output=path, scope=scope, **kwargs)
+        result = run(pool, pilot_output=path, scope=scope, **kwargs, **attempts)
     try:
         if result.get("_refine_rx"):
             from ..iq_rx_refinement import calibrate_receivers

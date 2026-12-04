@@ -4,9 +4,28 @@ import numpy as np
 
 from ._iq_calibration import reference as iq_reference
 from ._iq_calibration.capture import _Captures, _grid_origin
-from .iq_tx_control import _rpc
+from .iq_tx_control import CalibrationMeasurementError, _rpc
 from .iq_packet import DECIM_TO_FS, IQ_SYNC_INFO_FIRE_TIME_VALID, IQ_SYNC_INFO_GRID_SYNCED
 from .sensor_calibration import SensorCalibration, compute_reference_path_delays, ClockReferenceScope
+
+
+def _fit_restored_grid(pool, mask, timeout, *, retry_gain, label_sensor=str):
+    # A helper switching back to RX can move its origin relative to the
+    # aperture. This fit uses the existing synchronized grid, so it can
+    # accommodate more delay than a fresh onset fit (still below FFT wrap).
+    ref = int(np.flatnonzero(mask)[0])
+    fits = []
+    for _ in range(2):
+        frames = iq_reference.collect(pool, count=32, timeout=timeout, mask=mask, retry_gain=retry_gain)
+        fits.append((frames[0], iq_reference.fit(frames, ref, mask=mask, max_delay_samples=63.5,
+                                                label_sensor=label_sensor)))
+    (training, (tau, phi, quality)), (validation, (tau2, phi2, _)) = fits
+    if not np.array_equal(training.fire_time_ns[mask], validation.fire_time_ns[mask]):
+        raise iq_reference.ReferenceMeasurementError("RX capture epoch changed during final calibration")
+    residual = np.abs(np.angle(np.exp(1j * (phi2 - phi)))) + np.pi * np.abs(tau2 - tau) * (36e6 / 80e6)
+    if np.nanmax(residual) > 0.30:
+        raise iq_reference.ReferenceMeasurementError(f"Final RX phase/time validation residual {np.nanmax(residual):.3f} rad")
+    return training.grid_origin_ns[mask], tau[mask.ravel()], phi[mask.ravel()], np.nanmin(quality), np.nanmax(residual)
 
 
 def calibrate_receivers(pool, center, timeout=10.0, rx_gain=None, cable_lengths=None, cable_velocity_factors=None, scope=None):
@@ -55,8 +74,8 @@ def calibrate_receivers(pool, center, timeout=10.0, rx_gain=None, cable_lengths=
     try:
         states = iq_reference._map(lambda b: _rpc(b, "iq/tx"), boards)
         iq_reference._map(lambda b: _rpc(b, "iq/tx", {"muted": True}), [boards[bi] for bi in scope.active])
-        external = pool.master_board.wifi_rx.get_config()["calib-source"] != 0
-        gain = rx_gain if rx_gain is not None else (iq_reference.REFERENCE_EXTERNAL_RX_GAIN if external else iq_reference.REFERENCE_RX_GAIN)
+        gain = iq_reference.reference_gain(pool, rx_gain)
+        adjust_gain = getattr(pool, "gain_phase_compensation", True)
 
         def prepare(pair):
             bi, board = pair
@@ -64,7 +83,7 @@ def calibrate_receivers(pool, center, timeout=10.0, rx_gain=None, cable_lengths=
             if mask[bi].any():
                 board.iq.set_config(
                     {
-                        "receivers": [dict(antid=a, **({"gain_mode": "manual", "rx_gain": gain} if getattr(pool, "gain_phase_compensation", True) else {})) for a, mode in enumerate(config["modes"]) if mode == "iq_rx" and a in scope.ids[bi]],
+                        "receivers": [dict(antid=a, **({"gain_mode": "manual", "rx_gain": gain} if adjust_gain else {})) for a, mode in enumerate(config["modes"]) if mode == "iq_rx" and a in scope.ids[bi]],
                         "rf_switch": 1,
                         "adc_decimation": 1,
                         "trigger": {"mode": "interval", "interval_chunks": 8192, "burst_chunks": 4},
@@ -73,20 +92,24 @@ def calibrate_receivers(pool, center, timeout=10.0, rx_gain=None, cable_lengths=
 
         iq_reference._map(prepare, enumerate(boards))
         pool.master_board.iq.set_reference("iq", center, iq_reference.REFERENCE_BACKOFF)
-        pool.clear_chunks()
-        training = iq_reference.collect(pool, count=32, timeout=timeout, mask=mask)
-        ref = int(np.flatnonzero(mask)[0])
-        tau, phi, quality = (values[mask.ravel()] for values in iq_reference.fit(training, ref, mask=mask))
-        validation = iq_reference.collect(pool, count=32, timeout=timeout, mask=mask)
-        tau2, phi2, _ = (values[mask.ravel()] for values in iq_reference.fit(validation, ref, mask=mask))
-        if not np.array_equal(training[0].fire_time_ns[mask], validation[0].fire_time_ns[mask]):
-            raise RuntimeError("RX capture epoch changed during final calibration")
-        residual = np.abs(np.angle(np.exp(1j * (phi2 - phi)))) + np.pi * np.abs(tau2 - tau) * (36e6 / 80e6)
-        if residual.max() > 0.30:
-            raise RuntimeError(f"Final RX phase/time validation residual {residual.max():.3f} rad")
+        for attempt in range(2):
+            pool.clear_chunks()
+            try:
+                training_grid, tau, phi, quality, residual = _fit_restored_grid(
+                    pool, mask, min(2.0, timeout) if not attempt else timeout,
+                    retry_gain=adjust_gain and rx_gain is None and not attempt,
+                    label_sensor=scope.label_sensor,
+                )
+                break
+            except iq_reference.ReferenceMeasurementError as error:
+                if attempt:
+                    raise CalibrationMeasurementError(f"Final RX reference failed: {error}") from error
+                pool._logger.info("Retrying final RX reference on the existing grid: %s", error)
+                if adjust_gain and rx_gain is None and error.level:
+                    gain += -6 if error.level == "clipped" else 6
+                    iq_reference._map(prepare, enumerate(boards))
         # Obtain the measured full-rate grid before restoring capture rate and
         # trigger; both can re-fire the RX engines independently of TX.
-        training_grid = training[0].grid_origin_ns[mask]
         # Keep deterministic interval packets until timing has been read.
         # Accumulation emits no ordinary chunks; Signal may never fire.
         # Trigger-only changes do not restart the RX sample engines.
@@ -112,7 +135,7 @@ def calibrate_receivers(pool, center, timeout=10.0, rx_gain=None, cable_lengths=
         for sensor, position in positions.items():
             packet = frames[sensor][0][0]
             if packet.sync_info & required != required:
-                raise RuntimeError(f"{boards[sensor // 8].host}/{sensor % 8}: final RX sample origin is not synchronized")
+                raise RuntimeError(f"{iq_reference.sensor_label(boards[sensor // 8], sensor % 8)}: final RX sample origin is not synchronized")
             epoch[position], grid[position] = packet.fire_time_ns, _grid_origin(packet)
 
         def restore_trigger(pair):
@@ -148,7 +171,7 @@ def calibrate_receivers(pool, center, timeout=10.0, rx_gain=None, cable_lengths=
         if len(rates) != 1:
             raise RuntimeError("Final RX calibration requires one sample rate")
         pool._calibration_sample_rate = rates.pop()
-        pool._logger.info("Final RX calibration verified for %d sensors: coherence %.3f, residual %.3f rad", mask.sum(), quality.min(), residual.max())
+        pool._logger.info("Final RX calibration verified for %d sensors: coherence %.3f, residual %.3f rad", mask.sum(), quality, residual)
         success = True
     finally:
         try:

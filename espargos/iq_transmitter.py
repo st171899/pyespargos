@@ -18,6 +18,7 @@ from .iq_stream_protocol import Uplink
 from .iq_tx_control import TXStatus, _SensorTXError, _rpc, _waveform
 from .waveforms import IQSamples
 from .tx_signal import TXSignals
+from .sensor import format_sensor
 
 
 class IQTransmitter:
@@ -174,7 +175,7 @@ class IQTransmitter:
                 for a in ids:
                     state = self.states[bi]["sensors"][a]
                     if any(state.get(k) != beam[k][a] for k in ("boot_id", "crc32", "samples")):
-                        raise ValueError(f"{board.host}/{a}: the prepared waveform or sensor boot ID changed. Prepare the live stream beam again and retry.")
+                        raise ValueError(f"{format_sensor(board, a)}: the prepared waveform or sensor boot ID changed. Prepare the live stream beam again and retry.")
                     antenna = Antenna(board.host, a)
                     antennas.append(antenna)
                     scene[antenna] = (beam["boot_id"][a], beam["crc32"][a])

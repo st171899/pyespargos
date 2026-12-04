@@ -52,11 +52,18 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import ctypes
+import socket
 import struct
 import time
 from dataclasses import dataclass, replace
 from enum import IntEnum
-from typing import Callable, Generic, Iterable, TypeVar
+from functools import lru_cache
+from ipaddress import ip_address
+from typing import TYPE_CHECKING, Callable, Generic, Iterable, TypeVar
+from urllib.parse import urlsplit
+
+if TYPE_CHECKING:
+    from .board import Board
 
 __all__ = [
     "RFSwitchState",
@@ -67,6 +74,7 @@ __all__ = [
     "SensorMessageReassembler",
     "SensorPacket",
     "decode_sensor_message",
+    "format_sensor",
     "get_sensor_message_type_header",
     "uid_to_antenna_id",
 ]
@@ -75,6 +83,29 @@ SENSOR_PACKET_TYPE_HEADER = 0xDECAFBAD
 SENSOR_PACKET_TERMINATOR_UID = 0
 SENSOR_UID_ANTENNA_SHIFT = 29
 SENSOR_UID_ANTENNA_MASK = 0x7
+
+
+@lru_cache(maxsize=128)
+def _resolve_sensor_ip(host: str) -> str:
+    try:
+        return str(ip_address(host))
+    except ValueError:
+        hostname = urlsplit(f"//{host}").hostname
+    if not hostname or host.startswith("uart:"):
+        raise ValueError("No network address")
+    return socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)[0][4][0]
+
+
+def format_sensor(controller: str | Board, antid: int) -> str:
+    """Report a board-local sensor ID with a numeric controller address."""
+    host = controller if isinstance(controller, str) else controller.host
+    peer = None if isinstance(controller, str) else getattr(controller, "ip_address", None)
+    if not isinstance(peer, str):
+        try:
+            peer = _resolve_sensor_ip(host)
+        except (OSError, ValueError):
+            peer = "IP unavailable"
+    return f"{peer}/[{antid}]"
 
 
 class RFSwitchState(IntEnum):

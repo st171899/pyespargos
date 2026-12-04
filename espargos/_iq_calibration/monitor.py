@@ -21,7 +21,8 @@ from .reference import _map
 from . import tx_settings
 
 
-def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=None, timeout=10.0, scope=None):
+def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=None, timeout=10.0, scope=None,
+              reference_attempts=None):
     """Synchronize RX, measure TX through REF, and restore user waveforms.
 
     All selected transmitters use one frequency and replay length. Combined
@@ -107,7 +108,9 @@ def calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors=
 
         _map(prepare, scope.active)
         scope.apply_rx({"rf_freq_hz": center})
-        rx_cal = pool._sync(center_hz=center, rx_gain=rx_gain, cable_lengths=cable_lengths, cable_velocity_factors=cable_velocity_factors, scope=scope, publish=False)
+        attempts = {} if reference_attempts is None else {"attempts": reference_attempts}
+        rx_cal = pool._sync(center_hz=center, rx_gain=rx_gain, cable_lengths=cable_lengths,
+                            cable_velocity_factors=cable_velocity_factors, scope=scope, publish=False, **attempts)
         pool._calibrating = True
         for bi in active:
             b = boards[bi]

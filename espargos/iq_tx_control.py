@@ -5,6 +5,7 @@ import threading
 import time
 from . import iq_stream_protocol, sensor_status
 from .board import EspargosHTTPStatusError
+from .sensor import format_sensor
 
 
 class CalibrationMeasurementError(RuntimeError):
@@ -14,7 +15,7 @@ class CalibrationMeasurementError(RuntimeError):
 class _SensorTXError(RuntimeError):
     def __init__(self, board, antenna, code):
         self.code = code
-        super().__init__(f"{board.host}, sensor {antenna}: waveform error {code}")
+        super().__init__(f"{format_sensor(board, antenna)}: waveform error {code}")
 
 
 def estimated_playback_sample(sensor):
@@ -207,8 +208,8 @@ class TXStatus:
             if predicate(state):
                 return state
             if time.monotonic() >= deadline:
-                details = ", ".join(f"{a}: mode={s.get('applied_mode')}, generation={s.get('generation')}, error={s.get('error')}" for a, s in enumerate(state["sensors"]))
-                raise TimeoutError(f"{board.host}: sensor settings were not acknowledged ({details})")
+                details = ", ".join(f"{format_sensor(board, a)}: mode={s.get('applied_mode')}, generation={s.get('generation')}, error={s.get('error')}" for a, s in enumerate(state["sensors"]))
+                raise TimeoutError(f"Sensor settings were not acknowledged ({details})")
             next_poll = min(deadline, time.monotonic() + 0.25)
 
     def close(self):

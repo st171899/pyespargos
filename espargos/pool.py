@@ -198,7 +198,7 @@ class AntennaSelection:
                     _rpc(board, "iq/tx", {"transmitters": changes})
                     _wait(board, lambda s, changes=changes: all(not s["sensors"][v["antid"]]["enabled"] or abs(s["sensors"][v["antid"]]["applied_amplitude"]) < 1e-6 for v in changes), 10)
 
-    def calibrate(self, *, tx_method="reciprocity", path="reference", duration=2, per_board=True):
+    def calibrate(self, *, tx_method="reciprocity", path="reference", duration=2, per_board=True, reference_attempts=None):
         """Calibrate configured roles and return only the requested coverage.
 
         IQ measurement uses only selected sensors and restores their roles.
@@ -212,6 +212,8 @@ class AntennaSelection:
         for boards connected to a common reference. Geometry does not select
         a reference domain. Stored corrections do not
         become valid again merely by restoring a previous configuration.
+        Set ``reference_attempts`` to bound the shared REF acquisition
+        when the caller can retry with a narrower aperture.
         """
         owner = self._pool
         if not math.isfinite(duration) or duration <= 0:
@@ -220,6 +222,8 @@ class AntennaSelection:
             raise ValueError("Unknown TX calibration method or signal path")
         if tx_method == "monitor" and path != "reference":
             raise ValueError("Monitor calibration requires the reference path")
+        if reference_attempts is not None and (not isinstance(reference_attempts, int) or reference_attempts < 1):
+            raise ValueError("reference_attempts must be a positive integer")
         from ._iq_calibration.reference import _map
 
         with owner._lock:
@@ -262,8 +266,6 @@ class AntennaSelection:
                 from ._iq_calibration.orchestration import calibrate, snapshot
 
                 tx_selected = [a for a in iq_selected if roles[a] == "iq_tx"]
-                if tx_selected and tx_method == "reciprocity" and len(tx_selected) < 2:
-                    raise ValueError("Reciprocity calibration requires at least two selected IQ transmitters")
                 centers = {frequency for antenna, _, frequency in keys if antenna in iq_selected}
                 if len(centers) != 1 or len(iq_rates) > 1:
                     raise ValueError("Selected IQ sensors require one frequency and RX sample rate")
@@ -272,9 +274,11 @@ class AntennaSelection:
                 cables = dict(cable_lengths=owner._geometry.cables, cable_velocity_factors=owner._geometry.velocity_factors)
                 try:
                     if tx_selected:
-                        measured = calibrate(owner.iq, method=tx_method, path=path, scope=scope, **cables)
+                        attempts = {} if reference_attempts is None else {"reference_attempts": reference_attempts}
+                        measured = calibrate(owner.iq, method=tx_method, path=path, scope=scope, **cables, **attempts)
                     else:
-                        owner.iq._sync(center_hz=next(iter(centers)), scope=scope, publish=False, **cables)
+                        attempts = {} if reference_attempts is None else {"attempts": reference_attempts}
+                        owner.iq._sync(center_hz=next(iter(centers)), scope=scope, publish=False, **cables, **attempts)
                         measured = snapshot(owner.iq, scope=scope)
                 except Exception:
                     owner.calibrations = owner.calibrations.without(iq_selected)

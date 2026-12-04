@@ -12,6 +12,8 @@ from numbers import Integral
 import uuid
 import numpy as np
 
+from .sensor import format_sensor
+
 
 @dataclass(frozen=True, order=True)
 class Antenna:
@@ -23,6 +25,9 @@ class Antenna:
     def __post_init__(self):
         if not self.host or not isinstance(self.antid, Integral) or not 0 <= self.antid < 8:
             raise ValueError("An antenna needs a controller address and ID 0–7")
+
+    def __str__(self) -> str:
+        return format_sensor(self.host, self.antid)
 
 
 @dataclass(frozen=True)
@@ -172,7 +177,7 @@ class Calibration:
         for group in self.groups:
             members = {(c.state.antenna, c.state.direction, c.state.frequency_hz) for c in group.corrections}
             if members & keys and not members <= keys:
-                missing = ", ".join(f"{a.host}/{a.antid} ({direction}, {frequency:g} Hz)" for a, direction, frequency in sorted(members - keys))
+                missing = ", ".join(f"{a} ({direction}, {frequency:g} Hz)" for a, direction, frequency in sorted(members - keys))
                 raise ValueError(f"Recalibrate the complete calibration group. Also select: {missing}")
 
     def covers(self, states):

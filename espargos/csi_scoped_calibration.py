@@ -111,7 +111,7 @@ def apply_cluster(pool, cluster, csi_format, calibration, current):
             state = current[antenna]
             cfg = dict(state.settings)
             if (cfg.get("primary"), cfg.get("secondary")) != (cluster.primary_channel, cluster.secondary_channel_relative):
-                raise KeyError(f"{antenna}: packet channel does not match current state")
+                raise KeyError(f"{sensor.format_sensor(b, a)}: packet channel does not match current state")
             result[pos] = apply_csi(calibration, state, raw[pos], csi_format)
     return result
 
@@ -218,7 +218,7 @@ def calibrate(pool, *, antennas=None, per_board=True, duration=2, cable_lengths=
     if any(after.get(a) != current[a] for a in selected):
         from .wifi_transceiver import CalibrationError
 
-        changed = [f"{a.host}/{a.antid}" for a in selected if after.get(a) != current[a]]
+        changed = [str(a) for a in selected if after.get(a) != current[a]]
         raise CalibrationError(f"WiFi configuration or clock changed during calibration: {', '.join(changed)}")
     result = Calibration(tuple(measured), {"method": "wifi-reference"})
     pool._owner.calibrations = pool._owner.calibrations.merge(result)

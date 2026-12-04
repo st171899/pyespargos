@@ -35,6 +35,7 @@ from espargos import CHUNK_SAMPLES, DECIM_TO_FS, IQAccumCluster, SENSOR_COUNT
 from espargos._iq_calibration.reciprocity_fit import DisconnectedLinks
 from espargos.iq_receiver import IQCalibrationError
 from espargos.iq_tx_control import CalibrationMeasurementError
+from espargos.sensor import format_sensor
 from demos.custom.common.iq_application import ESPARGOSIQApplication
 from demos.custom.common.iq_waterfall import WaterfallImageProvider, power_db_row
 from radar_tx import RadarTransmitter, configure_receivers, calibrate_radar_timing, reset_radar_boards
@@ -369,6 +370,14 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         tx = getattr(self, "radar_tx", None)
         return tuple(i*8+a for i, b in enumerate(EspargosPulseRadarAnalyzer._receive_boards(self))
                      for a in (tx.receivers(b) if tx else range(8)))
+
+    @PyQt6.QtCore.pyqtProperty("QVariantList", notify=boardSelectionChanged)
+    def rxSensorLabels(self):
+        boards = getattr(getattr(self, "pool", None), "boards", ())
+        board = getattr(self, "active_board", 0)
+        if not 0 <= board < len(boards):
+            return []
+        return [format_sensor(boards[board], antid) for antid in range(SENSOR_COUNT)]
 
     @PyQt6.QtCore.pyqtProperty("QVariantList", notify=boardSelectionChanged)
     def apertureGroups(self):
@@ -1230,14 +1239,11 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         self._tx_settings["tx_sensors"] = sorted(tokens)
         self.txStateChanged.emit()
 
-    @staticmethod
-    def _tx_setup(settings):
-        # Method/path select the next measurement; editing them changes no
-        # running hardware and cannot invalidate an existing measurement.
-        from radar_waveform import replay_samples
-        keys = ("frequency_mhz", "tx_bandwidth", "tx_output")
-        return tuple(settings[k] for k in keys) + (tuple(sorted(settings["tx_sensors"])),
-                                                   replay_samples(settings, settings.get("samples", 256)))
+    def _retire_tx_calibration(self):
+        self.pool.calibrations = self.pool.calibrations.select(direction="rx")
+        self._calibrated_tx_setup = None
+        self._tx_calibration_valid = False
+        self._radar_timing = None
 
     @PyQt6.QtCore.pyqtSlot()
     def startTx(self):
@@ -1262,6 +1268,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             from radar_waveform import reference_config
             cfg = reference_config(cfg, settings)
             waveform = self._build_ping_waveform(cfg)
+            setup = candidate.calibration_setup
         except Exception as error:
             self._tx_status = str(error)
             self.txStateChanged.emit()
@@ -1270,24 +1277,19 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         previous = self.radar_tx
 
         def start():
-            if self._tx_setup(settings) != self._calibrated_tx_setup:
-                # Applying a different RF setup retires the old fit. Merely
-                # returning the controls to earlier values cannot revive it.
-                self._calibrated_tx_setup = None
-                self._tx_calibration_valid = False
-                self._radar_timing = None
-                self.pool.calibrations = self.pool.calibrations.select(direction="rx")
+            if setup != self._calibrated_tx_setup:
+                self._retire_tx_calibration()
             if not live:
                 self._stop_ping_tx()
             self.radar_tx = candidate
             gains = ("tx_gain_a", "tx_gain_b")
-            if (live and self._tx_setup(settings) == self._tx_setup(vars(previous.args))
+            if (live and setup == previous.calibration_setup
                     and all(settings[key] == getattr(previous.args, key) for key in gains)):
                 candidate.session = previous.session
             else:
                 candidate.configure()
             reference = candidate.start(waveform, cfg["tx_gain_db"])
-            valid = self._tx_setup(settings) == self._calibrated_tx_setup and candidate.calibration_valid()
+            valid = setup == self._calibrated_tx_setup and candidate.calibration_valid()
             return reference, cfg, bool(valid)
 
         if not self.iqcontrol._begin_reference():
@@ -2471,7 +2473,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             from radar_waveform import reference_config
             cfg = reference_config({key: settings.get(key, default) for key, default in self.PING_TX_DEFAULTS.items()}, settings)
             candidate = RadarTransmitter(self.pool, SimpleNamespace(**settings))
-            setup = self._tx_setup(settings)
+            setup = candidate.calibration_setup
             if resume:
                 self._stop_ping_tx()
             self.radar_tx = candidate
@@ -2479,33 +2481,49 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             self.pool.iq.validate_reference_roles()
             self.logger.info("Radar roles and reference ready in %.2f s", time.monotonic() - started)
             stage = "checking calibration coverage"
-            tx_valid = bool(candidate.antennas and setup == self._calibrated_tx_setup and candidate.calibration_valid())
+            tx_valid = bool(group != "tx" and candidate.antennas and setup == self._calibrated_tx_setup
+                            and candidate.calibration_valid())
+            if not tx_valid:
+                # Muted preparation accepts an uncalibrated aperture. A
+                # partial fit from an earlier aperture fails its beam checks.
+                self._retire_tx_calibration()
             capture_valid = getattr(getattr(self, "iqcontrol", None), "capture_valid", None)
-            rx_valid = candidate.rx_calibration_valid(capture_valid=capture_valid)
-            measure_tx = candidate.antennas and group != "rx" and (group == "tx" or not tx_valid)
-            measure_rx = group != "tx" and (group == "rx" or not rx_valid)
-            if candidate.antennas and (resume or measure_tx):
+            rx_valid = group != "rx" and candidate.rx_calibration_valid(capture_valid=capture_valid)
+            measure_tx = bool(candidate.antennas and group != "rx" and not tx_valid)
+            measure_rx = group != "tx" and not rx_valid
+            mixed = bool(candidate.mixed_boards)
+            if measure_rx and not measure_tx and mixed and not candidate.rx_grid_valid():
+                # A mixed board can acquire a new grid only with all lanes
+                # temporarily receiving. That procedure also measures TX.
+                measure_tx = True
+            waveform = None
+
+            def prepare_tx():
+                nonlocal waveform, reference
+                if waveform is None:
+                    waveform = self._build_ping_waveform(cfg)
+                reference = candidate.prepare(waveform, cfg["tx_gain_db"])
+
+            if measure_tx and tx_valid:
+                self._retire_tx_calibration()
+                tx_valid = False
+            if measure_tx or (resume and tx_valid):
                 stage = "preparing the TX waveform"
                 before = time.monotonic()
-                reference = candidate.prepare(self._build_ping_waveform(cfg), cfg["tx_gain_db"])
+                prepare_tx()
                 self.logger.info("Radar TX waveform ready in %.2f s", time.monotonic() - before)
-                tx_valid = tx_valid and candidate.calibration_valid()
-                measure_tx = measure_tx or (group is None and not tx_valid)
+                if tx_valid and not candidate.calibration_valid():
+                    self._retire_tx_calibration()
+                    tx_valid = False
+                    measure_tx = group is None
 
-            if group is None and candidate.mixed_boards and not rx_valid:
-                measure_tx = True
-                if reference is None:
-                    reference = candidate.prepare(self._build_ping_waveform(cfg), cfg["tx_gain_db"])
-
-            def measure(label, operation, recover=None):
+            def measure(label, operation, retry=None):
                 before = time.monotonic()
                 self._tx_status = f"Calibrating {label}…"
                 self.txStateChanged.emit()
                 self.logger.info("Calibrating %s", label)
                 for attempt in range(2):
                     try:
-                        if attempt and recover is not None:
-                            recover()
                         operation()
                         self.logger.info("%s calibrated in %.2f s", label, time.monotonic() - before)
                         return True
@@ -2514,6 +2532,8 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                                      or str(error) == "A transmitter restarted during calibration")
                         if attempt == 0 and transient:
                             self.logger.info("%s retry after %.2f s: %s", label, time.monotonic() - before, error)
+                            if retry is not None:
+                                operation = lambda error=error: retry(error)
                             continue
                         self.logger.exception("%s calibration failed", label)
                         errors.append(f"{label}: {error}")
@@ -2521,10 +2541,12 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
 
             def restore_tx_roles():
                 candidate.configure()
-                candidate.prepare(self._build_ping_waveform(cfg), cfg["tx_gain_db"])
+                prepare_tx()
 
+            rx_measured = False
             joint = (measure_tx and measure_rx and settings["tx_calibration"] == "reciprocity"
-                     and isinstance(self.pool, ReferenceOnlyRadarPool) and not candidate.mixed_boards)
+                     and isinstance(self.pool, ReferenceOnlyRadarPool) and not mixed
+                     and len({a.host for a in candidate.antennas}) > 1)
             if joint:
                 self._radar_timing = None
                 stage = "calibrating both apertures"
@@ -2538,26 +2560,42 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                                      time.monotonic() - before, error)
                     restore_tx_roles()
                 else:
-                    self.logger.info("TX and RX calibrated from one reference onset in %.2f s", time.monotonic() - before)
+                    self.logger.info("TX and RX calibrated on the same reference grid in %.2f s", time.monotonic() - before)
                     self._calibrated_tx_setup = setup
-                    tx_valid = rx_valid = True
+                    tx_valid = rx_valid = rx_measured = True
                     measure_tx = measure_rx = False
 
             if measure_tx:
                 self._radar_timing = None
-                tx_valid = measure("TX phase", candidate.calibrate_tx, recover=restore_tx_roles)
+                borrowed_rx = False
+
+                def retry_tx(error):
+                    nonlocal borrowed_rx
+                    restore_tx_roles()
+                    if (not joint and not mixed and settings["tx_calibration"] == "reciprocity"
+                            and len(candidate.antennas) > 1 and len({a.host for a in candidate.antennas}) == 1
+                            and len(self.pool.hosts) > 1 and isinstance(error, (DisconnectedLinks, CalibrationMeasurementError))):
+                        borrowed_rx = True
+                        self.logger.info("Retrying TX with access to reciprocal pilots from RX boards")
+                        candidate.calibrate_joint()
+                    else:
+                        candidate.calibrate_tx()
+
+                tx_valid = measure("TX phase", candidate.calibrate_tx, retry=retry_tx)
                 if not tx_valid:
                     measure("Restore muted TX roles", candidate.configure)
                 self._calibrated_tx_setup = setup if tx_valid else None
-                if candidate.mixed_boards:
-                    rx_valid = tx_valid
+                if mixed or borrowed_rx:
+                    rx_valid = rx_measured = tx_valid and candidate.rx_calibration_valid(capture_valid=True)
                     measure_rx = group != "tx" and not rx_valid
             elif tx_valid and not joint:
                 self.logger.info("Reusing TX phase calibration")
             if measure_rx:
                 self._radar_timing = None
                 rx_valid = measure("RX phase", candidate.calibrate_rx)
-            elif rx_valid and not joint:
+            elif rx_valid and not rx_measured:
+                rx = self.pool.calibrations.select(antennas=candidate.rx_antennas, direction="rx")
+                self.pool.calibrations = rx.merge(self.pool.calibrations.select(direction="tx"))
                 self.logger.info("Reusing RX phase calibration")
             if group is None and rx_valid and tx_valid:
                 path = settings["timing_path"]
@@ -2580,8 +2618,8 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             self._tx_calibration_valid = tx_valid
             if self.iqcontrol is not None:
                 self.iqcontrol.capture_valid = rx_valid
-            resume = resume and not errors and not self._shutting_down
-            if resume and reference is not None:
+            resume = resume and tx_valid and reference is not None and not errors and not self._shutting_down
+            if resume:
                 candidate.session.mute(False)
             status = ("RX: " + ("calibrated" if rx_valid else "needs calibration")
                       + " · TX: " + ("calibrated" if tx_valid else "needs calibration" if candidate.antennas else "unassigned")
