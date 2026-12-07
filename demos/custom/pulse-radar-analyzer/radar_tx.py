@@ -7,6 +7,7 @@ from contextlib import contextmanager
 
 import numpy as np
 
+from demos.custom.common.iq_calibration import ensure_replay_sample_rate, measure_tx_rx_timing
 from demos.custom.common.radar_trigger import set_iq_config
 
 from espargos import Antenna
@@ -17,28 +18,34 @@ from espargos.iq_tx_control import _rpc, _wait, _waveform
 from espargos.sensor import format_sensor
 from espargos.steering import Beamspace
 from espargos.waveforms import IQSamples
-from espargos.iq_tx_rx_delay import TxRxDelayMeasurementError
 
 
 @contextmanager
 def calibration_receive_filters(pool):
-    """Match dormant TX-board RX filters for reciprocal pilot reception.
-
-    The reference master participates regardless of its radar role. Preserve
-    active RX filters and restore dormant settings even on failure. TX RF
-    filters and the reference-master selection are never changed.
-    """
+    """Temporarily use the live RX rate and filter on dormant pilot receivers."""
     configs = _map(lambda board: board.iq.get_config(), pool.boards)
-    bandwidths = {c["filter_bw_mhz"] for c in configs if "iq_rx" in c["modes"]}
+    receiving = [c for c in configs if "iq_rx" in c["modes"]]
+    bandwidths = {c["filter_bw_mhz"] for c in receiving}
     if len(bandwidths) != 1:
         raise ValueError("Radar calibration requires matching RX filters across receiving boards")
-    bandwidth = next(iter(bandwidths))
-    changed = [(board, config["filter_bw_mhz"]) for board, config in zip(pool.boards, configs) if "iq_tx" in config["modes"] and "iq_rx" not in config["modes"] and config["filter_bw_mhz"] != bandwidth]
+    rate_keys = ("capture_path", "adc_decimation")
+    if receiving[0].get("capture_path") == "bluetooth":
+        rate_keys += ("bluetooth_sample_rate_hz", "bluetooth_filter_khz", "bluetooth_filter_mode")
+    shared = {key: receiving[0][key] for key in (*rate_keys, "filter_bw_mhz") if key in receiving[0]}
+    if any(any(c.get(key) != value for key, value in shared.items()) for c in receiving):
+        raise ValueError("Radar calibration requires matching RX capture settings across receiving boards")
+    changed = []
+    for board, config in zip(pool.boards, configs):
+        if "iq_tx" not in config["modes"] or "iq_rx" in config["modes"]:
+            continue
+        original = {key: config[key] for key, value in shared.items() if key in config and config[key] != value}
+        if original:
+            changed.append((board, {key: shared[key] for key in original}, original))
     try:
-        _map(lambda pair: pair[0].iq.set_config({"filter_bw_mhz": bandwidth}), changed)
+        _map(lambda item: item[0].iq.set_config(item[1]), changed)
         yield
     finally:
-        _map(lambda pair: pair[0].iq.set_config({"filter_bw_mhz": pair[1]}), changed)
+        _map(lambda item: item[0].iq.set_config(item[2]), changed)
 
 
 def air_path_delays(transmitters, receivers):
@@ -129,46 +136,17 @@ def reset_radar_boards(pool, timeout=10):
 
 
 def calibrate_radar_timing(pool, transmitters, path, logger):
-    """Measure range zero for every transmitter with independent captures."""
-    kwargs = {"path": path}
+    """Measure range zero using the configured reference or direct air path."""
     transmitters = set(transmitters)
-    if path != "reference":
-        receivers = set(pool.antennas) - transmitters
-        kwargs["reference_delays_s"] = air_path_delays(transmitters, receivers)
-    if len(transmitters) > 3:
-        started = time.monotonic()
-        try:
-            result = pool.calibrate_tx_rx_delay(**kwargs, method="interleaved", rx_gain=24)
-        except TxRxDelayMeasurementError as error:
-            logger.info("Interleaved range zero unavailable after %.2f s [%s]: %s", time.monotonic() - started, error.reason, error)
-        else:
-            logger.info("Range zero verified with interleaved pilots on all %d transmitters", len(transmitters))
-            return result
-    logger.info("Measuring range zero individually for %d transmitters", len(transmitters))
-    gain, attempted = 24, set()
-    while gain not in attempted:
-        attempted.add(gain)
-        try:
-            return pool.calibrate_tx_rx_delay(**kwargs, rx_gain=gain)
-        except TxRxDelayMeasurementError as error:
-            if error.reason == "clipped":
-                next_gain = max(0, gain - 6)
-            elif error.reason in ("weak", "unstable"):
-                next_gain = 42
-            else:
-                raise
-            if next_gain in attempted:
-                raise
-            logger.info("TX/RX timing probe was %s at %s dB RX gain; retrying at %s dB", error.reason, gain, next_gain)
-            gain = next_gain
+    delays = None if path == "reference" else air_path_delays(transmitters, set(pool.antennas) - transmitters)
+    return measure_tx_rx_timing(pool, len(transmitters), path=path, reference_delays_s=delays, logger=logger)
 
 
 def configure_receivers(pool, config):
     """Apply the RX drawer to receiving sensors, preserving all TX settings.
 
-    Pool.configure requires an exclusively RX selection for gain/sample rate,
-    and whole boards for routing/rate. Mixed boards therefore use the native
-    capture API, whose rate and RF switch configure the receive path only.
+    The native capture API applies lane settings and the pulse trigger in
+    one request. This keeps those changes on the same capture generation.
     """
     config = dict(config)
     if "mode" in config or "modes" in config:
@@ -312,6 +290,8 @@ class RadarTransmitter:
             )
             try:
                 states = self.session.modes(modes) if any(c["modes"] != m for c, m in zip(configs, modes)) else self.session.read()
+                if ensure_replay_sample_rate(self.pool, states):
+                    states = self.session.read()
 
                 def apply(pair):
                     bi, board = pair

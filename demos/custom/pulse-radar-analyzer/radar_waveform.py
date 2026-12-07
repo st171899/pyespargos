@@ -2,9 +2,9 @@
 
 import numpy as np
 from espargos.waveforms import IQSamples
+from demos.custom.common.iq_calibration import DAC_RATE_HZ
 from demos.custom.common.iq_tx_waveform import synthesized_waveform
 
-DAC_RATE_HZ = 80e6
 REPLAY_SAMPLE_COUNTS = (256, 512, 1024, 2048, 4096, 8192)
 TX_SAMPLE_RATES = (80e6, 40e6, 20e6, 10e6, 5e6, 2.5e6)
 

@@ -1,11 +1,4 @@
-"""Emission detection and rectangular-array direction finding for IQ demos.
-
-Raw IQ is processed per capture event: a short-time spectrum of every antenna,
-a per-bin noise floor that adapts to the receiver (including its spurs), and
-one antenna covariance per detected emission. Summing the covariance over the
-time-frequency cells of a single emission keeps emitters apart that merely
-share a band, which no long-term average can do.
-"""
+"""Calibrated IQ spectra, spatial covariance and direction finding for the IQ camera."""
 
 from __future__ import annotations
 
@@ -21,7 +14,7 @@ except ImportError:
 from espargos.array_processing import root_music_2d, bartlett_fft_2d
 from espargos import constants
 
-__all__ = ["Emission", "NoiseFloor", "channelize", "detect_emissions", "direction_grid", "locate", "peak_directions", "flash_image", "spatial_noise_power"]
+__all__ = ["NoiseFloor", "channelize", "covariance_bands", "direction_grid", "locate", "peak_directions", "flash_image", "spatial_noise_power"]
 
 
 def channelize(samples, window, reject_dc=True):
@@ -80,48 +73,47 @@ class NoiseFloor:
             self.power = np.minimum(temporal, np.maximum(ceiling, 1e-20))
 
 
-@dataclass(frozen=True)
-class Emission:
-    """One contiguous burst within an event."""
-
-    covariance: np.ndarray  # (antennas, antennas), summed over the active cells
-    power: float  # mean per-antenna power of the active cells
-    bins: np.ndarray  # active-bin mask
-    snapshots: int = 1024
+# Wideband sources can have different spatial channels a few MHz apart.
+SPATIAL_BANDWIDTH_HZ = 3e6
 
 
-def detect_emissions(spectra: np.ndarray, floor: np.ndarray, threshold_db: float, allowed: np.ndarray, min_cells: int = 2, *, power=None) -> list[Emission]:
-    """Split one event into emissions.
+def covariance_bands(spectra, allowed, bins_per_band):
+    """Sum every snapshot outer product within each contiguous frequency band."""
+    indices = np.flatnonzero(allowed)
+    if not indices.size:
+        return (), np.empty((0, spectra.shape[0], spectra.shape[0]), np.complex128)
+    splits = np.flatnonzero((np.diff(indices) != 1) | (np.diff(indices // bins_per_band) != 0)) + 1
+    bands = tuple((int(group[0]), int(group[-1]) + 1) for group in np.split(indices, splits))
+    covariances = []
+    for first, stop in bands:
+        data = spectra[:, :, first:stop].reshape(spectra.shape[0], -1)
+        covariances.append(data @ data.conj().T)
+    return bands, np.asarray(covariances, dtype=np.complex128)
 
-    ``spectra`` has shape ``(antennas, segments, bins)``. A time-frequency
-    cell is active when its array-mean power exceeds the per-bin ``floor`` by
-    ``threshold_db``; runs of consecutive segments with active cells form one
-    emission each, so two packets within one capture are located separately.
-    """
 
-    if power is None:
-        power = np.mean(np.abs(spectra) ** 2, axis=0)
-    cells = (power > floor * 10.0 ** (threshold_db / 10.0)) & allowed
-    busy = np.any(cells, axis=1)
-    edges = np.flatnonzero(np.diff(np.concatenate(([False], busy, [False])).astype(np.int8)))
-    emissions = []
-    for start, stop in zip(edges[::2], edges[1::2]):
-        mask = cells[start:stop]
-        occupied = np.flatnonzero(np.any(mask, axis=0))
-        # Keep simultaneous, frequency-separated emissions independent. Small
-        # gaps (including rejected DC bins) belong to the same occupied band.
-        groups = np.split(occupied, np.flatnonzero(np.diff(occupied) > 6) + 1)
-        for group in groups:
-            if not group.size:
-                continue
-            selected = np.zeros_like(mask)
-            selected[:, group] = mask[:, group]
-            count = int(np.count_nonzero(selected))
-            if count < min_cells:
-                continue
-            active = spectra[:, start:stop][:, selected]
-            emissions.append(Emission(covariance=active @ np.conj(active.T), power=float(np.sum(power[start:stop][selected]) / count), bins=np.any(selected, axis=0), snapshots=count))
-    return emissions
+def resolved_signal_covariance(covariance, effective_samples, band_count):
+    """Estimate the coherent part when the received power is dominated by noise."""
+    n = len(covariance)
+    if effective_samples < 2 * n:
+        return None
+    powers = covariance.diagonal().real
+    if np.any(powers <= 0):
+        return None
+    # Receivers have different noise powers. Under uncorrelated noise the
+    # correlation matrix has unit diagonal and an identity population matrix.
+    scale = 1 / np.sqrt(powers)
+    correlation = scale[:, None] * covariance * scale
+    values, vectors = np.linalg.eigh(correlation)
+    # Upper sample eigenvalue under independent Gaussian noise, with a
+    # margin for searching several bands. The effective count is approximate.
+    edge = (1 + (np.sqrt(n) + np.sqrt(np.log(100 * band_count))) / np.sqrt(effective_samples)) ** 2
+    keep = values > edge
+    if not np.any(keep):
+        return None
+    noise = np.mean(values[~keep])
+    signal = (vectors[:, keep] * (values[keep] - noise)) @ vectors[:, keep].conj().T
+    # Return to the original sensor power scale for beamforming and weighting.
+    return signal / (scale[:, None] * scale), int(np.count_nonzero(keep))
 
 
 class DirectionHistory:
@@ -181,7 +173,7 @@ def direction_grid(rows, columns, frequency_hz, resolution_azimuth, resolution_e
     return DirectionGrid(rows, columns, frequency_hz, resolution_azimuth, resolution_elevation)
 
 
-def locate(covariance, steering, method="MUSIC", *, snapshots=1024, dynamic_range_db=12.0, marker_width_deg=None):
+def locate(covariance, steering, method="MUSIC", *, snapshots=1024, source_count=None, dynamic_range_db=12.0, marker_width_deg=None):
     """Locate using algebraic roots or a spatial FFT, then render the result.
 
     MUSIC pixels are Gaussian markers of estimated roots, not a sampled
@@ -192,7 +184,7 @@ def locate(covariance, steering, method="MUSIC", *, snapshots=1024, dynamic_rang
     u = (2 * np.arange(g.resolution_azimuth) + 1) / g.resolution_azimuth - 1
     v = (2 * np.arange(g.resolution_elevation) + 1) / g.resolution_elevation - 1
     if method == "MUSIC":
-        directions, powers, purity = root_music_2d(covariance, g.rows, g.columns, frequency_hz=g.frequency_hz, snapshots=snapshots, dynamic_range_db=dynamic_range_db)
+        directions, powers, purity = root_music_2d(covariance, g.rows, g.columns, frequency_hz=g.frequency_hz, snapshots=snapshots, source_count=source_count, dynamic_range_db=dynamic_range_db)
         spectrum = np.zeros(g.shape[:2])
         # Render only after solving directions. Width is a display choice.
         sigma = max(2 / min(g.shape[:2]), 0.025)

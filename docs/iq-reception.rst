@@ -87,7 +87,15 @@ analog filter.
 
 Set ``bluetooth_filter_mode="low_if"`` to select the band below the local
 oscillator. It appears at negative frequencies in the IQ samples.
-Continuous downsampling still selects frequencies around DC.
+For continuous downsampling, use the centered filter to measure a signal at
+the tuned frequency. The downsampler takes its input at 1.6 MSa/s. With the
+below-LO filter, a strong signal 1.6 MHz below the tuned frequency can fold
+into the stream before digital filtering.
+
+A weak, narrow signal at the exact tuning frequency can overlap the
+receiver's drifting DC offset. For example, with a 64 kSa/s stream, tuning
+10 kHz above a 1 kHz-wide signal keeps it in the passband and separates it
+from DC. Shift the wanted signal back to baseband when demodulating it.
 
 For phase-coherent capture, select the rate and filter first,
 then call ``pool.calibrate()``. The SDK can reuse a live Bluetooth sample grid on a
@@ -132,12 +140,12 @@ data traffic. See :ref:`iq-accumulate` below for its requirements and settings.
 on a common grid. See :ref:`iq-batched-accumulate` for the schedule and callback.
 
 **Signal** waits for a signal to cross a threshold, then captures the same
-event across all eight antennas. This is useful for short bursts such as WiFi
+event on all sensors in IQ RX mode. This is useful for short bursts such as WiFi
 traffic. Use :meth:`add_signal_capture_callback() <espargos.iq_receiver.IQReceiver.add_signal_capture_callback>` to receive complete captures.
 
 .. note::
 
-   Signal triggering coordinates the eight antennas within one ESPARGOS board.
+   Signal triggering coordinates the IQ receivers on one ESPARGOS board.
    In a combined multi-array setup, each array triggers independently, even
    with a shared clock and reference connection. Their captures may therefore
    cover different events or different parts of the same signal.
@@ -161,7 +169,9 @@ For example:
    }})
 
 These are also the Signal defaults. ``antennas`` lists which antennas may
-request a capture. A threshold is measured in ADC counts (I or Q). Set
+request a capture. Every active IQ receiver records the event, including those
+outside the trigger mask. Other sensor positions contain NaN in the SDK capture.
+A threshold is measured in ADC counts (I or Q). Set
 ``quiet_threshold`` above zero to require a quiet period before a new onset.
 Unknown fields and settings for a different mode are rejected.
 

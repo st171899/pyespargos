@@ -357,7 +357,8 @@ the bearing of one physical reflector. TX steering changes illumination;
 it is not a known-angle receive reference. Absolute angle accuracy needs an
 isolated source or reflector with a measured bearing.
 
-Hardware replay uses 80 MSa/s; the TX source rate is selected in Transmission
+The analyzer sets hardware replay to 80 MSa/s on each active TX board.
+The TX source rate is selected in Transmission
 setup and receive sample rate is controlled in the Receive drawer.
 The chirp count must divide 256 (1, 2, 4,
 8, …); chirp length is capped at one pulse period. The uploaded quantized
@@ -406,8 +407,8 @@ After moving some receivers to TX in Interval mode, the analyzer retains
 the other RX corrections if fresh packets match their calibrated epochs.
 
 For range zero with more than three TX channels, including
-boards that share TX and RX roles, the analyzer first measures a dense
-OFDM pilot to locate the absolute peak within the replay period. The TX
+boards that share TX and RX roles, the analyzer uses the custom demos’ shared
+timing helper. It first measures a dense OFDM pilot to locate the absolute peak within the replay period. The TX
 boards then take turns sending up to eight interleaved combs. Every RX
 board captures each round simultaneously. Each comb supplies an independent
 delay for its transmitter. The dense pilot resolves the comb ambiguities,

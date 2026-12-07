@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from PyQt6.QtCore import QObject, QTimer, QUrl, pyqtProperty, pyqtSignal, pyqtSlot
 
+from .iq_calibration import ensure_replay_sample_rate
 from .iq_tx_waveform import waveform, load_iq, default_beam_settings, synthesized_waveform
 from .iq_application import ESPARGOSIQApplication
 from espargos.steering import Beamspace
@@ -377,6 +378,7 @@ class IQTxController(QObject):
                 elif not self.steering_cleared:
                     self.session.settings({"steering": rf["steering"]})
                 if prepare_waveform:
+                    ensure_replay_sample_rate(self.pool, self.session.states)
                     self._apply_signals(snapshot)
                 previews = {}
                 for index, beam in enumerate(snapshot[0] if prepare_waveform else []):

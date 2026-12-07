@@ -18,7 +18,7 @@ import PyQt6.QtCore
 from demos.custom.common.application import ESPARGOSApplication
 from demos.custom.common.radar_trigger import demo_iq_config, set_iq_config
 
-from espargos import Pool, iq_tone
+from espargos import Antenna, Pool, iq_tone
 from espargos.iq_cluster import CHUNK_SAMPLES
 from espargos.iq_packet import DECIM_TO_FS
 from espargos.iq_rx_stream import receive_sample_rate
@@ -146,9 +146,11 @@ class IQController(PyQt6.QtCore.QObject):
                 if "adc_decimation" in capture:
                     radio["sample_rate_hz"] = DECIM_TO_FS[capture.pop("adc_decimation")]
                 if "rf_switch" in capture:
-                    radio["output"] = ("isolation", "reference", "antenna_r", "antenna_l")[capture.pop("rf_switch")]
+                    radio["input"] = ("isolated", "reference", "antenna_r", "antenna_l")[capture.pop("rf_switch")]
                 if radio:
-                    self.pool.configure(**radio)
+                    receivers = [Antenna(board.host, a) for board in self.receiver.boards for a, mode in enumerate(board.iq.get_config()["modes"]) if mode == "iq_rx"]
+                    if receivers:
+                        self.pool.select(antennas=receivers).configure(**radio)
                 trigger = capture.get("trigger", {})
                 if trigger.get("mode") == "radar":
                     capture.pop("trigger")
