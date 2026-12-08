@@ -62,6 +62,7 @@ GridLayout {
             {k: "pulses", l: "Batch size (pulses)", v: "256"}
         ]}
 	]
+	property bool editableRadarVector: false
 	property var triggerValues: triggerModes[0].fields.map(d => d.v)
 
 	function triggerModeIndex(mode) {
@@ -298,7 +299,7 @@ GridLayout {
 				spacing: 0
 				Label { text: modelData.l; font.pixelSize: 10; color: "#9fb3c8" }
 				TextField {
-                    readOnly: iqsettings.triggerModes[triggerCombo.currentIndex].mode === "radar" && modelData.k === "vector_chunks"
+                    readOnly: !iqsettings.editableRadarVector && iqsettings.triggerModes[triggerCombo.currentIndex].mode === "radar" && modelData.k === "vector_chunks"
 					text: iqsettings.triggerValues[index] !== undefined
 						? iqsettings.triggerValues[index] : modelData.v
 					implicitWidth: 74

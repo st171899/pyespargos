@@ -1,5 +1,6 @@
 """Hardware setup for the ESPARGOS pulse radar, using the IQ TX demo API."""
 
+import copy
 import math
 import threading
 import time
@@ -178,7 +179,7 @@ def configure_receivers(pool, config):
             plans.append((board, payload))
         if invalid:
             pool.calibrations = pool.calibrations.without(invalid)
-            pool.iq._calibration = None
+            pool.iq._invalidate_rx_phases(invalid)
         for board, payload in plans:
             set_iq_config(board, payload)
 
@@ -319,7 +320,7 @@ class RadarTransmitter:
         """Prepare muted replay from the same recipes used by the preview."""
         if self.session is None:
             raise ValueError("Choose transmit sensors in the app sidebar")
-        from radar_waveform import beam_source, prepare_source, replay_samples
+        from radar_waveform import prepare_beam, prepare_source, replay_samples
 
         beams = getattr(self.args, "beams", None)
         if not beams:
@@ -332,16 +333,20 @@ class RadarTransmitter:
         samples = getattr(self.args, "samples", 256)
         config = vars(self.args)
         hardware_samples = replay_samples(config, samples)
-        geometry = getattr(self.pool, "_geometry", None)
-        groups = getattr(geometry, "groups", {})
-        apertures = [[Antenna(self.pool.hosts[bi], a) for bi, a in sorted(self.selected) if bi in group["boards"]] for group in groups.values()] if groups else [self.antennas]
+        groups = getattr(self.pool, "apertures", {})
+        selected = set(self.antennas)
+        apertures = [[a for a in aperture.antennas if a in selected] for aperture in groups.values()] if groups else [self.antennas]
+        if groups and set().union(*apertures) != selected:
+            raise ValueError("Selected transmit sensors must belong to a configured aperture")
         sources = []
         reference = None
         for beam in beams:
-            source = beam_source(beam, config, samples) if "type" in beam else IQSamples(waveform)
-            source, native = prepare_source(source, config, samples)
+            if "type" in beam:
+                source, _ = prepare_beam(beam, config, samples)
+            else:
+                source, _ = prepare_source(IQSamples(waveform), config, samples)
             if reference is None:
-                reference = native
+                reference = source.synthesize(hardware_samples)
             u, v = beam["u"], beam["v"]
             az = float(np.degrees(np.arctan2(u, np.sqrt(max(0, 1 - u * u - v * v)))))
             el = float(np.degrees(np.arcsin(np.clip(v, -1, 1))))
@@ -526,7 +531,7 @@ class RadarTransmitter:
                 calibrate_receivers(receiver, round(self.args.frequency_mhz * 1e6), scope=scope, **self.pool.reference_cables)
                 self.pool.calibrations = self.pool.calibrations.merge(snapshot(receiver, scope=scope))
                 return
-            self.pool.select(antennas=self.rx_antennas).calibrate(per_board=False)
+            self.pool.select(antennas=self.rx_antennas).calibrate()
 
     def calibrate_joint(self):
         """Measure both apertures from one shared reference onset."""
@@ -534,14 +539,14 @@ class RadarTransmitter:
             self.pool.calibrations = self.pool.calibrations.without(self.pool.antennas)
             self.prepare_calibration_helpers()
             with calibration_receive_filters(self.pool):
-                self.pool.calibrate(tx_method="reciprocity", path=self.args.calibration_path, per_board=False, reference_attempts=2)
+                self.pool.calibrate(tx_method="reciprocity", path=self.args.calibration_path, reference_attempts=2)
 
     def calibrate_tx(self):
         """Measure the transmit aperture, retaining the independent RX model."""
         with self.pool._lock:
             receiver = self.pool.iq
             self.pool.calibrations = self.pool.calibrations.select(direction="rx")
-            args = dict(tx_method=self.args.tx_calibration, path=self.args.calibration_path, per_board=False)
+            args = dict(tx_method=self.args.tx_calibration, path=self.args.calibration_path)
             if self.mixed_boards:
                 # The firmware cannot acquire a new board-wide grid while
                 # other lanes on that board remain in TX/RX.
@@ -551,8 +556,8 @@ class RadarTransmitter:
                     self.pool.calibrate(**args)
                 return
 
-            attributes = ("_calibration", "_calibration_epoch", "_calibration_grid_origin", "_calibration_center_frequency", "_calibration_sample_rate")
-            rx_model = {key: getattr(receiver, key) for key in attributes}
+            clock_group = self.pool._operation_clock()
+            rx_model = copy.copy(receiver._fit(clock_group))
             # The TX scope temporarily uses its own antennas as RX pilots.
             # Widen their dormant filters without changing the live RX aperture.
             tx_hosts = {a.host for a in self.antennas}
@@ -563,10 +568,9 @@ class RadarTransmitter:
                 _map(lambda pair: pair[0].iq.set_config({"filter_bw_mhz": 40}), changes)
                 self.pool.select(antennas=self.antennas).calibrate(**args)
             finally:
-                for key, value in rx_model.items():
-                    setattr(receiver, key, value)
+                receiver._fits[clock_group] = rx_model
                 _map(lambda pair: pair[0].iq.set_config({"filter_bw_mhz": pair[1]}), changes)
 
     def stop(self):
-        if self.session is not None:
+        if self.session is not None and not self.session.closed:
             self.session.mute(True)

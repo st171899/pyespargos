@@ -36,10 +36,11 @@ class _RetryWithMoreHelpers(RuntimeError):
         self.helper_scope = helper_scope
 
 
-def _aperture_helpers(geometry, tx_board, helpers):
-    for group in geometry.groups.values():
-        if tx_board in group["boards"]:
-            nearby = [helper for helper in helpers if helper[0] in group["boards"]]
+def _aperture_helpers(owner, tx_board, helpers):
+    for aperture in owner.apertures.values():
+        hosts = {a.host for a in aperture.antennas}
+        if owner.hosts[tx_board] in hosts:
+            nearby = [helper for helper in helpers if owner.hosts[helper[0]] in hosts]
             return nearby or helpers
     return helpers
 
@@ -184,9 +185,9 @@ def _calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors
     tx_boards = {bi for bi, _ in targets}
     helpers = [receiver for receiver in receivers if receiver[0] not in tx_boards] if len(tx_boards) == 1 and len(targets) > 1 else []
     wider_scope = None
-    geometry = getattr(getattr(pool, "_owner", None), "_geometry", None)
-    if helpers and pilot_output != "reference" and geometry is not None and helper_scope != "all":
-        local = _aperture_helpers(geometry, targets[0][0], helpers)
+    owner = getattr(pool, "_owner", None)
+    if helpers and pilot_output != "reference" and getattr(owner, "apertures", None) and helper_scope != "all":
+        local = _aperture_helpers(owner, targets[0][0], helpers)
         if len(local) < len(helpers):
             wider_scope = "aperture" if helper_scope == "direct" else "all"
             helpers = [] if helper_scope == "direct" else local
@@ -265,8 +266,8 @@ def _calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors
             ),
             quiet_boards,
         )
-        rx_origins = pool._calibration_grid_origin.copy()
-        pool._calibration = None
+        rx_origins = pool._fit().grid_origin.copy()
+        pool._fit().model = None
         reference = np.array([rx_origins[p] for p in positions], dtype=np.int64)
         phases = np.array([rx_cal.phase_offsets[p] for p in positions])
         timing = np.array([rx_cal.timing_offsets[p] for p in positions])
@@ -597,13 +598,14 @@ def _calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors
             _rpc(b, "iq/tx", {"muted": saved_tx[bi]["muted"]})
 
         _map(resume, [(bi, boards[bi]) for bi in scope.active])
-        pool._calibration = rx_cal if receivers else None
-        pool._calibration_epoch = epoch.tobytes()
-        pool._calibration_grid_origin = grid
+        fit = pool._fit()
+        fit.epoch = epoch.tobytes()
+        fit.grid_origin = grid
         if receivers:
             from ..iq_packet import DECIM_TO_FS
 
-            pool._calibration_sample_rate = DECIM_TO_FS[saved_rx[receivers[0][0]]["adc_decimation"]]
+            fit.sample_rate = DECIM_TO_FS[saved_rx[receivers[0][0]]["adc_decimation"]]
+        fit.model = rx_cal if receivers else None
         success = True
         return {"calibration": corrections, **quality, "_center_hz": center, "_refine_rx": bool(helpers), "_tx_states": {(bi, a): (final[bi]["sensors"][a]["boot_id"], final[bi]["sensors"][a]["epoch"]) for bi, a in targets}}
     except (DisconnectedLinks, CalibrationMeasurementError) as error:
@@ -614,7 +616,7 @@ def _calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors
     finally:
         errors = []
         if not success:
-            pool._calibration = None
+            pool._fit().model = None
 
             def restore_failed(bi):
                 b = boards[bi]
@@ -659,7 +661,7 @@ def _calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors
         capture.close()
         pool._calibrating = False
         if errors:
-            pool._calibration = None
+            pool._fit().model = None
             for b in [boards[bi] for bi in scope.active]:
                 try:
                     _rpc(b, "iq/tx", {"muted": True})

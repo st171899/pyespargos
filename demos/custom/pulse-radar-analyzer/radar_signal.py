@@ -73,7 +73,7 @@ def chirp_reference(waveform, config, receive_rate_hz, transmit_rate_hz, *, band
     """
     if "reference_period_samples" in config:
         period = config["reference_period_samples"]
-        length = config["chirp_frames"] if config["waveform_type"] == "lfm" else period
+        length = config.get("reference_length_samples", config.get("chirp_frames", period)) if config["waveform_type"] == "lfm" else period
     else:
         # The Pluto demo still defines chirp count per 256-sample block.
         period = 256 // max(1, min(int(config["pings_per_256"]), 256))

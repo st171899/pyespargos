@@ -1,10 +1,5 @@
-Modes
-=====
-
-.. warning::
-
-   Bluetooth, IQ transmit streaming and continuous IQ receive streaming are experimental and under development.
-   The associated demos are unstable, and the API will change without notice.
+Sensor and controller modes
+===========================
 
 Each ESPARGOS board has eight sensor radios and a separate radio on the
 controller. Choose a sensor mode based on what you want to measure or
@@ -71,30 +66,8 @@ selection with ``board.get_controller_mode()`` and change it with
 ``board.set_controller_mode("wifi_iq")``.
 The other values are ``wifi``, ``ble`` and ``iq``.
 
-A controller-only master
-------------------------
-
-A board can supply the shared reference while the other arrays do all the
-receiving or transmitting. Give its address separately when you open the
-pool. For example, this setup has two receiving boards and 16 antennas::
-
-   from espargos import Pool
-
-   with Pool(["192.168.1.3", "192.168.1.4"],
-             reference_controller="192.168.1.2") as pool:
-       pool.configure(mode="wifi", channel=6)
-       calibration = pool.calibrate(per_board=False)
-
-Configure the master and slave reference connections as described in
-:doc:`combined-arrays`. The pool applies sensor modes to the two receiving
-boards and waits for their antennas. It uses the master's controller radio
-for the reference. Its eight sensors keep their existing roles. You can
-access the master directly as ``pool.reference_controller``.
-
-In a layout file, put ``reference_controller: 192.168.1.2`` under
-``combined-array``, alongside ``boards`` and ``array``. List only boards that
-contribute antennas in ``boards``. If the master also contributes antennas,
-include it in ``boards`` like any other array.
+A controller can supply the reference even if none of its sensors participate.
+See :ref:`choosing-the-clock-master` for the pool configuration.
 
 Mixing roles
 ------------
@@ -120,8 +93,8 @@ aperture kit and raw IQ on the other 28 antennas::
 Here ``handle_iq`` and ``handle_csi`` are your measurement callbacks. By
 default, each receiver waits for the antennas in its own mode. Results keep
 the pool's antenna layout, with gaps for antennas that did not contribute.
-To calibrate both groups across the kit, call ``pool.calibrate(per_board=False)``
-after assigning the modes. See :doc:`calibration` for the reference connections.
+To calibrate both groups across the kit, call ``pool.calibrate()``
+after assigning the modes. See :doc:`calibration` for how the pool calibrates each role.
 
 Each sensor has one role at a time. If two selections overlap, the later
 mode change takes effect on the shared antennas. Some settings apply to the
@@ -138,7 +111,7 @@ API 6 controllers you can change individual feeds while collecting data::
 
    from espargos import Pool
 
-   with Pool(["myspargel.local"]) as pool:
+   with Pool(["192.168.1.2"]) as pool:
        pool.configure(mode="wifi_iq", channel=11, input="right")
        pool.select(antennas=[1, 3, 5, 7]).configure(input="left")
 

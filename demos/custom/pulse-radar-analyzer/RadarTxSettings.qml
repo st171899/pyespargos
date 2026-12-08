@@ -71,21 +71,32 @@ ColumnLayout {
             value: backend.txController.state.count
             onValueModified: backend.txController.setSetting("count", value)
         }
-        Label { text: "TX source rate [MSa/s]" }
+        Label { text: "TX sample rate [MSa/s]" }
         ComboBox {
             objectName: "radarTxSampleRate"
             model: [80, 40, 20, 10, 5, 2.5]
             currentIndex: model.indexOf(backend.txSettings.fs_hz / 1000000)
             onActivated: backend.setTxSetting("fs_hz", model[currentIndex] * 1000000)
         }
-        Label { text: "Replay buffer [source samples]" }
+        Label { text: "Chirp bandwidth [MHz]"; visible: replayControls.hasChirps }
+        TX.IQTxNumber {
+            objectName: "radarTxChirpBandwidth"
+            visible: replayControls.hasChirps
+            minimum: 0.001
+            maximum: replayControls.txState.fs_hz / 1000000
+            value: backend.txSettings.bandwidth_hz / 1000000
+            onEdited: number => backend.setTxSetting("bandwidth_hz", number * 1000000)
+            ToolTip.visible: hovered
+            ToolTip.text: "Sweep bandwidth of the LFM chirps. Limited by the selected TX sample rate."
+        }
+        Label { text: qsTr("Replay buffer [samples at %1 MSa/s TX]").arg(replayControls.txState.fs_hz / 1000000) }
         ComboBox {
             objectName: "radarReplaySamples"
-            model: backend.txController.state.sample_counts
-            currentIndex: model.indexOf(backend.txController.state.samples)
+            model: replayControls.txState.sample_counts
+            currentIndex: model.indexOf(replayControls.txState.samples)
             onActivated: backend.txController.setSetting("samples", model[currentIndex])
         }
-        Label { text: "Chirps per replay buffer"; visible: replayControls.hasChirps }
+        Label { text: "Chirps per replay (per LFM beam)"; visible: replayControls.hasChirps }
         ComboBox {
             objectName: "radarChirpsPerReplay"
             visible: replayControls.hasChirps
@@ -94,9 +105,17 @@ ColumnLayout {
             onActivated: backend.txController.setSetting("chirps_per_replay", model[currentIndex])
         }
         Label {
+            objectName: "radarRxChirpSpacing"
             Layout.columnSpan: 2
-            text: replayControls.txState.dac_samples + " DAC samples per replay at 80 MSa/s"
-                + (replayControls.hasChirps ? " · " + replayControls.txState.pulse_period + " source samples between chirps" : "")
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            visible: replayControls.hasChirps
+            readonly property real spacing: replayControls.txState.samples / replayControls.txState.chirps_per_replay
+                * backend.rxSampleRateHz / replayControls.txState.fs_hz
+            readonly property real chunks: Number((spacing / 256).toFixed(2))
+            text: qsTr("Chirp spacing at %1 MSa/s RX: %2 samples (%3 %4)")
+                .arg(backend.rxSampleRateHz / 1000000).arg(Number(spacing.toFixed(2)))
+                .arg(chunks).arg(chunks === 1 ? qsTr("chunk") : qsTr("chunks"))
         }
     }
     CheckBox {

@@ -5,6 +5,15 @@ from collections import deque
 import numpy as np
 
 
+def replay_sections(start, length, period, width, limit=None):
+    """Group rows at the same replay phase without copying IQ samples."""
+    sections = period // width
+    for row in range(min(length // width, sections)):
+        phase = (start + row * width) % period
+        if limit is None or phase < limit:
+            yield phase, slice(row, None, sections)
+
+
 class RollingClutter:
     # At 25 acquisitions/s the time bound retains about ten snapshots. The
     # count bound also limits adaptation at high rates. Departed targets leave
@@ -18,7 +27,7 @@ class RollingClutter:
         self.sums = {}
         self.last_index = {}
 
-    def process(self, index, traces, now):
+    def process(self, index, traces, now, *, phase=0):
         """Subtract previous raw acquisitions, then learn this acquisition.
 
         Work before display decimation and matched filtering. Learning only
@@ -27,22 +36,25 @@ class RollingClutter:
         """
         cleaned = {}
         for antenna, values in traces.items():
-            trace = np.asarray(values, dtype=np.complex64).reshape(-1)
-            history = self.history.setdefault(antenna, deque())
-            if antenna not in self.sums or self.sums[antenna].shape != trace.shape:
+            key = (phase, antenna)
+            trace = np.asarray(values, dtype=np.complex64)
+            snapshot = trace.mean(axis=0) if trace.ndim == 2 and len(trace) > 1 else trace.reshape(-1)
+            history = self.history.setdefault(key, deque())
+            if key not in self.sums or self.sums[key].shape != snapshot.shape:
                 history.clear()
-                self.sums[antenna] = np.zeros(trace.shape, np.complex128)
-                self.last_index.pop(antenna, None)
-            total = self.sums[antenna]
+                self.sums[key] = np.zeros(snapshot.shape, np.complex128)
+                self.last_index.pop(key, None)
+            total = self.sums[key]
             while history and (len(history) > self.chunks or now - history[0][0] >= self.max_age):
                 total -= history.popleft()[1]
             # The first acquisition establishes the background; do not flash
             # the entire static scene while the rolling estimate warms up.
-            cleaned[antenna] = (trace - total / len(history)).astype(np.complex64) if history else np.zeros_like(trace)
-            if index > self.last_index.get(antenna, -1):
-                history.append((now, trace.copy()))
-                total += trace
-                self.last_index[antenna] = index
+            background = total / len(history) if history else snapshot
+            cleaned[antenna] = (trace - background).astype(np.complex64, copy=False)
+            if index > self.last_index.get(key, index - 1):
+                history.append((now, snapshot.copy()))
+                total += snapshot
+                self.last_index[key] = index
                 while len(history) > self.chunks:
                     total -= history.popleft()[1]
         return cleaned

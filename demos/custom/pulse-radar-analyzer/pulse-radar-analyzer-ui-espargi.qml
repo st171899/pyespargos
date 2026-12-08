@@ -32,9 +32,23 @@ Common.ESPARGOSApplication {
 		? lastTraceSample : Math.min(requestedPingLastSample, lastTraceSample)
 	readonly property int pingFirstSample: Math.min(requestedPingFirstSample, pingLastSample - 1)
 
+    component SampleWindowSelector: ComboBox {
+        required property string configKey
+        property string configProp: "currentValue"
+        property bool allowRawOrder: false
+        textRole: "text"
+        valueRole: "value"
+        model: [{value: 0, text: "Auto (TX repeat)"}]
+            .concat(allowRawOrder ? [{value: -1, text: "Off (raw order)"}] : [])
+            .concat([256, 512, 1024, 2048, 4096, 8192].map(n => ({value: n, text: n + " samples"})))
+        Component.onCompleted: appDrawer.configManager.register(this)
+        onCurrentValueChanged: appDrawer.configManager.onControlChanged(this)
+    }
+
     component RadarRangeField: TextField {
         id: rangeField
         required property bool upperBound
+        property bool edited: false
         readonly property real sample: upperBound ? backend.delayMax : backend.delayMin
         readonly property real meters: (sample - backend.radarDisplayZeroSample) * backend.radarMetersPerSample
         enabled: isFinite(backend.radarZeroSample)
@@ -47,13 +61,23 @@ Common.ESPARGOSApplication {
         }
         onMetersChanged: if (!activeFocus) refresh()
         Component.onCompleted: refresh()
-        onEditingFinished: {
-            if (acceptableInput && text.trim().length > 0)
-                backend.setRadarRangeMeters(Number(text), upperBound);
+        onTextEdited: edited = true
+        function commit() {
+            if (edited) {
+                if (upperBound && text.trim().length === 0)
+                    backend.resetRadarRangeMaximum();
+                else if (acceptableInput && text.trim().length > 0)
+                    backend.setRadarRangeMeters(Number(text), upperBound);
+                edited = false;
+            }
             refresh();
         }
+        onAccepted: commit()
+        onActiveFocusChanged: if (!activeFocus) commit()
         ToolTip.visible: hovered
-        ToolTip.text: "Enter meters. Snaps to the nearest received sample, keeping at least one sample in the observation interval."
+        ToolTip.text: upperBound
+            ? "Enter meters or clear the field to follow the selected sample window."
+            : "Enter meters. Snaps to the nearest received sample."
     }
 
     component RadarVelocityField: TextField {
@@ -170,6 +194,15 @@ Common.ESPARGOSApplication {
 			}
 
 
+            Label { text: "Range-zero window"; color: "#ffffff"; Layout.alignment: Qt.AlignRight; Layout.fillWidth: true }
+            SampleWindowSelector {
+                objectName: "rangeZeroWindowSelector"
+                configKey: "range_zero_window_samples"
+                allowRawOrder: true
+                ToolTip.visible: hovered
+                ToolTip.text: "Set the window length in RX samples. Radar maps are capped at one TX repeat. Off keeps Ping and Time IQ in received sample order."
+            }
+
 			Label { text: "Clutter removal"; color: "#ffffff"; Layout.alignment: Qt.AlignRight; Layout.fillWidth: true }
 			Switch {
 				id: removeLosSwitch
@@ -204,6 +237,15 @@ Common.ESPARGOSApplication {
                 ToolTip.text: "Automatic subtracts the previous 16 raw-IQ chunks, retaining at most 0.4 seconds of history. Stationary targets fade and slow motion may be attenuated. Zero Doppler subtracts the coherent mean over each processed Radar observation in Angle and range–angle, over the selected observation in range–Doppler, or over up to 64 received chunks in the snapshot views."
             }
 
+            Label { text: "Clutter map size"; color: "#ffffff"; Layout.alignment: Qt.AlignRight; Layout.fillWidth: true }
+            SampleWindowSelector {
+                objectName: "clutterMapSizeSelector"
+                configKey: "clutter_samples"
+                enabled: backend.clutterMode !== "zero_doppler"
+                ToolTip.visible: hovered
+                ToolTip.text: "Set how many RX samples Manual and Automatic clutter learn from the start of the TX repeat. Samples outside the map are left untouched."
+            }
+
 			// Empty label slot to align the action button onto the right side column layout
 			Item {
 				Layout.fillWidth: true
@@ -216,7 +258,7 @@ Common.ESPARGOSApplication {
 				Layout.preferredWidth: 180
 				onClicked: backend.calibrateClutter()
 				ToolTip.visible: hovered
-				ToolTip.text: "With the scene clear of moving targets and receiver settings fixed, average 200 synchronized 256-sample received-IQ chunks. The captured background stays fixed until you press this button again."
+				ToolTip.text: "With the scene clear of moving targets, collect at least 200 applicable synchronized RX chunks and cover every sample of the selected map. Recalibrate after changing the map size."
 			}
 
 			Label {

@@ -71,6 +71,7 @@ Drawer {
 			Common.IQSettings {
 				id: iqSettings
 				controller: root.controller
+				editableRadarVector: true
 				onControllerChanged: loadFromController()
 				Layout.fillWidth: true
 			}

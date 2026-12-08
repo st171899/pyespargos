@@ -1,119 +1,25 @@
-Calibration
-===========
+Calibrating an array
+====================
 
-A shared clock keeps ESPARGOS sensors in step, but their radio chains still
-add different phases and delays. Calibration measures these differences.
-We distinguish four kinds of offset:
+Calibrate antennas together before comparing their phases or steering a beam.
+For a single board, open the pool, configure the sensors and measure the reference::
 
-.. list-table::
-   :header-rows: 1
-   :widths: 12 32 56
+   from espargos import Pool
 
-   * - Offset
-     - Meaning
-     - Effect
-   * - CFO
-     - Carrier frequency offset
-     - The relative carrier phase drifts over time.
-   * - SFO
-     - Sampling frequency offset
-     - The sample grids drift apart over time.
-   * - STO
-     - Sampling time offset
-     - The sample grids start at different times.
-   * - CPO
-     - Carrier phase offset
-     - The carriers have different phases even at the same frequency.
+   with Pool("192.168.1.2") as pool:
+       pool.configure(mode="wifi", channel=6)
+       result = pool.calibrate()
 
-A shared clock removes relative CFO and SFO between sensors at the same
-carrier frequency and sample rate, including across connected arrays.
-An external transmitter can still have a frequency offset.
+For a wired kit, use ``Pool.from_config("config/aperture-kit-8x4.yml")``
+so calibration can account for the reference cables.
 
-STO and CPO remain. Two receivers can report different phases for the same
-signal, and identical samples can leave two transmitters at different times.
-We calibrate these differences to estimate directions and form transmit beams,
-using WiFi reference packets or broadband IQ pilots.
+.. raw:: html
 
-Phase, delay and amplitude
---------------------------
+   <span id="calibration-range-zero"></span><span id="tx-rx-delay-and-range-zero"></span>
 
-We choose one antenna as the reference. For the same input, we model another
-antenna's complex baseband signal as
-
-.. math::
-
-   y(t) = g\,e^{j\phi} x(t-\tau),
-
-where :math:`g > 0` is the relative gain, :math:`\phi` is the carrier phase
-offset (CPO), and :math:`\tau` is the relative delay, including the sampling
-time offset (STO).
-Positive :math:`\tau` means that the signal arrives later.
-
-.. figure:: _static/calibration-offsets.svg
-   :alt: A complex sample rotated by 45 degrees, a unit impulse delayed by 10 ns, and the resulting relative phase across frequency before and after correction.
-
-   Phase rotation and delay for :math:`g=1`, :math:`\phi=45^\circ` and
-   :math:`\tau=10\,\mathrm{ns}`. Correcting the phase removes the constant
-   offset. Correcting the delay also removes the slope across frequency.
-
-Using :math:`X(f)=\int x(t)e^{-j2\pi ft}\,dt`, we obtain the relative response
-
-.. math::
-
-   H(f) = \frac{Y(f)}{X(f)}
-        = g\,e^{j(\phi-2\pi f\tau)},
-   \qquad
-   \angle H(f) = \phi-2\pi f\tau \pmod{2\pi}.
-
-Here :math:`f` is the **frequency offset from the carrier**.
-The phase intercept at :math:`f=0` gives :math:`\phi`, and the slope is
-:math:`-2\pi\tau`. In the example, correcting only the 45° offset leaves
-an error of −72° at :math:`f=20\,\mathrm{MHz}`.
-
-We correct both terms by multiplying by
-
-.. math::
-
-   C(f) = e^{-j\phi} e^{+j2\pi f\tau},
-   \qquad C(f)Y(f) = gX(f).
-
-The gain :math:`g` remains: ESPARGOS corrects relative phase and delay, but
-does not equalize receiver gains, transmit power or antenna patterns.
-
-The calibration types
----------------------
-
-The paper `Phase Calibration of Distributed Antenna Arrays
-<https://arxiv.org/html/2304.05144v1>`_ by Larsson and Vieira (2023) is a good
-first overview of array calibration. We use their terminology from Sections II
-and III to distinguish the following calibration types:
-
-.. list-table::
-   :header-rows: 1
-   :widths: 12 46 42
-
-   * - Type
-     - What is known
-     - What it enables
-   * - FR
-     - Relative receive-chain phases
-     - Receive beamforming and angle estimation using array geometry
-   * - FT
-     - Relative transmit-chain phases
-     - Transmit beams in a chosen physical direction
-   * - R
-     - Relative TX/RX relationships between antennas
-     - Derive transmit weights from a received pilot using reciprocity
-   * - F
-     - FR and FT, plus the TX–RX phase relationship within each antenna
-     - A common phase reference for reception and transmission
-
-.. figure:: _static/calibration-types.svg
-   :alt: F implies FR plus FT, which in turn provides FR, FT and R. Arrows point from more information to less information.
-
-   An arrow means that the starting calibration also provides the information
-   of the type it points to, for the same antennas and operating configuration.
-   The reverse does not generally hold.
+For the phase and delay
+model behind these measurements, see :doc:`calibration-methods`. For the delay between
+transmission and reception, see :doc:`iq-timing`.
 
 Which antennas does a calibration cover?
 ----------------------------------------
@@ -138,15 +44,61 @@ To use several boards as one coherent array, calibrate them together against
 a common reference. Storing independent measurements in the same object does
 not align them.
 
-.. figure:: _static/calibration-objects.svg
-   :alt: Calibration contains CalibrationGroups, each containing AntennaCorrections with a CalibrationState and Antenna identity.
+.. _calibration-clock-groups:
 
-   The Python objects store per-antenna RX or TX phase and delay corrections,
-   together with the state for which each correction is valid.
+Calibration within a clock group
+--------------------------------
 
-An :class:`Antenna <espargos.calibration.Antenna>` identifies a controller address and a hardware antenna ID, 0–7.
-These IDs are not row/column indices. Use the board revision's mapping when
-indexing array-shaped CSI or IQ data.
+Phase and timing can only be calibrated between antennas that share a clock.
+If your pool contains several :ref:`clock groups <pool-clock-groups>`,
+``pool.calibrate()`` measures each group independently. The relative phase
+and time offsets between groups remain unknown.
+
+A **clock group** describes a physical connection. A **calibration group**
+records a measurement of particular antennas at particular settings. One
+clock group can have separate measurements for RX and TX, for different
+WiFi channels, or for antenna subsets calibrated separately. Sharing a clock
+makes a joint measurement possible. The antennas still need a usable
+reference signal to measure their relative phase and delay.
+
+The ``Calibration`` returned by ``pool.calibrate()`` is a collection.
+In the six-board example in :doc:`clock-groups`, all receivers use the same
+WiFi channel, so ``result.groups`` contains three independent calibration
+groups. One holds corrections for the 32 antennas in the kit. Each of the
+other two holds corrections for the eight antennas on one standalone board.
+You can see which boards and how many antennas each measurement covers::
+
+   result = pool.calibrate()
+   for group in result.groups:
+       print(group.clock_group.hosts, len(group.corrections))
+
+Each measurement uses its clock group's master as the reference source.
+To select the antennas mounted on one panel, use
+``pool.apertures["panel"].calibrate()``.
+The pool also saves the corrections in ``pool.calibrations``.
+
+On a fresh pool you can also calibrate just two boards from the kit::
+
+   pair = pool.select(boards=["192.168.1.3", "192.168.1.4"])
+   result = pair.calibrate()
+
+If ``192.168.1.5`` is the kit master, it supplies the reference even though its
+antennas are outside the selection. Only the 16 selected antennas enter the
+result. If all 32 kit antennas already share a calibration, use a subset of
+that result or recalibrate the whole measured group. See
+:ref:`calibration-antenna-selection`.
+
+When you select several clock groups, the pool checks their reference roles
+before starting any measurement. If a reference measurement fails, the call raises an error
+identifying the affected group and antennas. To handle groups
+independently, call ``pool.select(boards=group.boards).calibrate()`` for each
+group. A lost timing reference invalidates measurements that depend on it.
+Calibrations in other clock groups remain usable.
+
+For board-local phase measurements in other modes, see :doc:`wifi-iq-reception`
+and :doc:`ble-reception`.
+
+.. _calibration-antenna-selection:
 
 Choose what to calibrate
 ------------------------
@@ -178,10 +130,11 @@ Selecting sensors alone changes no settings.
      - Creates an independent group.
 
 The rule applies separately to RX and TX at each frequency. To combine
-independent groups coherently, calibrate their union together.
+separately measured antennas coherently, calibrate their union together
+while they share one clock.
 
-WiFi calibration can visit several channels in one call. Selected IQ sensors
-need one center frequency and RX sample rate. TX sensors also need prepared
+WiFi calibration can visit several channels in one call. Within each clock group, selected IQ
+sensors need one center frequency and the receivers need one sample rate. TX sensors also need prepared
 waveforms of equal replay length and rate. Reciprocity requires at least two
 selected transmitters at 80 MSa/s. Below 80 MSa/s, use ``tx_method="monitor"``
 and recalibrate after any replay restart. Timestamps alone do not resolve
@@ -200,73 +153,6 @@ transmission on participating boards. These settings are restored afterward.
    but starts without stored Python calibration. Creating a new grid during
    subgroup calibration is rejected because it would restart other sensors.
 
-Multi-board reciprocal TX calibration temporarily uses selected IQ RX sensors as pilot transmitters
-as well as receivers. This includes receive-only boards, whose reciprocal links
-can connect isolated same-board REF branches. The configured calibration path
-is used for all pilots. After measurement, helpers return to RX and only the
-original IQ TX sensors receive transmit corrections.
-
-After TX calibration restores the mixed sensor roles, a final REF measurement
-refits the active receivers' phase and delay. This does not change TX roles,
-frequencies, or replay origins. Receiver correction epochs are taken from fresh
-chunks after restoring the operating sample rate and trigger. TX replay epochs
-and origins must remain unchanged before the combined result is published.
-
-How to measure calibration
---------------------------
-
-Receive calibration
-~~~~~~~~~~~~~~~~~~~
-
-The controller sends a reference through the REF distribution network.
-We measure it at the sensors and subtract the modeled cable and distribution
-delays to obtain **FR calibration**. WiFi uses reference packets, IQ uses a
-broadband signal.
-
-Combined arrays need a shared clock, a common RF reference and the correct
-cable lengths. See :doc:`combined-arrays` for wiring and configuration.
-
-Transmit calibration
-~~~~~~~~~~~~~~~~~~~~
-
-We can measure the transmit offsets in two ways. In both cases, we start with
-receive calibration.
-
-.. figure:: _static/calibration-paths.svg
-   :alt: Forward reference calibration followed by controller-monitor measurements or reciprocal sensor pilot exchanges
-
-   Arrows show calibration signals. The shared clock and control connections
-   are omitted.
-
-**Controller monitor.** Sensors transmit pilots back through REF to the
-controller's receiver. Its response is common to all measurements. Subtracting
-the modeled REF delays gives the relative TX phase and delay. This needs a
-bidirectional RF path.
-
-.. warning::
-
-   Aperture kits use a unidirectional amplifier-splitter in the REF network,
-   so we cannot use controller-monitor TX calibration with these kits. Use
-   reciprocal sensor calibration instead.
-
-**Reciprocal sensor links.** Sensors exchange pilots in both directions,
-either over the air or through coupling between REF ports. Comparing the two
-directions cancels the coupling, provided it is reciprocal and stable during
-the measurement. After removing the measured RX response, we obtain the
-relative TX response. The selected sensors need enough usable links to connect
-them. The procedure tries additional reference sensors if needed and validates
-the result with fresh captures.
-
-Both methods start with forward REF receive calibration and provide **FR + FT**.
-IQ synchronization also puts TX and RX on a common sample grid, but the common
-carrier-phase offset between TX and RX remains unknown. This is not full
-**F calibration**, though it is enough for receive processing and geometric
-transmit steering.
-
-Accuracy depends on the reference-path model. A wrong cable delay becomes a
-calibration error, and differences between the REF and antenna routes can
-leave residual offsets.
-
 WiFi: measure and apply a calibration
 -------------------------------------
 
@@ -283,7 +169,7 @@ clock reference. Subset or multi-channel measurements retain separate groups.
 
    from espargos import Pool
 
-   with Pool("172.16.0.241") as pool:
+   with Pool("192.168.1.3") as pool:
        pool.configure(mode="wifi", channel=6, secondary_channel=0)
        pool.select(antennas=[0, 1, 2, 3]).configure(channel=1)
        receiver = pool.wifi
@@ -316,12 +202,11 @@ We can use a subset of an existing measurement without recalibrating::
 
    from espargos.calibration import Antenna
 
-   subset = result.select(antennas=[Antenna("172.16.0.241", a) for a in [0, 2]])
+   subset = result.select(antennas=[Antenna("192.168.1.3", a) for a in [0, 2]])
 
-WiFi uses a separate reference for each board by default. For a combined
-array sharing a reference, pass ``per_board=False``. A layout loaded with
-:meth:`Pool.from_config() <espargos.pool.Pool.from_config>` supplies cable
-corrections, but does not choose this setting for you:
+WiFi receivers sharing a clock and channel can be calibrated together.
+:meth:`Pool.from_config() <espargos.pool.Pool.from_config>` also supplies
+the cable lengths used to correct for reference propagation delays.
 
 .. code-block:: python
 
@@ -329,7 +214,7 @@ corrections, but does not choose this setting for you:
 
    with Pool.from_config("config/aperture-kit-8x4.yml") as pool:
        pool.configure(mode="wifi", channel=6, secondary_channel=0)
-       result = pool.calibrate(per_board=False)
+       result = pool.calibrate()
 
 Both 20 MHz and bonded 40 MHz WiFi channels are supported.
 
@@ -364,7 +249,7 @@ matches the capture:
            if not receiver.calibration_applies_to(cluster):
                raise RuntimeError("IQ capture does not match the calibration")
            spectrum = np.fft.fftshift(np.fft.fft(cluster.iq, axis=-1), axes=-1)
-           spectrum *= receiver.cal_correction(fft_size=cluster.iq.shape[-1])
+           spectrum *= receiver.cal_correction(fft_size=cluster.iq.shape[-1], clock_group=cluster.clock_group)
            print(spectrum.shape)
 
        receiver.add_callback(receive)
@@ -396,158 +281,14 @@ The pool uses reciprocity by default, but we can select either method::
 
 With reciprocity, choose ``path="antenna_l"`` or ``"antenna_r"`` for OTA
 measurements. TX calibration applies the corrections on the sensors, so do
-not apply them again to uploaded waveforms. Each run uses one common TX
-frequency and replay length.
+not apply them again to uploaded waveforms. Within each clock group, transmitters need a common
+frequency and replay length. On an aperture kit with an amplifying splitter,
+use reciprocity. The amplifier only passes the reference in one direction.
+Calibrate multi-board transmitters from Python. The web interface supports
+TX calibration on standalone arrays.
 
 See :doc:`iq-transmission` for a complete :class:`Pool <espargos.pool.Pool>` example, waveform
 selection and steering for single and combined arrays.
-
-.. _calibration-range-zero:
-
-TX–RX delay and range zero
-----------------------------------
-
-RX calibration aligns receivers with one another. TX calibration does the
-same for transmitters. Neither determines the remaining hardware delay
-between TX and RX. Measuring it separately lets us distinguish hardware delay
-from the signal's travel time along the measured path.
-:meth:`pool.calibrate_tx_rx_delay() <espargos.pool.Pool.calibrate_tx_rx_delay>` sends its own probes through
-the selected path, then restores the application waveforms and settings.
-The default is the reference network. Antenna paths are also supported.
-
-.. code-block:: python
-
-   pool.calibrate(tx_method="monitor")       # or "reciprocity"
-   timing = pool.calibrate_tx_rx_delay()
-
-   hardware_delay_s = timing.delays_s[transmitter]
-   propagation_delay_s = measured_delay_s - hardware_delay_s
-
-Use one RX calibration group and one TX calibration group at the same
-frequency, with prepared TX buffers and valid calibration. Sensors within
-each group share a phase reference. Timing probes temporarily use 80 MSa/s
-reception, then restore the selected RX rate and application waveforms.
-Probe RX gain defaults to 24 dB. For weak sensor-to-sensor coupling through a
-splitter, increase the temporary measurement gain, for example
-``pool.calibrate_tx_rx_delay(rx_gain=42)``. Application RX gains are restored
-after measurement. Signal quality, clipping, and independent-capture timing
-checks still apply.
-
-The TX replay length stays unchanged. For buffers longer than 1024 samples,
-the probe repeats every 1024 samples. The reference path must be shorter than
-this probe period to avoid ambiguous delays. Changing the TX replay length
-invalidates the old calibration.
-``transmitter`` is an :class:`Antenna <espargos.calibration.Antenna>` from the TX selection.
-
-Use :meth:`pool.select(antennas=...).calibrate_tx_rx_delay() <espargos.pool.AntennaSelection.calibrate_tx_rx_delay>` to measure a subset,
-including both TX and RX sensors. Below 80 MSa/s, include all active RX sensors
-on each affected board because the RX rate is shared. Independent groups need
-separate timing records.
-
-The reference path must provide coupling between sensor ports. We subtract
-the modeled delays of board traces and configured cables. Any splitter or
-cable delay missing from that model remains a range error.
-
-For an antenna path, supply its propagation delay explicitly::
-
-   timing = pool.calibrate_tx_rx_delay(
-       path="antenna_r",
-       reference_delays_s={(tx, rx): path_delay_s for tx in tx_antennas
-                           for rx in rx_antennas},
-   )
-
-Timing between already calibrated groups
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Suppose 32 transmitters already share a calibrated replay time origin and 32
-receivers share a calibrated capture time origin. The remaining quantity for
-range zero is the delay between these origins. A pilot measures that delay
-plus its propagation time. On an antenna path, use the **one-way** distance
-between the TX and RX antennas, even when the eventual application is radar.
-
-For example, given TX and RX selections from the same pool and known antenna
-positions in metres in a common coordinate system::
-
-   import math
-
-   link = pool.select(antennas=[*tx_group.antennas, *rx_group.antennas])
-   flight_times = {
-       (tx, rx): math.dist(position_m[tx], position_m[rx]) / 299_792_458
-       for tx in tx_group.antennas for rx in rx_group.antennas
-   }
-   timing = link.calibrate_tx_rx_delay(
-       path="antenna_r", reference_delays_s=flight_times, method="group",
-   )
-
-The default method (``"per_tx"``) probes each TX in turn with all selected
-receivers listening and returns an individual correction for each TX. Use it
-to check for residual timing differences between transmitters.
-With ``method="group"``, the within-group timing corrections must already be
-accurate enough for the intended measurement. The routine tries transmitters
-in random order without replacement. It checks two batches of captures for each
-path, subtracts the known flight times, and looks for agreement first among
-receivers and then among distinct transmitters. Each TX gets one vote. A
-strong reflection on a single link therefore cannot dominate by signal power.
-
-The measurement stops when three distinct transmitters (or all TXs for a
-group smaller than three) agree to within a quarter of an 80 MSa/s sample,
-about 3.1 ns. They must form a strict majority of the usable TX estimates.
-The same agreement window is used across usable receivers in each turn.
-Only paths listed in ``reference_delays_s`` are probed in group mode, so
-a sparse table of measured line-of-sight distances is sufficient.
-Missing captures, clipped links and isolated outliers can be skipped. If the
-remaining transmitters cannot supply enough matching observations, the
-measurement stops early with an error. The accepted delay applies to
-every selected transmitter, including those that were never probed. Over the
-air, choose paths where the direct signal is detectable. A reflection common
-to most measured paths can still bias the result. The measured delay is
-ambiguous modulo the repeating probe period. Group mode uses a common
-period that fits every candidate TX replay buffer.
-
-We can also remove the hardware delay directly from a channel spectrum::
-
-   channel *= timing.response(transmitter, frequencies_hz)
-
-``frequencies_hz`` contains absolute RF frequencies, as for RX corrections.
-Apply the RX correction first. The sensor already applies its TX correction.
-The timing correction then places the delay origin at the antenna feeds.
-It corrects delay, but does not measure the remaining common carrier-phase
-offset between TX and RX.
-
-If a separate instrument or application has measured a known path, use
-:meth:`TxRxDelayCalibration.from_reference(calibration, measured_delay_s=..., reference_delay_s=...) <espargos.iq_tx_rx_delay.TxRxDelayCalibration.from_reference>` to store its result. Select one coherent RX group
-and TX group from :attr:`pool.calibrations <espargos.pool.Pool.calibrations>`. Independent groups or different
-frequencies need separate timing records.
-
-Reusing TX–RX delay calibration after mode changes
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-:attr:`pool.calibrations <espargos.pool.Pool.calibrations>` retains RX and TX corrections independently. At a fixed
-frequency, IQ RX/TX switches preserve RF phase but restart the sample engine.
-:meth:`pool.configure() <espargos.pool.Pool.configure>` adjusts the retained corrections to the reported sample
-start time automatically. Both directions must have been calibrated beforehand.
-Retuning, changing sample rate or TX replay length, entering WiFi, or rebooting
-requires recalibration.
-
-For example, after measuring both directions for the selected transmitters::
-
-   transmitters.stop_transmission()
-   transmitters.configure(mode="iq_rx")
-   # These antennas can now receive using their retained RX corrections.
-   transmitters.configure(mode="iq_tx")
-   calibration = pool.calibrations
-   timing = timing.for_calibration(calibration)
-   transmitters.start_transmission()
-
-:meth:`timing.for_calibration() <espargos.iq_tx_rx_delay.TxRxDelayCalibration.for_calibration>` checks that the original measurement groups still
-cover these sensors. Use the updated RX corrections for subsequent captures.
-The sensors already apply the updated TX corrections.
-
-:meth:`pool.refresh_calibration() <espargos.pool.Pool.refresh_calibration>` explicitly checks when each sensor started sampling or playing its waveform, briefly
-changing and restoring the capture trigger. Call it outside capture callbacks.
-The pool must be the sole configuration owner. After changes through another
-application or direct board API calls, recalibrate. Mode changes are blocking
-control operations and do not provide sample-timed TX/RX switching.
 
 Validity and reuse
 ------------------
@@ -592,25 +333,3 @@ retune away and back. After changing
 tuning or modes outside the pool, recalibrate. For WiFi, first call
 :meth:`invalidate_calibration() <espargos.wifi_transceiver.WiFiTransceiver.invalidate_calibration>`.
 WiFi states belong to the pool that created them.
-
-Use stored corrections
-----------------------
-
-:meth:`result.select() <espargos.calibration.Calibration.select>` extracts a
-subset. :meth:`older.merge(newer) <espargos.calibration.Calibration.merge>`
-combines results or replaces complete groups. Partial replacements raise
-``ValueError``. Neither operation aligns independent references.
-
-For custom processing,
-:meth:`result.response(states, frequencies_hz) <espargos.calibration.Calibration.response>`
-returns one row per supplied state and one column per **absolute RF frequency
-in Hz**. Missing or stale corrections raise ``KeyError``. Mixing independent
-references for the same RX/TX role raises ``ValueError``. Process those groups
-separately or calibrate them together. This method does not read the hardware.
-
-For one antenna, use
-:meth:`result.correction(state) <espargos.calibration.Calibration.correction>`
-and its :meth:`response() <espargos.calibration.AntennaCorrection.response>`.
-Apply RX corrections once. TX calibration is already applied on the sensors.
-:attr:`result.diagnostics <espargos.calibration.Calibration.diagnostics>` holds
-the measurement method and available fit results.

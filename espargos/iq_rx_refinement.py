@@ -55,7 +55,7 @@ def calibrate_receivers(pool, center, timeout=10.0, rx_gain=None, cable_lengths=
     success = False
     restored = False
     pool._calibrating = True
-    pool._calibration = None
+    pool._fit().model = None
 
     def restore(pair, *, trigger=True):
         bi, board = pair
@@ -165,13 +165,13 @@ def calibrate_receivers(pool, center, timeout=10.0, rx_gain=None, cable_lengths=
             for a, mode in enumerate(config["modes"]):
                 if mode == "iq_tx" and any(current[bi]["sensors"][a][key] != states[bi]["sensors"][a][key] for key in ("boot_id", "epoch", "origin_ns")):
                     raise RuntimeError("A calibrated TX replay restarted during RX calibration")
-        pool._calibration = model
-        pool._calibration_epoch, pool._calibration_grid_origin = epoch.tobytes(), grid
-        pool._calibration_center_frequency = center
         rates = {DECIM_TO_FS[c["adc_decimation"]] for bi, c in enumerate(saved) if mask[bi].any()}
         if len(rates) != 1:
             raise RuntimeError("Final RX calibration requires one sample rate")
-        pool._calibration_sample_rate = rates.pop()
+        fit = pool._fit()
+        fit.epoch, fit.grid_origin = epoch.tobytes(), grid
+        fit.center_frequency, fit.sample_rate = center, rates.pop()
+        fit.model = model
         pool._logger.info("Final RX calibration verified for %d sensors: coherence %.3f, residual %.3f rad", mask.sum(), quality, residual)
         success = True
     finally:
@@ -187,7 +187,7 @@ def calibrate_receivers(pool, center, timeout=10.0, rx_gain=None, cable_lengths=
         finally:
             try:
                 if not success:
-                    pool._calibration = None
+                    pool._fit().model = None
                     iq_reference._map(lambda b: _rpc(b, "iq/tx", {"muted": True}), [boards[bi] for bi in scope.active])
             finally:
                 pool._calibrating = False

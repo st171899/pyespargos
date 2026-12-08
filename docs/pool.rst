@@ -1,11 +1,6 @@
 Boards and pools
 =====================
 
-.. warning::
-
-   Bluetooth, IQ transmit streaming and continuous IQ receive streaming are experimental and under development.
-   The associated demos are unstable, and the API will change without notice.
-
 :class:`Board <espargos.board.Board>` represents one ESPARGOS array. :class:`Pool <espargos.pool.Pool>` groups one or more boards
 and owns their connections. The boards need not form a regular arrangement.
 Use it as a context manager so that streams are closed and transmissions
@@ -24,7 +19,7 @@ them when it exits::
 
    from espargos import Board, Pool
 
-   with Pool([Board("192.168.1.2"), Board("172.16.0.241")]) as pool:
+   with Pool([Board("192.168.1.2"), Board("192.168.1.3")]) as pool:
        pool.configure(mode="wifi", channel=6)
 
 No geometry is needed for reception or explicit per-antenna TX weights.
@@ -34,11 +29,18 @@ For an aperture kit, load the existing configuration file instead:
 
    pool = Pool.from_config("config/aperture-kit-8x4.yml")
 
-The file supplies board names, addresses, antenna geometry and reference-cable
-information. Loading it does not connect to hardware, change modes or enable
+:doc:`array-layouts` describes board inventory, clock wiring and named apertures.
+Select a panel with ``pool.apertures["panel"]``. Loading it does not connect to hardware, change modes or enable
 transmission. Entering ``with pool:`` opens the connections. For a GUI, call
 :meth:`pool.open() <espargos.pool.Pool.open>` and :meth:`pool.close() <espargos.pool.Pool.close>` explicitly from its hardware worker.
 A pool cannot be reopened after closing it.
+
+.. raw:: html
+
+   <span id="clock-groups"></span><span id="pool-clock-groups"></span>
+
+Passing a list of boards declares that they share a clock. If the pool contains
+independently clocked arrays, declare their :doc:`clock-groups` explicitly.
 
 Choose antennas, then configure them
 ------------------------------------
@@ -89,7 +91,7 @@ WiFi packet transmission also uses :attr:`pool.wifi <espargos.pool.Pool.wifi>`, 
 :doc:`iq-transmission`. For live sources, see :doc:`iq-transmit-streaming`.
 Both use the pool's connections and IQ receiver.
 Beamspace steering across boards requires geometry from :meth:`from_config() <espargos.pool.Pool.from_config>`.
-A :class:`Pool <espargos.pool.Pool>` built from addresses alone can still use explicit per-antenna
+A :class:`Pool <espargos.pool.Pool>` built from addresses alone supports explicit per-antenna
 complex weights.
 Creating these TX controls mutes transmission. Preparing a waveform does not
 start it. Use :meth:`selection.start_transmission() <espargos.pool.AntennaSelection.start_transmission>` and
@@ -110,20 +112,7 @@ coverage. Recalibration must include each overlapping calibration group in
 full. Using a subset without recalibrating is always allowed.
 Successful results are also merged into :attr:`pool.calibrations <espargos.pool.Pool.calibrations>`.
 
-TX uses reciprocal sensor measurements by default. Select
-``tx_method="monitor"`` for a bidirectional REF path to the controller, or
-``path="antenna_r"`` / ``"antenna_l"`` for OTA reciprocal measurements.
-
-IQ calibration requires a common frequency and RX sample rate within the
-selection. Sensors outside it keep their modes, tuning and stored corrections.
-Shared capture controls and transmission pause during the measurement.
-Subgroup recalibration reuses an existing sample grid at 80 MSa/s. See
-:doc:`calibration` for initial synchronization and independent group references.
-WiFi calibration can measure multiple channel groups without retuning receivers.
-
-Saved calibration is bound to the hardware state in which it was measured.
-Changing modes or retuning can invalidate it. See :doc:`calibration` for group
-references, subset selection and validity checks.
+See :doc:`calibration` for sensor selection, measurement methods and when to recalibrate.
 
 Reports and measurements
 ------------------------

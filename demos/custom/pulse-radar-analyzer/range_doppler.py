@@ -301,10 +301,15 @@ class SampleRadar:
             start = index * 256
             end = max(end, start + 256 + source_group(count - 1, skip) * step)
             offset = 0
+            # Keep all sections of an actual multi-chunk acquisition in its
+            # own slow-time row. A capture can start part-way through the TX
+            # replay, so place its samples circularly on the global phase grid.
+            origin = capture * 256 if period > 256 and capture is not None else 0
             while offset < 256:
-                pulse, phase = divmod(start + offset, period)
-                length = min(period - phase, 256 - offset)
-                key = (group, count, step, pulse, skip)
+                pulse, capture_phase = divmod(start + offset - origin, period)
+                phase = (origin + capture_phase) % period
+                length = min(period - capture_phase, period - phase, 256 - offset)
+                key = (group, count, step, origin + pulse * period, skip)
                 if key not in rows:
                     if (len(rows) + 1) * self.channels * period > 8_388_608:
                         raise ValueError("Replay/history combination is too large; reduce history chunks/lanes or replay length.")
@@ -316,7 +321,7 @@ class SampleRadar:
         keys = list(rows)
         data = np.asarray([rows[k][0] for k in keys])
         valid = np.asarray([rows[k][1] for k in keys])
-        times = np.asarray([k[3] * period - first for k in keys], np.float64)
+        times = np.asarray([k[3] - first for k in keys], np.float64)
         centers = times + np.asarray([accumulation_center(k[1], k[2], k[4]) for k in keys])
         weight = valid.astype(np.float32)
         coherent = 0.0

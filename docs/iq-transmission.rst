@@ -5,11 +5,6 @@ This page explains how to transmit arbitrary cyclic IQ waveforms. You choose
 the samples for one period, and the sensors play them in a loop. To stream
 non-repeating data, see :doc:`iq-transmit-streaming`.
 
-.. warning::
-
-   IQ transmit streaming is experimental and under development.
-   The associated demos are unstable, and the API will change without notice.
-
 .. figure:: _static/iq-beams.svg
    :alt: One ESPARGOS array steering a sensing chirp left and a communications waveform right
    :align: center
@@ -89,11 +84,11 @@ To send a live waveform or a sequence of symbols from your computer, see
 :doc:`iq-transmit-streaming`.
 
 An individual array can also use ``tx_method="monitor"`` for calibration.
-See :doc:`calibration` for the two methods and their requirements.
+See :doc:`calibration-methods` for the two methods and their requirements.
 
 To transmit through an antenna feed, configure ``output="antenna_r"`` or
 ``"antenna_l"`` instead. ``"isolated"`` disconnects both antennas and Reference.
-The legacy spelling ``"isolation"`` is also accepted by ``configure()``.
+``configure()`` also accepts ``"isolation"`` as an alias for ``"isolated"``.
 Stopping transmission replaces the samples with silence while replay keeps
 running, preserving calibration timing. Closing the pool also stops TX.
 
@@ -223,8 +218,8 @@ can mix four cyclic beams and one optional live stream.
 The sum of the amplitude-weight magnitudes must not exceed one. The library
 raises an error if either limit is exceeded.
 
-Beamspace steering across boards requires their antenna positions, a shared
-clock and reference distribution. For a combined aperture, load its layout::
+Beamspace steering across boards requires their antenna positions, one calibrated
+:doc:`clock group <clock-groups>` and reference distribution. For a combined aperture, load its layout::
 
    with Pool.from_config("config/aperture-kit-8x4.yml") as pool:
        pool.configure(mode="iq_tx", frequency_hz=2380e6)
@@ -326,7 +321,8 @@ We configure it through the pool::
    pool.configure_monitor({"enabled": False})
 
 :meth:`collect() <espargos.reference_monitor.ReferenceMonitor.collect>` returns fresh complex sample arrays. Closing the pool stops its
-monitor and releases the subscription.
+monitor and releases the subscription. In a multi-clock pool, pass
+``clock_group=group`` when enabling or disabling a monitor to select its master.
 
 IQ Transmit Beamforming Demo
 ----------------------------

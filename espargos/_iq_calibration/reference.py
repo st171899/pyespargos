@@ -196,11 +196,13 @@ def _reference_session(pool, center_hz=None, rx_gain=None, scope=None, keep_blue
     rx_gain = reference_gain(pool, rx_gain)
     from ..iq_tx_control import _rpc, _wait
 
-    muted = dict(zip(scope.active, _map(lambda bi: _rpc(pool.boards[bi], "iq/tx")["muted"], scope.active)))
+    changed_mutes = set()
 
     def mute_board(bi):
         board = pool.boards[bi]
-        _rpc(board, "iq/tx", {"muted": True})
+        if "iq_tx" in saved[bi]["modes"] and not _rpc(board, "iq/tx")["muted"]:
+            changed_mutes.add(bi)
+            _rpc(board, "iq/tx", {"muted": True})
         _wait(board, lambda state: all(not x["enabled"] or abs(x["applied_amplitude"]) < 1e-8 for x in state["sensors"]), 3)
 
     pool._calibrating = True
@@ -239,14 +241,14 @@ def _reference_session(pool, center_hz=None, rx_gain=None, scope=None, keep_blue
             _map(restore_board, [(bi, saved[bi]) for bi in scope.active])
             pool._calibrating = False
 
-            def restore_mute(pair):
-                bi, was_muted = pair
+            def restore_mute(bi):
+                board = pool.boards[bi]
                 try:
-                    _rpc(pool.boards[bi], "iq/tx", {"muted": was_muted})
+                    _rpc(board, "iq/tx", {"muted": False})
                 except Exception as error:
                     errors.append(error)
 
-            _map(restore_mute, muted.items())
+            _map(restore_mute, changed_mutes)
             if errors:
                 raise RuntimeError(f"Failed to restore reference session settings: {errors}") from errors[0]
 

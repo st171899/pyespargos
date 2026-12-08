@@ -1,11 +1,6 @@
 API Reference
 =============
 
-.. warning::
-
-   Bluetooth, IQ transmit streaming and continuous IQ receive streaming are experimental and under development.
-   The associated demos are unstable, and the API will change without notice.
-
 *The API is unstable at this early stage of development.*
 
 espargos.board
@@ -32,6 +27,12 @@ espargos.board_wifi_tx
    :undoc-members:
    :show-inheritance:
 
+espargos.clock_group
+--------------------
+
+.. automodule:: espargos.clock_group
+   :members:
+
 espargos.pool
 -------------
 
@@ -42,6 +43,11 @@ espargos.pool
    :show-inheritance:
 
 .. currentmodule:: espargos.pool
+
+.. py:attribute:: Pool.clock_groups
+   :type: tuple[espargos.clock_group.ClockGroup, ...]
+
+   The measurement boards grouped by clock source. See :ref:`pool-clock-groups`.
 
 .. py:attribute:: Pool.calibrations
    :type: espargos.calibration.Calibration
@@ -202,10 +208,10 @@ espargos.array_processing
    :undoc-members:
    :show-inheritance:
 
-espargos.combined_array
------------------------
+espargos.array_geometry
+------------------------
 
-.. automodule:: espargos.combined_array
+.. automodule:: espargos.array_geometry
    :members:
    :undoc-members:
    :show-inheritance:
@@ -217,7 +223,6 @@ Common
    :members:
    :undoc-members:
    :show-inheritance:
-   :no-index:
 
 espargos.board_iq
 -----------------

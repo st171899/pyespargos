@@ -203,13 +203,14 @@ class TXSignals:
             if not isinstance(signal.steering, Beamspace):
                 continue
             members = set(signal.antennas)
-            geometry = getattr(tx.owner, "_geometry", None)
-            if geometry is not None and geometry.groups:
+            if len(tx.owner.apertures) > 1:
                 hosts = {a.host for a in members}
-                if not any(hosts <= {geometry.hosts[i] for i in g["boards"]} for g in geometry.groups.values()):
+                if not any(hosts <= {a.host for a in aperture.antennas} for aperture in tx.owner.apertures.values()):
                     raise ValueError("A geometric transmit beam must stay within one physical aperture group")
             if antennas is not None and not members.intersection(antennas):
                 continue
+            if members:
+                tx.owner.master_for(tx.owner._selected_clock(members))
             # Waveforms are normally prepared before the first calibration.
             if preparing and not members.intersection(known):
                 continue

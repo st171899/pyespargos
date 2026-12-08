@@ -47,22 +47,11 @@ def horizontal_mean_power(snapshots, frequency_hz, spacing_m, bins=256):
     return np.maximum(power, 0)
 
 
-def pulse_spectrum(profiles, present, slots, suppress):
-    """Weighted coherent spectra of range profiles on one observed PRI lattice.
-
-    profiles has axes pulse, antenna, delay. A missing pulse keeps its PRI
-    slot, and each antenna uses only its own acquired weight.
-    """
-    size = int(slots[-1]) + 1
-    taper = np.hanning(size + 2)[1:-1][slots].astype(np.float32)
-    weight = taper[:, None] * present
-    total = weight.sum(axis=0)
+def _pulse_spectrum(profiles, weights, slots, fft_size, suppress):
+    """Transform one range tile, leaving missing PRI slots at zero."""
     if suppress:
-        summed = np.einsum("pa,pad->ad", weight, profiles)
-        mean = np.divide(summed, total[:, None], out=np.zeros_like(summed), where=total[:, None] > 0)
-        profiles = profiles - mean
-    weights = np.divide(weight, total, out=np.zeros_like(weight), where=total > 0)
-    lattice = np.zeros((*profiles.shape[1:], fft.next_fast_len(2 * size)), np.complex64)
+        profiles = profiles - np.einsum("pa,pad->ad", weights, profiles)
+    lattice = np.zeros((*profiles.shape[1:], fft_size), np.complex64)
     lattice[..., slots] = (profiles * weights[..., None]).transpose(1, 2, 0)
     spectra = fft.fft(lattice, axis=-1, overwrite_x=True).transpose(2, 0, 1)
     if suppress:
@@ -70,16 +59,26 @@ def pulse_spectrum(profiles, present, slots, suppress):
     return spectra
 
 
-def range_angle_power(spectra, frequency_hz, spacing_m, bins=256):
-    """Project Doppler-resolved antenna voltages onto range and azimuth.
+def range_angle_power(profiles, present, slots, suppress, geometry, frequency_hz, spacing_m, bins=256):
+    """Beamform each slow-time Doppler bin and project the strongest power.
 
-    The input axes are Doppler, row, column, delay. As in the MIMO radar,
-    sum spatial cross products by lag within each row, then take the
-    strongest Doppler power at each range and direction. Keep the full
-    beam power in the map and use directional excess to select a bearing.
+    Range-profile axes are pulse, antenna and delay. Delays are tiled so the
+    Doppler and spatial transforms can share scratch data without retaining the
+    whole Doppler × antenna × delay cube. Return the best bearing's complex
+    aperture samples for the planar angle estimator.
     """
-    dopplers, _, columns, delays = spectra.shape
+    delays = profiles.shape[-1]
+    columns = geometry.shape[-1]
+    valid = (geometry >= 0) & (geometry < profiles.shape[1])
+    antenna_indices = geometry[valid]
+    pulse_count = int(slots[-1]) + 1
+    doppler_size = fft.next_fast_len(2 * pulse_count)
+    taper = np.hanning(pulse_count + 2)[1:-1][slots].astype(np.float32)
+    weight = taper[:, None] * present
+    total = weight.sum(axis=0)
+    weights = np.divide(weight, total, out=np.zeros_like(weight), where=total > 0)
     fft_size = fft.next_fast_len(max(bins, 2 * columns))
+    correlation_size = fft.next_fast_len(2 * columns - 1, real=True)
     directions = np.linspace(-1, 1, bins)
     periodic_index = directions * (frequency_hz * spacing_m / SPEED_OF_LIGHT) * fft_size
     edge = min(fft_size // 2, int(periodic_index[-1]))
@@ -91,20 +90,25 @@ def range_angle_power(spectra, frequency_hz, spacing_m, bins=256):
     best_score = 0.0
     strongest = None
     for start in range(0, delays, 8):
-        block = spectra[..., start : start + 8]
-        conjugate = block.conj()
-        lags = np.empty((dopplers, block.shape[-1], columns), np.complex64)
-        for lag in range(columns):
-            lags[..., lag] = np.einsum("frct,frct->ft", block[:, :, lag:], conjugate[:, :, : columns - lag])
+        spectra = _pulse_spectrum(profiles[..., start : start + 8], weights, slots, doppler_size, suppress)
+        dopplers, _, width = spectra.shape
+        aperture = np.zeros((dopplers, width, *geometry.shape), np.complex64)
+        aperture[..., valid] = spectra[:, antenna_indices, :].transpose(0, 2, 1)
+
+        # Wiener–Khinchin gives the sum of row cross-products at every
+        # antenna separation. Pad to get linear, rather than cyclic, lags.
+        voltage = fft.fft(aperture, n=correlation_size, axis=-1)
+        row_power = np.einsum("ftrc,ftrc->ftc", voltage.real, voltage.real)
+        row_power += np.einsum("ftrc,ftrc->ftc", voltage.imag, voltage.imag)
+        lags = fft.ihfft(row_power, axis=-1)[..., :columns]
         beams = fft.hfft(lags, n=fft_size, axis=-1)
-        # Project on the FFT grid first. Only the projected map needs
-        # interpolation to the display's uniform direction-cosine bins.
+        # Interpolate after projecting, so the display is uniform in
+        # direction cosine for the actual antenna spacing and RF frequency.
         projected = beams.max(axis=0)
         visible = projected[:, left] * (1 - fraction) + projected[:, right] * fraction
-        mapped = power[:, start : start + block.shape[-1]]
-        np.maximum(visible.T, 0, out=mapped)
-        # Compare each candidate with the typical Doppler power at its
-        # range. Direct-path fluctuations can raise that floor sharply.
+        np.maximum(visible.T, 0, out=power[:, start : start + width])
+
+        # Compare each candidate with the typical Doppler power at its range.
         local_peak = beams[..., : edge + 1].max(axis=-1)
         if edge:
             np.maximum(local_peak, beams[..., -edge:].max(axis=-1), out=local_peak)
@@ -116,7 +120,7 @@ def range_angle_power(spectra, frequency_hz, spacing_m, bins=256):
         doppler, delay = np.unravel_index(score.argmax(), score.shape)
         if score[doppler, delay] > best_score:
             best_score = float(score[doppler, delay])
-            strongest = (int(doppler), int(start + delay), float(local_peak[doppler, delay]))
+            strongest = (aperture[doppler, delay, ..., None].copy(), float(local_peak[doppler, delay]))
     return power, strongest
 
 

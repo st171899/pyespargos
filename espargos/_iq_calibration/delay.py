@@ -146,7 +146,7 @@ def measure(owner, antennas, path, reference_delays_s, timeout, *, method="per_t
     lanes_by_host = {}
     for antenna, sensor in zip(rx, ids):
         lanes_by_host.setdefault(antenna.host, set()).add(sensor)
-    paths = compute_reference_path_delays(boards, owner._geometry.cables, owner._geometry.velocity_factors) if reference_delays_s is None else None
+    paths = compute_reference_path_delays(boards, owner.reference_cables["cable_lengths"], owner.reference_cables["cable_velocity_factors"]) if reference_delays_s is None else None
 
     def propagation(transmitter, receiver):
         if reference_delays_s is not None:

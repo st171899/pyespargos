@@ -12,6 +12,9 @@ example, you can follow a carrier as it drifts or demodulate a signal that
 crosses many block boundaries. For short events that need several MHz of
 bandwidth, use the triggered captures in :doc:`iq-reception`.
 
+Streaming uses the same :ref:`per-group callbacks and completion masks <iq-capture-groups>`
+as triggered IQ.
+
 Continuous capture uses the downsample trigger in IQ RX mode. The Bluetooth
 capture path supplies 1.6 MSa/s through the 1.2 MHz analog filter. Each sensor
 digitally low-pass filters those samples before reducing them to the requested
@@ -66,7 +69,7 @@ address.
        if block.first_sample % 16000 == 0:
            print(block.first_sample, rms.round(1))
 
-   with Pool("myspargel.local") as pool:
+   with Pool("192.168.1.2") as pool:
        pool.configure(mode="iq_rx", frequency_hz=2437e6,
                       sample_rate_hz=16000, rx_gain=30, output="antenna_r")
        pool.calibrate()
@@ -100,15 +103,14 @@ Choose a fixed gain before calibrating for phase measurements. Each receiver
 is measured at its operating gain. An automatic gain change can shift phase
 during reception. Manual gain edits preserve the capture epoch and stored
 correction. After changing center frequency or sample rate, recalibrate
-and get a new correction. See :doc:`calibration` for reference
-cable settings.
+and get a new correction. See :doc:`combined-arrays` for reference cable settings.
 
 Recording consecutive samples
 -----------------------------
 
 The data rates above exclude packet headers. Use wired Ethernet for all eight
 antennas at 100 kSa/s. For a recording over a link that sometimes drops packets,
-open the pool with ``Pool("myspargel.local").open(transports=["websocket"])``.
+open the pool with ``Pool("192.168.1.2").open(transports=["websocket"])``.
 The underlying TCP connection retransmits lost network data. A long network
 stall can still fill the sensor buffers, so check the sample indices with
 either transport.
@@ -142,4 +144,4 @@ trigger mode and choose the **Output rate**.
 
 .. code-block:: console
 
-   $ python demos/iq/signal-analyzer/main.py myspargel.local
+   $ python demos/iq/signal-analyzer/main.py 192.168.1.2

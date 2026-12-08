@@ -5,7 +5,6 @@ import PyQt6.QtCore
 import PyQt6.QtQml
 
 import espargos
-import espargos.combined_array
 
 import subprocess
 import os
@@ -16,6 +15,7 @@ import copy
 import yaml
 import logging
 
+from .array_layout import legacy_layout
 from .config_manager import ConfigManager, deep_update
 
 
@@ -334,18 +334,20 @@ class ESPARGOSApplication(PyQt6.QtWidgets.QApplication):
     def _make_pool(self, *, layout=None, hosts=None):
         """Construct the SDK pool without opening hardware connections."""
         reference = self.get_initial_config("pool", "reference_controller")
+        if layout is None and self.initial_config.get("boards"):
+            layout = self.initial_config
         if layout:
-            if reference is not None:
-                layout = dict(layout, reference_controller=reference)
+            if "array" in layout or "groups" in layout:
+                layout = legacy_layout(layout, reference)
             return espargos.Pool.from_config(layout, hosts=hosts)
         if hosts is None:
             hosts = self.get_initial_config("pool", "hosts")
-        return espargos.Pool(hosts, reference_controller=reference)
+        return espargos.Pool(clock_groups=[espargos.ClockGroup(hosts, reference_controller=reference)])
 
     @staticmethod
     def _default_tx_calibration(pool):
         # A splitter can distribute the reference without a return path to the master.
-        if len(pool.hosts) == 1 and pool.reference_controller_host is None:
+        if len(pool.hosts) == 1 and pool.clock_groups[0].reference_controller is None:
             return "monitor"
         return "reciprocity"
 
@@ -558,16 +560,17 @@ class CombinedArrayMixin:
     def _prepare_pool_init(self, additional_calibrate_args):
         additional_calibrate_args = super()._prepare_pool_init(additional_calibrate_args)
 
-        combined_array_cfg = self.get_initial_config("combined-array")
-
-        # Check if combined_array_cfg was provided (not just empty dictionary)
-        if combined_array_cfg is None or combined_array_cfg == {}:
+        layout = self.get_initial_config("combined-array") or (self.initial_config if self.initial_config.get("boards") else None)
+        if layout is None:
             raise ValueError("Combined array configuration is required for applications using CombinedArrayMixin. You must either provide it via config file or use the --single-array option.")
 
-        self.pool = self._make_pool(layout=combined_array_cfg)
-        self.indexing_matrix = self.pool.indexing_matrix
+        self.pool = self._make_pool(layout=layout)
+        geometry = next(iter(self.pool.apertures.values())).geometry if self.pool.apertures else self.pool.geometry
+        if geometry.indices is None:
+            raise ValueError("Configure an aperture layout for this demo")
+        self.indexing_matrix = geometry.indices
         self.n_rows, self.n_cols = self.indexing_matrix.shape
-        self.antenna_orientations = self.pool.antenna_orientations
+        self.antenna_orientations = geometry.orientations
         self.initial_config["pool"]["hosts"] = self.pool.hosts
 
         return additional_calibrate_args

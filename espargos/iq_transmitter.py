@@ -31,7 +31,7 @@ class IQTransmitter:
     def __init__(self, owner):
         self.closed = False
         self.owner = owner
-        self.geometry = geometry = owner._geometry
+        self.geometry = geometry = owner.geometry if len(owner.apertures) <= 1 else None
         self.boards = []
         self.receiver = self.capture = None
         self.uploaded = {}
@@ -40,10 +40,16 @@ class IQTransmitter:
         self._steering_uplink = None
         self._stream_scene = {}
         self.signals = TXSignals(self)
-        self.workers = concurrent.futures.ThreadPoolExecutor(max_workers=len(geometry.hosts))
+        self.workers = concurrent.futures.ThreadPoolExecutor(max_workers=len(owner.hosts))
         try:
             self.boards = list(owner.boards)
-            self.positions = geometry.positions(self.boards) if geometry.indices is not None else None
+            self.positions = geometry.positions(self.boards) if geometry is not None and geometry.indices is not None else None
+            if len(owner.apertures) > 1:
+                self.positions = np.full((len(self.boards), 8, 2), np.nan)
+                for aperture in owner.apertures.values():
+                    positions = aperture.geometry.positions(self.boards)
+                    occupied = np.isfinite(positions).all(axis=-1)
+                    self.positions[occupied] = positions[occupied]
             self.capture = TXStatus(self.boards)
             self.uplink = Uplink(self.boards)
             self.receiver = owner.iq
@@ -142,6 +148,9 @@ class IQTransmitter:
             raise RuntimeError("Finish preparing the transmitter before opening a stream")
         if self._stream is not None and not self._stream.closed:
             raise RuntimeError("Close the current stream before opening another")
+        antennas = settings["antennas"]
+        if len({a.host for a in antennas}) > 1:
+            self.owner.master_for(self.owner._selected_clock(antennas))
         self._stream = IQTxStream(self, **settings)
         self._stream.signal = signal
         return self._stream
@@ -358,6 +367,9 @@ class IQTransmitter:
     def _apply_signals(self, plans, start_sample):
         samples = self.samples
         if start_sample is not None:
+            scheduled = [Antenna(self.boards[i].host, a) for i, groups in enumerate(plans) for antennas, _ in groups for a in antennas]
+            if scheduled:
+                self.owner.master_for(self.owner._selected_clock(scheduled))
             self.read()
         resize_groups = set()
         for i, groups in enumerate(plans):

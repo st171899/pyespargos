@@ -1,11 +1,6 @@
 The Common Demo Application Framework
 =====================================
 
-.. warning::
-
-   Bluetooth, IQ transmit streaming and continuous IQ receive streaming are experimental and under development.
-   The associated demos are unstable, and the API will change without notice.
-
 The WiFi and WiFi IQ cameras show the same scene from two different
 measurements. The WiFi camera reads CSI from the modem. The WiFi IQ camera
 estimates CSI from the packet waveform. Each has its own receiver controls,
@@ -45,7 +40,6 @@ startup. WiFi, WiFi IQ and Bluetooth demos also request the corresponding
 sensor mode. IQ demos share the ``iq`` controller profile and assign sensor
 roles for the measurement. For example, the MIMO radar assigns its two corner
 transmitters to ``iq_tx`` and its receiving antennas to ``iq_rx``.
-A dedicated reference controller is managed separately during calibration.
 
 Packet backlog controls
 -----------------------
@@ -69,18 +63,10 @@ board connections. When a demo needs antenna positions, ``CombinedArrayMixin``
 loads the layout and cable lengths. Pass ``-c FILE`` for an assembled array or
 ``-s HOST`` for one board in its standard orientation.
 
-A controller can supply the reference without contributing any antennas.
-In a layout file, list the sensing boards under ``combined-array.boards``
-and give the master's address as ``combined-array.reference_controller``.
-For a demo that takes host addresses, supply the master separately. For
-example, this command measures CSI on two boards using a shared reference::
-
-   python demos/wifi/instantaneous-csi/main.py 192.168.1.3,192.168.1.4 \
-       -o pool.reference_controller=192.168.1.2 -o pool.calibration.per_board=false
-
-The cameras and drawers count measurement boards. The WiFi IQ camera accepts
-one receiving board, which can have a separate reference controller. See
-:doc:`modes` for the SDK equivalent and :doc:`combined-arrays` for wiring.
+Instantaneous CSI accepts boards from several apertures or clock groups.
+Camera demos expect a single aperture covering all boards on one shared
+clock. The WiFi IQ camera currently accepts one receiving board. See
+:doc:`array-layouts` for layouts and :doc:`combined-arrays` for wiring.
 
 CSI plots and cameras
 ---------------------

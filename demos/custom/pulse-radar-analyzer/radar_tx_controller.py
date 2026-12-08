@@ -4,7 +4,7 @@ import copy
 from types import SimpleNamespace
 from pathlib import Path
 from demos.custom.common.iq_tx_waveform import load_iq
-from radar_waveform import DAC_RATE_HZ, REPLAY_SAMPLE_COUNTS, beam_source, prepare_source, pulse_timing, replay_samples
+from radar_waveform import prepare_beam, prepare_source, pulse_timing, source_sample_counts
 from espargos.waveforms import IQSamples
 import numpy as np
 from PyQt6.QtCore import pyqtSlot
@@ -42,14 +42,14 @@ class RadarTxController(IQTxController):
         rate, samples = config["fs_hz"], config["samples"]
         self.data["fs_hz"] = rate
         self.data["samples"] = samples
-        self.data["sample_counts"] = [n for n in REPLAY_SAMPLE_COUNTS if n * DAC_RATE_HZ / rate <= 8192]
+        self.data["sample_counts"] = list(source_sample_counts(rate))
         self.data["chirp_counts"] = [1 << i for i in range(samples.bit_length())]
         config["chirps_per_replay"] = max(n for n in self.data["chirp_counts"] if n <= max(1, config["chirps_per_replay"]))
         self.data["chirps_per_replay"] = config["chirps_per_replay"]
-        self.data["dac_samples"] = replay_samples(config, samples)
+        edge_mhz = config["bandwidth_hz"] / 2e6
         for beam in self.data["beams"]:
             period, delay, duration = pulse_timing(beam, config, samples)
-            beam.update(start_mhz=-rate / 2e6, stop_mhz=rate / 2e6, delay_samples=delay, duration_samples=duration, duration_us=duration / (rate / 1e6), delay_us=delay / (rate / 1e6))
+            beam.update(start_mhz=-edge_mhz, stop_mhz=edge_mhz, delay_samples=delay, duration_samples=duration, duration_us=duration / (rate / 1e6), delay_us=delay / (rate / 1e6))
             for key in ("offset_mhz", "first_mhz", "second_mhz"):
                 beam[key] = min(rate / 2e6, max(-rate / 2e6, beam[key]))
         self.data["pulse_period"] = period
@@ -84,15 +84,8 @@ class RadarTxController(IQTxController):
     def setSetting(self, key, value):
         if self.closing or self.data["exclusive"]:
             return
-        if key == "chirps_per_replay":
+        if key in ("samples", "chirps_per_replay"):
             self.radar.setTxSetting(key, value)
-            return
-        if key == "samples":
-            if value not in self.data["sample_counts"]:
-                return
-            super().setSetting(key, value)
-            self.radar._tx_settings["samples"] = self.data["samples"]
-            self.refresh_radar()
             return
         super().setSetting(key, value)
         if key == "count":
@@ -106,10 +99,9 @@ class RadarTxController(IQTxController):
         if beam["type"] == "file":
             cached = self.file_previews.get(index)
             data = cached[1] if cached and cached[0][:2] == (beam["file"], samples) else np.zeros(samples, complex)
-            source = IQSamples(data)
+            _, z = prepare_source(IQSamples(data), config, samples)
         else:
-            source = beam_source(beam, config, samples)
-        _, z = prepare_source(source, config, samples)
+            _, z = prepare_beam(beam, config, samples)
         return z * beam["amplitude"] / self.data["count"]
 
     def _queue(self, *kinds):
