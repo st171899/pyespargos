@@ -63,7 +63,7 @@ def matched_filter_peaks(received, reference, correlation, threshold=0.6, *, cyc
     return candidates.tolist()
 
 
-def chirp_reference(waveform, config, receive_rate_hz, transmit_rate_hz, *, bandlimited=False):
+def chirp_reference(waveform, config, receive_rate_hz, transmit_rate_hz, *, bandlimited=False, received_replay=None):
     """Sample the submitted replay, rather than regenerate an ideal chirp.
 
     ADC decimation directly subsamples the replay. For a faster RX clock
@@ -85,7 +85,9 @@ def chirp_reference(waveform, config, receive_rate_hz, transmit_rate_hz, *, band
     delay = int(config.get("reference_delay_samples", 0))
     first = int(np.ceil(delay / ratio))
     last = int(np.ceil((delay + length) / ratio))
-    if bandlimited:
+    if received_replay is not None:
+        reference = received_replay[first:last]
+    elif bandlimited:
         reference = resample_replay(waveform, transmit_rate_hz, receive_rate_hz)[first:last]
     elif ratio >= 1 and np.isclose(ratio, round(ratio)):
         reference = waveform[first * round(ratio) : last * round(ratio) : round(ratio)]
@@ -94,6 +96,14 @@ def chirp_reference(waveform, config, receive_rate_hz, transmit_rate_hz, *, band
         bins = np.fft.fftfreq(waveform.size)
         reference = np.exp(2j * np.pi * positions[:, None] * bins) @ np.fft.fft(waveform) / waveform.size
     return np.asarray(reference, dtype=np.complex64), max(1, int(np.ceil(period / ratio)))
+
+
+def correlate_chirp(received, reference, cyclic):
+    """Map matched-filter lag zero to sample zero of the received window."""
+    window = np.concatenate((received, received[: reference.size - 1])) if cyclic else received
+    correlation = np.convolve(window, np.conj(reference[::-1]), mode="full")
+    start = reference.size - 1
+    return correlation[start : start + received.size]
 
 
 def local_geometry(revision, receiver_ids=range(8)):
