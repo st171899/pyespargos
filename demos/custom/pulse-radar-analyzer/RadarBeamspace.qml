@@ -83,7 +83,10 @@ ColumnLayout {
                 steer(mouse.x,mouse.y);
             }
             onPositionChanged: mouse => { if(pressed) steer(mouse.x,mouse.y) }
-            onReleased: draggedBeam=-1
+            onReleased: mouse => {
+                steer(mouse.x, mouse.y);
+                draggedBeam=-1;
+            }
             onCanceled: draggedBeam=-1
         }
     }

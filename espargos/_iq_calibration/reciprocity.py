@@ -23,7 +23,7 @@ from . import tx_settings
 from .reciprocity_fit import DisconnectedLinks, additional_reference, fit_links, validate_links
 from .capture import _Captures, _grid_origin
 from .. import gain_phase_calibration
-from ..iq_tx_control import CalibrationMeasurementError, _rpc, _wait, _waveform
+from ..iq_tx_control import CalibrationMeasurementError, CalibrationReplayError, _rpc, _wait, _waveform
 
 _OTA_PHASE_SHIFT_DEG = 3.0
 _OTA_MAX_LINK_SHIFT_DEG = 8.0
@@ -307,9 +307,23 @@ def _calibrate(pool, *, rx_gain=None, cable_lengths=None, cable_velocity_factors
             )
 
         def prepare_pilots(bi):
-            for group in groups:
-                if participants[group[0]][0] == bi:
-                    prepare_group(group, group[0] in hubs)
+            board_groups = [group for group in groups if participants[group[0]][0] == bi]
+            if not board_groups:
+                return
+            antennas = [participants[i][1] for group in board_groups for i in group]
+
+            def ready(state):
+                return all(sensor["applied_mode"] == "iq_rx" and not sensor["enabled"] and sensor["samples"] for sensor in (state["sensors"][a] for a in antennas))
+
+            # REF setup may have restarted the IQ engine. A temporary pilot
+            # requires the saved user buffer to be present in applied IQ RX.
+            try:
+                capture.wait(boards[bi], ready, min(timeout, 1.0), antennas=antennas)
+            except TimeoutError as error:
+                names = ", ".join(sensor_label(boards[bi], a) for a in antennas)
+                raise CalibrationReplayError(f"Saved replay or IQ RX state unavailable before loading calibration pilots on {names}") from error
+            for group in board_groups:
+                prepare_group(group, group[0] in hubs)
 
         if helpers:
             generations = _map(lambda b: b.iq.get_config()["config_generation"], boards)

@@ -64,8 +64,7 @@ def range_angle_power(profiles, present, slots, suppress, geometry, frequency_hz
 
     Range-profile axes are pulse, antenna and delay. Delays are tiled so the
     Doppler and spatial transforms can share scratch data without retaining the
-    whole Doppler × antenna × delay cube. Return the best bearing's complex
-    aperture samples for the planar angle estimator.
+    whole Doppler × antenna × delay cube.
     """
     delays = profiles.shape[-1]
     columns = geometry.shape[-1]
@@ -81,14 +80,11 @@ def range_angle_power(profiles, present, slots, suppress, geometry, frequency_hz
     correlation_size = fft.next_fast_len(2 * columns - 1, real=True)
     directions = np.linspace(-1, 1, bins)
     periodic_index = directions * (frequency_hz * spacing_m / SPEED_OF_LIGHT) * fft_size
-    edge = min(fft_size // 2, int(periodic_index[-1]))
     left = np.floor(periodic_index).astype(int)
     fraction = (periodic_index - left).astype(np.float32)
     right = (left + 1) % fft_size
     left %= fft_size
     power = np.empty((bins, delays), np.float32)
-    best_score = 0.0
-    strongest = None
     for start in range(0, delays, 8):
         spectra = _pulse_spectrum(profiles[..., start : start + 8], weights, slots, doppler_size, suppress)
         dopplers, _, width = spectra.shape
@@ -108,20 +104,7 @@ def range_angle_power(profiles, present, slots, suppress, geometry, frequency_hz
         visible = projected[:, left] * (1 - fraction) + projected[:, right] * fraction
         np.maximum(visible.T, 0, out=power[:, start : start + width])
 
-        # Compare each candidate with the typical Doppler power at its range.
-        local_peak = beams[..., : edge + 1].max(axis=-1)
-        if edge:
-            np.maximum(local_peak, beams[..., -edge:].max(axis=-1), out=local_peak)
-        pedestal = lags[..., 0].real
-        local_peak -= pedestal
-        local_peak[local_peak <= 0.5 * pedestal] = 0
-        noise = np.median(pedestal, axis=0)
-        score = local_peak / np.maximum(noise, 1e-12)
-        doppler, delay = np.unravel_index(score.argmax(), score.shape)
-        if score[doppler, delay] > best_score:
-            best_score = float(score[doppler, delay])
-            strongest = (aperture[doppler, delay, ..., None].copy(), float(local_peak[doppler, delay]))
-    return power, strongest
+    return power
 
 
 @lru_cache(maxsize=2)

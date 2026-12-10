@@ -15,7 +15,7 @@ from espargos import Antenna
 from espargos.board import EspargosHTTPStatusError
 from espargos.calibration import CalibrationState
 from espargos._iq_calibration.reference import _map, reconnect_stream
-from espargos.iq_tx_control import _rpc, _wait, _waveform
+from espargos.iq_tx_control import _replay_preparation_failed, _rpc, _wait, _waveform
 from espargos.sensor import format_sensor
 from espargos.steering import Beamspace
 from espargos.waveforms import IQSamples
@@ -54,6 +54,13 @@ def air_path_delays(transmitters, receivers):
     return {(tx, rx): 0.0 for tx in transmitters for rx in receivers}
 
 
+def beam_direction(beam):
+    u, v = beam["u"], beam["v"]
+    azimuth = np.degrees(np.arctan2(u, np.sqrt(max(0, 1 - u * u - v * v))))
+    elevation = np.degrees(np.arcsin(np.clip(v, -1, 1)))
+    return Beamspace(azimuth_deg=float(azimuth), elevation_deg=float(elevation), squint=beam["squint"])
+
+
 def prepare_silent_replay(board, antennas, timeout, *, wait=_wait):
     """Wait for every replay engine to release TX before resizing its buffer."""
     antennas = list(antennas)
@@ -67,7 +74,7 @@ def prepare_silent_replay(board, antennas, timeout, *, wait=_wait):
     try:
         _waveform(board, recipe, max(0, deadline - time.monotonic()), wait=wait)
     except EspargosHTTPStatusError as error:
-        if error.status != 409 or "prepare the user waveform in IQ RX" not in (error.body or "") or time.monotonic() >= deadline:
+        if not _replay_preparation_failed(error) or time.monotonic() >= deadline:
             raise
         # A fresh ADC chunk can arrive before the controller receives the
         # corresponding TX status report. Retry only this replay-state conflict.
@@ -192,6 +199,8 @@ class RadarTransmitter:
     def __init__(self, pool, args):
         self.pool, self.args = pool, args
         self.session = None
+        self._beam_signals = ()
+        self._beam_directions = ()
         selected = set()
         for token in args.tx_sensors:
             if token in pool.names:
@@ -340,19 +349,17 @@ class RadarTransmitter:
             raise ValueError("Selected transmit sensors must belong to a configured aperture")
         sources = []
         reference = None
-        for beam in beams:
+        directions = tuple(map(beam_direction, beams))
+        for beam, direction in zip(beams, directions):
             if "type" in beam:
                 source, _ = prepare_beam(beam, config, samples)
             else:
                 source, _ = prepare_source(IQSamples(waveform), config, samples)
             if reference is None:
                 reference = source.synthesize(hardware_samples)
-            u, v = beam["u"], beam["v"]
-            az = float(np.degrees(np.arctan2(u, np.sqrt(max(0, 1 - u * u - v * v)))))
-            el = float(np.degrees(np.arcsin(np.clip(v, -1, 1))))
             level = beam["amplitude"] / len(beams)
-            steering = Beamspace(azimuth_deg=az, elevation_deg=el, squint=beam["squint"])
-            sources.extend(dict(waveform=source, amplitude=level, antennas=aperture, steering=steering) for aperture in apertures if aperture)
+            sources.extend(dict(waveform=source, amplitude=level, antennas=aperture, steering=direction) for aperture in apertures if aperture)
+        signals = []
         try:
             if mute:
                 self.session.mute(True)
@@ -362,14 +369,38 @@ class RadarTransmitter:
                     self.session.signals[-1].remove()
                 for i, settings in enumerate(sources):
                     if i < len(self.session.signals):
-                        self.session.signals[i].update(**settings)
+                        signal = self.session.signals[i]
+                        signal.update(**settings)
                     else:
-                        self.session.signals.add(**settings)
+                        signal = self.session.signals.add(**settings)
+                    signals.append(signal)
         except Exception:
             self.session.mute(True)
             raise
+        per_beam = len(sources) // len(beams)
+        self._beam_signals = tuple(tuple(signals[start : start + per_beam]) for start in range(0, len(signals), per_beam)) if per_beam else ()
+        self._beam_directions = directions
         # Beam 1 supplies the common, unsteered receive correlation reference.
         return reference
+
+    def steer_live(self, beams):
+        """Apply carrier-phase changes to the prepared signals without rebuilding replay."""
+        directions = tuple(map(beam_direction, beams))
+        if len(directions) != len(self._beam_signals):
+            return False
+        changed = [(i, direction) for i, direction in enumerate(directions) if direction != self._beam_directions[i]]
+        if not changed:
+            return True
+        # Interactive steering updates complex weights. Squint correction also
+        # changes each antenna's time delay and needs the normal waveform update.
+        if any(direction.squint or self._beam_directions[i].squint for i, direction in changed):
+            return False
+        if any(self.pool.boards[bi].api_version < (6, 2) for bi, _ in self.selected):
+            return False
+        changes = {signal: direction for i, direction in changed for signal in self._beam_signals[i]}
+        self.session.steer(changes).wait(timeout=0.25)
+        self._beam_directions = directions
+        return True
 
     def start(self, waveform=None, gain_db=None):
         """Start immediately; the central Sync + Calibration action measures TX/RX."""

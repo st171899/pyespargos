@@ -4,6 +4,7 @@ import copy
 from types import SimpleNamespace
 from pathlib import Path
 from demos.custom.common.iq_tx_waveform import load_iq
+from radar_tx import beam_direction
 from radar_waveform import prepare_beam, prepare_source, pulse_timing, source_sample_counts
 from espargos.waveforms import IQSamples
 import numpy as np
@@ -107,23 +108,90 @@ class RadarTxController(IQTxController):
     def _queue(self, *kinds):
         # The radar worker serializes RF/replay updates with RX calibration.
         self.pending.update(kinds)
-        if not self.timer.isActive():
-            self.timer.start()
+        if self.data["busy"]:
+            return
+        if self.pending == {"steering"} and not self.radar.txBusy:
+            self.timer.start(0)
+        elif not self.timer.isActive():
+            self.timer.start(45)
+
+    @pyqtSlot(int, float, float)
+    def steer(self, index, u, v):
+        if self.closing or self.data["exclusive"] or not 0 <= index < self.data["count"] or not np.isfinite([u, v]).all():
+            return
+        norm = max(1.0, np.hypot(u, v))
+        u, v = float(u / norm), float(v / norm)
+        beam = self.data["beams"][index]
+        if (u, v) == (beam["u"], beam["v"]):
+            return
+        beam.update(u=u, v=v)
+        self._store_directions()
+        if self.radar.txActive or self.radar._tx_busy:
+            self._queue("steering")
+        self.changed.emit()
+
+    def _store_directions(self):
+        beams = copy.deepcopy(self.data["beams"][: self.data["count"]])
+        first = beam_direction(beams[0])
+        self.radar._tx_settings.update(beams=beams, tx_azimuth=-first.azimuth_deg, tx_elevation=first.elevation_deg, tx_squint=first.squint)
+        return beams
+
+    def _apply_steering(self, beams, retry=True):
+        radar = self.radar
+        transmitter = radar.radar_tx
+
+        def apply():
+            try:
+                with radar._tx_lock:
+                    if radar.radar_tx is transmitter and radar.txActive and not radar.txBusy and not radar._shutting_down:
+                        return transmitter.steer_live(beams), None
+            except Exception as error:
+                return True, error
+            return True, None
+
+        def finish(result):
+            applied, error = result
+            if radar.radar_tx is not transmitter or not radar.txActive or radar.txBusy or radar._shutting_down:
+                return
+            if not applied:
+                radar._start_tx(live=True, steering_only=True)
+            elif error:
+                # The sensor can miss an immediate bank deadline (ESP_ERR_TIMEOUT).
+                # Prefer newer cursor input, or resend once if this is the final pose.
+                late = isinstance(error, TimeoutError) or str(error).endswith("steering update rejected (0x107)")
+                if late and self.pending:
+                    return
+                if late and retry:
+                    self._apply_steering(beams, retry=False)
+                    return
+                radar.logger.warning("Rapid beam steering failed: %s", error)
+                radar._tx_status = f"Beam steering failed: {error}"
+                radar.txStateChanged.emit()
+            elif radar.txStatus.startswith("Beam steering failed:"):
+                radar._tx_status = "ESPARGOS TX running."
+                radar.txStateChanged.emit()
+
+        self._run(apply, finish)
 
     @pyqtSlot()
     def flush(self):
-        if self.radar.txBusy or self.data["busy"] or self.closing:
-            self.timer.start()
+        if not self.pending or self.closing or self.radar._shutting_down or self.data["busy"]:
+            return
+        if self.radar.txBusy:
+            self.timer.start(45)
             return
         kinds, self.pending = self.pending, set()
+        if kinds == {"steering"}:
+            if self.radar.txActive and not self.radar._live_tx_pending:
+                self._apply_steering(self._store_directions())
+            return
         for key, target in self.RF_KEYS.items():
             self.radar._tx_settings[target] = self.data[key]
-        self.radar._tx_settings.update(beams=copy.deepcopy(self.data["beams"][: self.data["count"]]), samples=self.data["samples"])
+        beams = self._store_directions()
+        self.radar._tx_settings["samples"] = self.data["samples"]
         first = self.data["beams"][0]
         self.radar._tx_settings["tx_gain_db"] = float(20 * np.log10(max(first["amplitude"], 1e-6)))
-        u, v = first["u"], first["v"]
-        self.radar._tx_settings.update(tx_azimuth=float(-np.degrees(np.arctan2(u, np.sqrt(max(0, 1 - u * u - v * v))))), tx_elevation=float(np.degrees(np.arcsin(np.clip(v, -1, 1)))), tx_squint=first["squint"])
-        files = [(i, b["file"]) for i, b in enumerate(self.data["beams"][: self.data["count"]]) if b["type"] == "file" and b["file"]]
+        files = [(i, b["file"]) for i, b in enumerate(beams) if b["type"] == "file" and b["file"]]
         if files and "waveform" in kinds:
             samples = self.data["samples"]
 

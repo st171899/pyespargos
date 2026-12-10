@@ -353,6 +353,16 @@ Common.ESPARGOSApplication {
                 onCurrentIndexChanged: appDrawer.configManager.onControlChanged(this)
             }
 
+            Label { visible: backend.radarMode && !backend.dopplerMode; text: "Relative per ring"; Layout.alignment: Qt.AlignRight }
+            Switch {
+                objectName: "radarRelativeScaleSwitch"
+                visible: backend.radarMode && !backend.dopplerMode
+                property string configKey: "radar_relative"
+                property string configProp: "checked"
+                Component.onCompleted: appDrawer.configManager.register(this)
+                onCheckedChanged: appDrawer.configManager.onControlChanged(this)
+            }
+
             Label { visible: backend.radarMode; text: "Color limits [dBFS]"; Layout.alignment: Qt.AlignRight }
             ColumnLayout {
                 visible: backend.radarMode
@@ -772,7 +782,7 @@ Common.ESPARGOSApplication {
 
 					Label {
 						Layout.alignment: Qt.AlignHCenter
-						text: isFinite(backend.angleEstimate) ? backend.angleEstimate.toFixed(1) + " deg azimuth" : "--"
+						text: isFinite(backend.angleEstimate) ? backend.angleEstimate.toFixed(1) + (backend.txActive ? " deg horizontal" : " deg azimuth") : "--"
 						color: "#f2c14e"
 						font.pixelSize: 72
 						font.bold: true
@@ -780,9 +790,40 @@ Common.ESPARGOSApplication {
 
 					Label {
 						Layout.alignment: Qt.AlignHCenter
+						visible: !backend.txActive
 						text: isFinite(backend.elevationEstimate) ? backend.elevationEstimate.toFixed(1) + " deg elevation" : "-- elevation"
 						color: "#8ecae6"
 						font.pixelSize: 24
+					}
+
+					RowLayout {
+						Layout.alignment: Qt.AlignHCenter
+						enabled: backend.txActive && isFinite(backend.radarZeroSample)
+
+						Label { text: "First range bin" }
+						SpinBox {
+							objectName: "angleFirstRangeBin"
+							Accessible.name: "First range bin"
+							to: backend.angleRangeMaximum
+							value: backend.angleRangeFirst
+							editable: true
+							onValueModified: backend.setAngleRangeBound(value, false)
+						}
+						Label { text: "Last range bin" }
+						SpinBox {
+							objectName: "angleLastRangeBin"
+							Accessible.name: "Last range bin"
+							to: backend.angleRangeMaximum
+							value: backend.angleRangeLast
+							editable: true
+							onValueModified: backend.setAngleRangeBound(value, true)
+						}
+						Button {
+							objectName: "angleFullRange"
+							text: "Full range"
+							enabled: backend.angleRangeSelected
+							onClicked: backend.resetAngleRange()
+						}
 					}
 
 					ChartView {
@@ -806,14 +847,17 @@ Common.ESPARGOSApplication {
 							max: 90
 							tickCount: 7
 							labelFormat: "%.0f deg"
+							titleText: backend.txActive ? "Horizontal angle" : "Azimuth"
 							labelsColor: "#9aa4b2"
 							gridLineColor: "#37373b"
 						}
 
 						ValueAxis {
 							id: anglePowerAxis
-							min: 0
-							max: 1
+							objectName: "radarAnglePowerAxis"
+							min: backend.txActive ? backend.anglePowerTop - 50 : 0
+							max: backend.txActive ? backend.anglePowerTop : 1
+							titleText: backend.txActive ? "Power (dBFS)" : "Relative power"
 							tickCount: 5
 							labelsColor: "#9aa4b2"
 							gridLineColor: "#37373b"
@@ -827,11 +871,10 @@ Common.ESPARGOSApplication {
 							width: 2
 						}
 
-						Timer {
-							interval: 100
-							running: angleChart.visible
-							repeat: true
-							onTriggered: backend.updateAngleChart(angleSpectrum)
+						Component.onCompleted: backend.updateAngleChart(angleSpectrum)
+						Connections {
+							target: backend
+							function onAngleChanged() { backend.updateAngleChart(angleSpectrum); }
 						}
 					}
 
@@ -1066,7 +1109,7 @@ Common.ESPARGOSApplication {
 
 							Label {
 								Layout.alignment: Qt.AlignHCenter
-								text: backend.radarLinearScale ? "Received power\n(full scale²)" : "Received power\n(dBFS)"
+								text: (backend.radarRelativeScale ? "Directional power" : "Received power") + (backend.radarLinearScale ? "\n(full scale²)" : "\n(dBFS)")
 								color: "#d7dde5"
 								font.pixelSize: 10
 								horizontalAlignment: Text.AlignHCenter

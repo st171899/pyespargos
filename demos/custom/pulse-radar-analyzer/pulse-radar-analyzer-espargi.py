@@ -36,7 +36,7 @@ from demos.custom.common.application import CombinedArrayMixin
 from espargos import CHUNK_SAMPLES, DECIM_TO_FS, IQAccumCluster, SENSOR_COUNT
 from espargos._iq_calibration.reciprocity_fit import DisconnectedLinks
 from espargos.iq_receiver import IQCalibrationError
-from espargos.iq_tx_control import CalibrationMeasurementError
+from espargos.iq_tx_control import CalibrationMeasurementError, _replay_preparation_failed
 from espargos.sensor import format_sensor
 from demos.custom.common.iq_application import ESPARGOSIQApplication
 from demos.custom.common.iq_waterfall import WaterfallImageProvider, power_db_row
@@ -175,6 +175,24 @@ def power_pixels(power, lower, upper, linear=False):
     return (matplotlib.colormaps["viridis"](np.clip(normalized, 0, 1)) * 255).astype(np.uint8)
 
 
+def ring_directional_power(power):
+    """Keep the power above each ring's median where a bearing is distinct."""
+    median = np.median(power, axis=1, keepdims=True)
+    deviation = np.median(np.abs(power - median), axis=1, keepdims=True)
+    peak = np.max(power, axis=1, keepdims=True)
+    excess = peak - median
+    # Avoid stretching ordinary angular noise fluctuations into bright peaks.
+    has_peak = excess > np.maximum(median, 6 * deviation)
+    return np.where(has_peak, np.maximum(power - median, 0), 0)
+
+
+def radar_reference_power(geometry, reference):
+    rows = np.count_nonzero(geometry >= 0, axis=1).astype(np.float64)
+    full_scale = max(float(np.sum(rows**2)) * ADC_FULL_SCALE**2, 1e-12)
+    gain = 1.0 if reference is None else max(1e-12, float(np.vdot(reference, reference).real) * reference.size)
+    return full_scale * gain
+
+
 def publish_map(backend, pixels, doppler=False):
     """Publish one latest-frame texture; list signals serve Python diagnostics only."""
     name = "doppler" if doppler else "radar"
@@ -195,6 +213,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
     waterfallFrameReady = PyQt6.QtCore.pyqtSignal()
     displayModeChanged = PyQt6.QtCore.pyqtSignal()
     traceSampleCountChanged = PyQt6.QtCore.pyqtSignal()
+    angleRangeChanged = PyQt6.QtCore.pyqtSignal()
     angleChanged = PyQt6.QtCore.pyqtSignal()
     boardSelectionChanged = PyQt6.QtCore.pyqtSignal()
     txOperationDone = PyQt6.QtCore.pyqtSignal(object)
@@ -229,9 +248,11 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         "range_zero_window_samples": 0,
         "delay_min": 0,
         "delay_max": None,
+        "angle_range_bins": None,
         "radar_min_db": -50,
         "radar_max_db": 0,
         "radar_scale": "db",
+        "radar_relative": False,
         "doppler_observation_ms": 250,
         "velocity_min": -5.0,
         "velocity_max": 5.0,
@@ -309,6 +330,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         self.txStateChanged.connect(self.radarConfigChanged.emit)
         self.txStateChanged.connect(self.traceSampleCountChanged.emit)
         self.displayModeChanged.connect(self.traceSampleCountChanged.emit)
+        self.traceSampleCountChanged.connect(self.angleRangeChanged.emit)
 
         self.iqcontrol = None  # IQController QML adapter, created once the pool is up
         self.txcontrol = RadarTxController(self)
@@ -522,8 +544,12 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         if "apply_calibration" in newcfg:
             if self.iqcontrol is not None:
                 self.iqcontrol.set_apply_calibration(bool(newcfg["apply_calibration"]))
+        if "angle_range_bins" in newcfg:
+            self._angle_range_updated()
         if any(key in newcfg for key in ("delay_min", "delay_max", "radar_min_db", "radar_max_db", "radar_scale", "velocity_min", "velocity_max", "doppler_observation_ms")):
             self._doppler_dirty = True
+            self.radarConfigChanged.emit()
+        elif "radar_relative" in newcfg:
             self.radarConfigChanged.emit()
 
     def _on_iq_calibration_changed(self):
@@ -928,8 +954,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         corrected, calibration_ready = self._angle_corrected_traces(traces)
 
         if corrected is None or corrected.shape[0] < EspargosPulseRadarAnalyzer._processing_channels(self):
-            self._radar_status = "❌ Processing Error: Calibrated array matrix size invalid."
-            self.radarStatusChanged.emit()
+            self._report_replay_capture("Calibrated array matrix size invalid.")
             return
 
         # The calibration helper pads to fft_size; only received samples are
@@ -940,7 +965,8 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             return
 
         # Extract live configuration states dynamically
-        s_min, s_max = EspargosPulseRadarAnalyzer._radar_delay_bounds(self, sample_count)
+        angle = self.display_mode == "angle"
+        s_min, s_max = self._angle_range_bounds(sample_count) if angle else self._radar_delay_bounds(sample_count)
 
         # The upper display cutoff may be cropped; use the physical period for wrapping.
         replay = receive_replay(self) if self._tx_waveform is not None else None
@@ -975,21 +1001,23 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         if getattr(self, "_display_config", {}).get("trigger", {}).get("mode") == "radar":
             if not any(np.any(np.count_nonzero(np.isin(geometry, tuple(s)), axis=1) >= 2) for s in (traces, *additional_snapshots)):
                 status = "Azimuth unavailable"
-        EspargosPulseRadarAnalyzer._publish_radar_heatmap(self, power_map, geometry, reference, status, period)
+        if angle:
+            self._publish_angle_range(power_map, geometry, reference, status)
+        else:
+            EspargosPulseRadarAnalyzer._publish_radar_heatmap(self, power_map, geometry, reference, status, period)
+
+    def _range_angle_display_power(self, power_map, geometry, reference):
+        power = ring_directional_power(power_map.T) if getattr(self, "radarRelativeScale", False) else power_map.T
+        return power / radar_reference_power(geometry, reference)
 
     def _publish_radar_heatmap(self, power_map, geometry, reference, status, period=None):
-        matched_gain_squared = 1.0
-        if reference is not None:
-            matched_gain_squared = max(1e-12, float(np.vdot(reference, reference).real) * reference.size)
-        # Normalize against each row's maximum coherent full-scale gain.
-        active_per_row = np.count_nonzero(geometry >= 0, axis=1).astype(np.float64)
-        reference_power = max(float(np.sum(active_per_row**2)) * ADC_FULL_SCALE**2, 1e-12) * matched_gain_squared
+        power = EspargosPulseRadarAnalyzer._range_angle_display_power(self, power_map, geometry, reference)
         configured_min = self.appconfig.get("radar_min_db") if hasattr(self, "appconfig") else None
         configured_max = self.appconfig.get("radar_max_db") if hasattr(self, "appconfig") else None
         display_min_db = float(-50 if configured_min is None else configured_min)
         display_max_db = float(0 if configured_max is None else configured_max)
         linear = hasattr(self, "appconfig") and self.appconfig.get("radar_scale") == "linear"
-        np_data = power_pixels(power_map.T / reference_power, display_min_db, display_max_db, linear)
+        np_data = power_pixels(power, display_min_db, display_max_db, linear)
 
         # Expose the texture dimensions to QML.
         dimensions = (int(np_data.shape[1]), int(np_data.shape[0]))
@@ -1036,6 +1064,12 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         delay_min = min(max(0, int(configured_min or 0)), max(0, upper - 1))
         delay_max = upper if configured_max is None else min(int(configured_max), upper)
         return delay_min, max(delay_min + 1, delay_max)
+
+    def _angle_range_bounds(self, sample_count=None):
+        upper = max(1, self._radar_delay_limit(sample_count))
+        first, last = self.appconfig.get("angle_range_bins") or (0, upper - 1)
+        first = min(max(0, int(first)), upper - 1)
+        return first, min(max(first, int(last)), upper - 1) + 1
 
     def _angle_fine_corrected_traces(self, traces):
         """Apply the existing relative-phase calibration to all antenna traces."""
@@ -1104,8 +1138,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         return all(sum(a in traces for a in selected if a // 8 == i) >= min(6, sum(a // 8 == i for a in selected)) for i in range(len(boards)))
 
     def _update_angle_estimate(self, traces):
-        # Use raw received IQ when TX is off; otherwise use the matched-filter
-        # samples supplied by _publish_sample_windows.
+        # With TX off, estimate the direction of the incoming IQ directly.
         corrected, calibration_ready = self._angle_corrected_traces(traces)
 
         if not calibration_ready:
@@ -1136,16 +1169,31 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             self.angleChanged.emit()
             return
         samples = spatial_samples(corrected, geometry)
+        self._publish_angle_estimate(samples)
 
-        EspargosPulseRadarAnalyzer._publish_angle_estimate(self, samples)
+    def _publish_angle_range(self, power_map, geometry, reference, status=""):
+        power = self._range_angle_display_power(power_map, geometry, reference).max(axis=0)
+        self._angle_spectrum_horizontal = True
+        self._angle_spectrum = 10 * np.log10(np.maximum(power, 1e-12))
+        peak = int(power.argmax())
+        direction = 2 * peak / (len(power) - 1) - 1
+        self._angle_estimate_deg = -float(np.rad2deg(np.arcsin(direction))) if power[peak] > 0 else float("nan")
+        self._elevation_estimate_deg = float("nan")
+        quality = getattr(self, "_radar_batch_quality", None)
+        capture = quality[0] if quality is not None else getattr(self, "_accumulation_status", "")
+        zero_status = "" if np.isfinite(self.radarZeroSample) else "Range zero uncalibrated"
+        self._angle_status = " · ".join(filter(None, (capture, status, zero_status)))
+        self.angleChanged.emit()
 
     def _publish_angle_estimate(self, samples):
         # Conventional delay-and-sum response (ATWC Lecture 4, Eqs. 4.1–4.2).
         # Evaluate the spatial DTFT directly at physical look directions.
         power_2d = planar_power(samples, self._spectrum_center_hz, espargos.constants.ANTENNA_SEPARATION)
+        self._angle_spectrum_horizontal = False
         if np.max(power_2d) <= 1e-12:
             self._angle_estimate_deg = float("nan")
             self._elevation_estimate_deg = float("nan")
+            self._angle_spectrum = np.empty(0, dtype=np.float32)
             self._angle_status = "Insufficient signal strength for angle estimation."
             self.angleChanged.emit()
             return
@@ -1282,6 +1330,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             if key in ("tx_azimuth", "tx_elevation"):
                 az, el = np.radians([self._tx_settings["tx_azimuth"], self._tx_settings["tx_elevation"]])
                 self.steerTx(float(-np.sin(az) * np.cos(el)), float(np.sin(el)))
+                return
             if key == "tx_squint":
                 self.txcontrol.data["beams"][0]["squint"] = bool(value)
                 self._tx_settings["beams"] = copy.deepcopy(self.txcontrol.data["beams"][: self.txcontrol.data["count"]])
@@ -1297,17 +1346,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
 
     @PyQt6.QtCore.pyqtSlot(float, float)
     def steerTx(self, u, v):
-        if (self.txBusy and not self._tx_busy) or not np.isfinite([u, v]).all():
-            return
-        norm = max(1.0, np.hypot(u, v))
-        u, v = u / norm, v / norm
-        self._tx_settings["tx_azimuth"] = float(-np.degrees(np.arctan2(u, np.sqrt(max(0, 1 - u * u - v * v)))))
-        self._tx_settings["tx_elevation"] = float(np.degrees(np.arcsin(v)))
-        if hasattr(self, "txcontrol"):
-            az, el = np.radians([self._tx_settings["tx_azimuth"], self._tx_settings["tx_elevation"]])
-            self.txcontrol.data["beams"][0].update(u=float(-np.sin(az) * np.cos(el)), v=float(np.sin(el)))
-            self._tx_settings["beams"] = copy.deepcopy(self.txcontrol.data["beams"][: self.txcontrol.data["count"]])
-        self._queue_live_tx()
+        self.txcontrol.steer(0, u, v)
 
     @PyQt6.QtCore.pyqtSlot(str, int, bool)
     def setTxSensor(self, board, antenna, selected):
@@ -1335,7 +1374,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
     def startTx(self):
         self._start_tx()
 
-    def _start_tx(self, live=False):
+    def _start_tx(self, live=False, *, steering_only=False):
         if self._tx_busy or not self.ready:
             return
         if self.iqcontrol is None or self.iqcontrol.referenceBusy:
@@ -1372,12 +1411,15 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 candidate.configure()
             reference = candidate.start()
             valid = setup == self._calibrated_tx_setup and candidate.calibration_valid()
+            if steering_only and not valid:
+                self._retire_tx_calibration()
             return reference, cfg, bool(valid)
 
-        if not self.iqcontrol._begin_reference():
-            return
-        self._tx_calibrating = True
-        self._run_tx_operation(start, "Applying TX settings…")
+        if not steering_only:
+            if not self.iqcontrol._begin_reference():
+                return
+            self._tx_calibrating = True
+        self._run_tx_operation(start, "Applying beam direction…" if steering_only else "Applying TX settings…")
 
     @PyQt6.QtCore.pyqtSlot()
     def stopTx(self):
@@ -1500,6 +1542,47 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
     def angleStatus(self):
         return self._angle_status
 
+    @PyQt6.QtCore.pyqtProperty(bool, notify=angleRangeChanged)
+    def angleRangeSelected(self):
+        return self.txActive and self.appconfig.get("angle_range_bins") is not None
+
+    @PyQt6.QtCore.pyqtProperty(int, notify=angleRangeChanged)
+    def angleRangeFirst(self):
+        return self._angle_range_bounds()[0]
+
+    @PyQt6.QtCore.pyqtProperty(int, notify=angleRangeChanged)
+    def angleRangeLast(self):
+        return self._angle_range_bounds()[1] - 1
+
+    @PyQt6.QtCore.pyqtProperty(int, notify=angleRangeChanged)
+    def angleRangeMaximum(self):
+        return max(0, self._radar_delay_limit() - 1)
+
+    def _angle_range_updated(self):
+        self._angle_spectrum = np.empty(0, dtype=np.float32)
+        self._angle_estimate_deg = self._elevation_estimate_deg = float("nan")
+        self._angle_status = "Waiting for IQ in the selected range."
+        self.angleRangeChanged.emit()
+        self.angleChanged.emit()
+
+    @PyQt6.QtCore.pyqtSlot(int, bool)
+    def setAngleRangeBound(self, value, upper):
+        value = min(max(0, value), self.angleRangeMaximum)
+        first, last = self._angle_range_bounds()
+        bins = [min(first, value), value] if upper else [value, max(last - 1, value)]
+        self.appconfig.set({"angle_range_bins": bins})
+        self._angle_range_updated()
+
+    @PyQt6.QtCore.pyqtSlot()
+    def resetAngleRange(self):
+        self.appconfig.set({"angle_range_bins": None})
+        self._angle_range_updated()
+
+    @PyQt6.QtCore.pyqtProperty(float, notify=angleChanged)
+    def anglePowerTop(self):
+        spectrum = self._angle_spectrum
+        return float(np.ceil(np.max(spectrum, initial=-120) / 5) * 5)
+
     @PyQt6.QtCore.pyqtProperty(bool, notify=txStateChanged)
     def txActive(self):
         return getattr(self, "_tx_waveform", None) is not None
@@ -1586,6 +1669,10 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
     @PyQt6.QtCore.pyqtProperty(bool, notify=radarConfigChanged)
     def radarLinearScale(self):
         return self.appconfig.get("radar_scale") == "linear"
+
+    @PyQt6.QtCore.pyqtProperty(bool, notify=radarConfigChanged)
+    def radarRelativeScale(self):
+        return bool(self.appconfig.get("radar_relative"))
 
     @PyQt6.QtCore.pyqtProperty(float, notify=radarConfigChanged)
     def radarMetersPerSample(self):
@@ -1736,7 +1823,8 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 self.radarStatusChanged.emit()
             return
 
-        if self.display_mode == "radar":
+        range_angle = self.display_mode == "radar" or (self.display_mode == "angle" and self.txActive)
+        if range_angle:
             now = time.monotonic()
             if self._display_config.get("trigger", {}).get("mode") != "radar" and now - self._radar_last_render_time < 0.1:
                 return
@@ -1799,7 +1887,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 self._sample_window_generation += 1
 
         # Update the spatial display from the same samples.
-        if self.display_mode == "angle" and traces:
+        if self.display_mode == "angle" and not range_angle:
             try:
                 self._update_angle_estimate(traces)
             except Exception as error:
@@ -1810,7 +1898,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 self._angle_spectrum.fill(0)
                 self.angleChanged.emit()
 
-        if self.display_mode == "radar":
+        if range_angle:
             snapshots = [prepare(snapshot, index)[0] for index, snapshot in additional_snapshots]
             self._render_radar_heatmap(traces, tuple(snapshot for snapshot in snapshots if snapshot))
 
@@ -1882,7 +1970,11 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         if spectrum.size == 0 or not np.all(np.isfinite(spectrum)):
             series.replace([])
             return
-        points = [PyQt6.QtCore.QPointF(90.0 - index * 180.0 / max(1, spectrum.size - 1), float(value)) for index, value in enumerate(spectrum)]
+        if getattr(self, "_angle_spectrum_horizontal", False):
+            angles = -np.rad2deg(np.arcsin(np.linspace(-1, 1, spectrum.size)))
+        else:
+            angles = np.linspace(90, -90, spectrum.size)
+        points = [PyQt6.QtCore.QPointF(float(angle), float(value)) for angle, value in zip(angles, spectrum)]
         series.replace(points)
 
     def _receive_cluster_ready(self, cluster):
@@ -2302,7 +2394,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 self.rows_rendered[antid] += 1
             return
         ready = []
-        radar_heatmap = mode == "radar" and trigger.get("mode") == "radar"
+        radar_heatmap = (mode == "radar" or (mode == "angle" and self.txActive)) and radar
         radar_phase = mode == "phase" and trigger.get("mode") == "radar"
         for b in sorted(self.block_acc):
             if not (radar_heatmap or radar_phase) and now - self.block_time[b] < DISPLAY_SETTLE_SECONDS:
@@ -2453,7 +2545,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             received = fft.fft(corrected, axis=-1, overwrite_x=True)
         received *= replay.template
         matched = fft.ifft(received, axis=-1, overwrite_x=True)
-        lo, hi = self._radar_delay_bounds(samples)
+        lo, hi = self._angle_range_bounds(samples) if mode == "angle" else self._radar_delay_bounds(samples)
         indices = range_indices(lo, hi, self.radarZeroSample, period)
         # Circular correlation commutes with the replay shift. Read the
         # canonical delay bins directly instead of rotating IQ and FFTing again.
@@ -2468,17 +2560,12 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         for j, antenna in enumerate(antennas):
             grid[geometry == antenna] = j
         spacing = espargos.constants.ANTENNA_SEPARATION
-        power, strongest = range_angle_power(profiles, present[:, usable], slots, suppress, grid, frequency, spacing)
+        power = range_angle_power(profiles, present[:, usable], slots, suppress, grid, frequency, spacing)
 
         if mode == "radar":
             self._publish_radar_heatmap(power, geometry, reference, "", period)
-        elif strongest is None or strongest[1] <= 4 * max(float(np.median(power)), 1e-12):
-            self._angle_estimate_deg = self._elevation_estimate_deg = float("nan")
-            self._angle_spectrum.fill(0)
-            self._angle_status = "No distinct range–Doppler bearing."
-            self.angleChanged.emit()
         else:
-            self._publish_angle_estimate(strongest[0])
+            self._publish_angle_range(power, geometry, reference)
         return True
 
     def _report_replay_capture(self, message):
@@ -2529,7 +2616,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 chosen = {}
                 for slot in sorted(set().union(*block.values()), reverse=True):
                     traces = {a: lanes[slot] for a, lanes in block.items() if slot in lanes}
-                    if (mode == "radar" and len(EspargosPulseRadarAnalyzer._receive_boards(self)) == 1) or self._spatial_coverage_ready(traces):
+                    if ((mode == "radar" or self.txActive) and len(EspargosPulseRadarAnalyzer._receive_boards(self)) == 1) or self._spatial_coverage_ready(traces):
                         chosen, start = traces, start + slot
                         break
             else:
@@ -2639,6 +2726,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                         return True
                     except Exception as error:
                         transient = isinstance(error, (IQCalibrationError, DisconnectedLinks, CalibrationMeasurementError)) or str(error) == "A transmitter restarted during calibration"
+                        transient |= retry is not None and _replay_preparation_failed(error)
                         if attempt == 0 and transient:
                             self.logger.info("%s retry after %.2f s: %s", label, time.monotonic() - before, error)
                             if retry is not None:
@@ -2649,6 +2737,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                         return False
 
             def restore_tx_roles():
+                candidate.stop()
                 candidate.configure()
                 prepare_tx()
 
@@ -2662,7 +2751,9 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 self.txStateChanged.emit()
                 try:
                     candidate.calibrate_joint()
-                except (IQCalibrationError, DisconnectedLinks, CalibrationMeasurementError, ValueError, TimeoutError) as error:
+                except Exception as error:
+                    if not (isinstance(error, (IQCalibrationError, DisconnectedLinks, CalibrationMeasurementError, ValueError, TimeoutError)) or _replay_preparation_failed(error)):
+                        raise
                     self.logger.info("Shared aperture calibration unavailable after %.2f s; measuring TX and RX separately: %s", time.monotonic() - before, error)
                     restore_tx_roles()
                 else:

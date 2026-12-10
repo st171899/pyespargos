@@ -12,6 +12,22 @@ class CalibrationMeasurementError(RuntimeError):
     """Pilot captures did not pass the independent calibration quality check."""
 
 
+class CalibrationReplayError(RuntimeError):
+    """The saved TX waveform did not survive preparation for calibration."""
+
+
+def _replay_preparation_failed(error):
+    """Recognize the waveform precondition, including during failed rollback."""
+    while error is not None:
+        if isinstance(error, CalibrationReplayError):
+            return True
+        if isinstance(error, EspargosHTTPStatusError) and error.status == 409 and (error.path or "").lstrip("/") in ("api/v6/iq/tx/synthesize", "set_iq_tx_waveform"):
+            message = (error.body or "").lower()
+            return "prepare a waveform with the required length" in message or "prepare the user waveform in iq rx" in message
+        error = error.__cause__ or error.__context__
+    return False
+
+
 class _SensorTXError(RuntimeError):
     def __init__(self, board, antenna, code):
         self.code = code
