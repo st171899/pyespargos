@@ -36,6 +36,7 @@ import PyQt6.QtCore
 import PyQt6.QtCharts
 
 import espargos
+from espargos.iq import control as iq_control
 from demos.custom.common.application import CombinedArrayMixin
 
 from espargos import CHUNK_SAMPLES, DECIM_TO_FS, IQAccumCluster, SENSOR_COUNT
@@ -989,7 +990,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             return
         self._spectrum_config_read_at = now
         try:
-            cfg = self.pool.boards[self.active_board].iq.get_config()
+            cfg = iq_control.get_config(self.pool.boards[self.active_board])
             sample_rate_hz = DECIM_TO_FS.get(int(cfg.get("adc_decimation", 1)), DECIM_TO_FS[1])
             receivers = cfg.get("receivers", [])
             center_hz = float(receivers[0].get("rf_freq_hz", 2437e6)) if receivers else 2437e6
@@ -1030,7 +1031,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             return []
 
         revision = self.pool.boards[board].revision
-        positions = [revision.antenna_id_to_row_col(antenna_id) for antenna_id in range(SENSOR_COUNT)]
+        positions = [revision.sensor_index_to_row_col(antenna_id) for antenna_id in range(SENSOR_COUNT)]
         sets = []
 
         for arrived, cluster in clusters:
@@ -1289,8 +1290,9 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         self.engine.rootContext().setContextProperty("iqcontrol", self.iqcontrol)
         # Observe each cluster from its first arrival; the display has its own
         # bounded settling window, independent of calibration/library consumers.
-        self.pool.iq.add_callback(self._on_iq_cluster, callback_predicate=lambda cluster: True)
-        self.pool.iq.add_accumulation_callback(self._on_iq_cluster, callback_predicate=lambda cluster: True)
+        for source in (self.receiver.measurements["interval"], self.receiver.measurements["accumulate"], self.receiver.measurements["batched_accumulate"], self.receiver.measurements["signal"].chunks):
+            source.subscribe(on_first=self._on_iq_cluster)
+        self.receiver.measurements["signal"].subscribe(lambda capture: None)
 
         self.iqcontrol.sync_async()
         self.start_render()

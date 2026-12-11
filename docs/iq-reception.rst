@@ -1,15 +1,24 @@
-IQ Reception
+IQ reception
 ============
 
-ESPARGOS can capture raw complex (I/Q) samples, synchronized across antennas in the same clock group. This uses an undocumented debug path in the ESP32 modem
+A WiFi or Bluetooth receiver only reports packets that it can decode. In
+``iq_rx`` mode the sensors skip the decoder and record the signal itself.
+Each sensor delivers complex baseband samples (I/Q) of whatever is on the
+air at the chosen frequency. That makes the array usable for signals with
+any modulation, such as an LTE downlink, a video link or interference.
+
+The samples are synchronized across the sensors of a
+:doc:`clock group <clock-groups>`, so their phases can be compared like
+CSI. The capture uses an undocumented debug path in the ESP32 modem
 that bypasses WiFi packet processing. Read about our discovery in the `ESP32
 SDR write-up <https://espargos.net/espsdr/>`_.
 
 Receive your first samples
 --------------------------
 
-Open a :class:`Pool <espargos.pool.Pool>`, configure reception and calibrate it. :attr:`pool.iq <espargos.pool.Pool.iq>` provides
-the sample callbacks and trigger controls. See :doc:`calibration` for what
+A capture takes three steps. Open a :class:`Pool <espargos.pool.Pool>`, configure reception and calibrate it. :attr:`pool.iq_rx <espargos.pool.Pool.iq_rx>` provides
+the sample callbacks. Frequency, sample rate, gain and trigger are settings of
+``pool.configure()``. See :doc:`calibration` for what
 calibration measures and how to apply the corrections:
 
 .. code-block:: python
@@ -21,31 +30,32 @@ calibration measures and how to apply the corrections:
 
    with Pool("192.168.1.2") as pool:
        pool.configure(mode="iq_rx", frequency_hz=2437e6,
-                       sample_rate_hz=80e6, output="antenna_r")
-       receiver = pool.iq
-       receiver.apply_config({"trigger": {
-           "mode": "interval", "interval_chunks": 16384,
-           "offset_chunks": 0, "burst_chunks": 4,
-       }})
+                      sample_rate_hz=80e6, feed="antenna_r")
+       pool.configure(trigger={"mode": "interval", "interval_chunks": 16384,
+                               "offset_chunks": 0, "burst_chunks": 4})
+       receiver = pool.iq_rx
        pool.calibrate()
-       receiver.add_callback(handle_iq)
+       receiver.measurements["interval"].subscribe(handle_iq)
        pool.start_processing()
        input("Capturing. Press Enter to stop... ")
 
-In this example the callback receives matching samples from all eight antennas. :attr:`cluster.iq <espargos.iq_cluster.IQCluster.iq>` is a
+In this example the callback receives matching samples from all eight sensors. :attr:`cluster.iq <espargos.iq.rx.cluster.IQCluster.iq>` is a
 complex NumPy array with shape ``(boards, rows, columns, 256)``. For one board,
 that is ``(1, 2, 4, 256)``.
+To locate a weak source, you can integrate calibrated samples over several
+bursts. A longer window improves sensitivity and takes longer to follow a
+moving transmitter. See :ref:`direction-iq` for a complete example.
 
 .. note::
 
    **Why 256 samples?** The firmware sends IQ samples in fixed blocks called
-   *chunks*, each containing 256 complex samples per antenna. :class:`IQReceiver <espargos.iq_receiver.IQReceiver>` groups
-   matching chunks from all antennas into one cluster. This is the transfer
+   *chunks*, each containing 256 complex samples per sensor. :class:`IQReceiver <espargos.iq.rx.receiver.IQReceiver>` groups
+   matching chunks from all sensors into one cluster. This is the transfer
    size, not a limit on capture length. For a longer waveform or FFT, combine
    consecutive chunks from the same capture burst. Four chunks give you 1024
-   samples per antenna.
+   samples per sensor.
 
-:meth:`pool.start_processing() <espargos.pool.Pool.start_processing>` starts one worker that processes both IQ and CSI
+:meth:`pool.start_processing() <espargos.pool.Pool.start_processing>` starts one worker that processes all receivers of the pool
 and invokes their registered callbacks.
 Do not also call :meth:`run() <espargos.pool.Pool.run>` from your own loop while that thread is running.
 
@@ -62,28 +72,44 @@ An IQ stream carries blocks of samples. Receivers on a common sample grid
 can contribute to the same block. Equal sample indices from two independently clocked boards can refer to different instants.
 
 One IQ callback can serve the entire pool. Each synchronized capture
-identifies its ``clock_group``. By default the callback waits for all expected
-receivers *in that group*. A custom ``callback_predicate`` can accept a
-subset. For example, an application can process kit captures as they arrive::
+identifies its ``clock_group``. Use ``accept_when=lambda c: c.expected_sensors_present`` to require every active receiver in that group. For example, an application can process kit captures as they arrive::
 
    def receive(capture):
        if capture.clock_group == kit:
            process_kit(capture.iq, capture.completion)
 
-   pool.iq.add_callback(receive)
+   pool.iq_rx.measurements["interval"].subscribe(receive)
 
 Here ``kit`` is the four-board group from :doc:`clock-groups`. Array-shaped IQ
 results keep the pool's board indexing. The completion mask is false for
-antennas outside the capture's group. An operation that explicitly requires
+sensors outside the capture's group. An operation that explicitly requires
 one aligned capture or one coherent beam across independent groups raises
 an error identifying the groups involved.
 
 Capture paths
 -------------
 
-Both modem paths can capture an arbitrary RF waveform. The WiFi path is useful
-for wider signals. The Bluetooth path offers smaller analog bandwidths and can
-sample down to 1.6 MSa/s. Selecting it does not require a Bluetooth transmitter.
+The ESP32 chip of each sensor contains two receivers, a WiFi modem and a
+Bluetooth modem. Each of them filters and digitizes the antenna signal
+before it decodes packets. In ``iq_rx`` mode, the sensor taps the samples
+at this intermediate stage of one of the two modems and skips the
+decoding. The ``capture_path`` setting chooses which modem supplies the
+samples, ``"wifi"`` or ``"bluetooth"``.
+
+.. figure:: _static/capture-paths.svg
+   :target: _static/capture-paths.svg
+   :alt: The antenna feeds a WiFi receiver and a Bluetooth receiver. Each has a filter and a digitizer followed by a packet decoder. IQ RX mode takes the samples after the digitizer of one of the two receivers.
+   :align: center
+
+   The two receivers of a sensor. IQ RX mode takes the samples behind the
+   digitizer of one of them, before any packet is decoded.
+
+The name of a capture path says which filter and digitizer are used, not
+which signals can be received. In both cases you get raw IQ samples of
+whatever is on the air. The two paths differ in their filters and sample
+rates. The WiFi path is the default and suits wider
+signals. The Bluetooth path offers narrower analog filters and sample rates
+down to 1.6 MSa/s.
 
 .. list-table::
    :header-rows: 1
@@ -98,12 +124,12 @@ sample down to 1.6 MSa/s. Selecting it does not require a Bluetooth transmitter.
      - 32, 16, 8, 4, 3.2, 1.6
      - 1.2 to 8.3 in 64 steps
 
-For example, to capture a signal near 2467 MHz on all antennas::
+For example, to capture a signal near 2467 MHz on all sensors::
 
    pool.configure(mode="iq_rx", frequency_hz=2467e6, capture_path="bluetooth",
-                  sample_rate_hz=4e6, bandwidth_mhz=2.1)
+                  sample_rate_hz=4e6, bandwidth_hz=2.1e6)
 
-The Bluetooth capture path is experimental. Its filter uses the nearest available bandwidth setting. In the
+The Bluetooth capture path is experimental. ``bandwidth_hz`` accepts 1.2 to 8.3 MHz on the Bluetooth path and 0 or 13 to 54 MHz on the WiFi path. The Bluetooth filter uses the nearest available bandwidth setting. In the
 default centered mode, the setting is the approximate full width around
 the tuned frequency. Changing the capture rate alone does not narrow the
 analog filter.
@@ -122,37 +148,54 @@ from DC. Shift the wanted signal back to baseband when demodulating it.
 
 For phase-coherent capture, select the rate and filter first,
 then call ``pool.calibrate()``. The SDK can reuse a live Bluetooth sample grid on a
-single board. To establish a new common grid it briefly uses the WiFi path,
+single board. To establish a common grid it briefly uses the WiFi path,
 then measures Bluetooth phase and delay at the selected filter setting and
 receiver gains. Depending on the passband and gain, it uses either two
 independently tuned broadband references or four pilot tones.
 A gain edit retains calibration. The physical phase response can still change
 with gain, so calibrate at the intended operating gains for phase measurements.
 
-The Trigger Modes
+The trigger modes
 -----------------
 
-Set ``trigger`` to an object with a mode name and its settings. This replaces
-all trigger settings, using defaults for fields you leave out. Omit ``trigger``
-to keep the current settings. :meth:`pool.boards[0].iq.get_config()["trigger"] <espargos.board_iq.IQCapability.get_config>` returns the
-controller configuration, including defaults. To wait until every selected IQ
-receiver has applied a change, use ``board.iq.set_config_and_wait(settings)``.
-It returns the acknowledged generation, including for quiet triggers. A timeout
-identifies the unconfirmed sensors. Ordinary ``board.iq.set_config(settings)``
-returns when the controller accepts the write. For diagnostics,
-``board.iq.get_rx_status()`` reports the generation and age in milliseconds
-of each sensor's last acknowledgement, indexed by antenna ID. An unreported
-generation is null. The status also includes per-antenna boot IDs.
-After a receiver restarts, it captures samples on its own clock. Take a new
-reference measurement to synchronize it with the rest of the array.
+A sensor does not send every sample it receives, because the uplink to the
+controller is too slow for that. The trigger decides which samples are
+recorded and sent. Set the ``trigger`` setting to a dictionary with a mode name and its settings,
+as in ``pool.configure(trigger={"mode": "interval", "burst_chunks": 4})``.
+Fields you leave out keep their value while the mode stays the same. A new
+mode starts from its defaults. Omit ``trigger`` to keep the current settings. Continuous downsampling
+(see :doc:`iq-receive-streaming`) uses its own trigger: a continuous sample
+rate selects it, and any other sample rate or filter leaves it. A ``trigger``
+passed together with such a change must agree with it. The trigger is shared by all
+IQ receivers of a board, so select every IQ RX sensor on the board to change it.
+``pool.configuration()["trigger"]`` returns the trigger in effect, including
+defaults.
 
+``configure()`` returns when the controllers accept the write. To wait until
+every IQ receiver of a board has applied a change, use the board-level
+``espargos.iq.control.set_config_and_wait(board, settings)`` on a board from
+``pool.boards``.
+It returns the acknowledged generation, including for quiet triggers. A timeout
+identifies the unconfirmed sensors. For diagnostics,
+``espargos.iq.control.get_rx_status(board)`` reports the generation and age in milliseconds
+of each sensor's last acknowledgement, indexed by sensor index. An unreported
+generation is null. The status also includes per-sensor boot IDs. Settings
+written on a board directly bypass the pool's calibration tracking.
+After a receiver restarts, it captures samples on its own clock. Calibrate
+again to synchronize it with the rest of the array.
+
+
+Subscribe once with ``receiver.measurements.subscribe(handle_iq)`` to follow mode
+changes. Each measurement has a ``trigger_mode``. To receive just one mode, index
+the source with the same name you use in the trigger configuration. Subscribing
+does not configure the array. You can subscribe before changing modes.
 
 **Downsample** low-pass filters the input and delivers consecutive samples at a lower rate. See :doc:`iq-receive-streaming`
 for the supported sample rates and callback.
 
 **Interval** captures short bursts at regular intervals. Start here for general
 signal inspection. The example above captures four 256-sample chunks every
-16384 chunks, with no offset. Receive the samples with :meth:`add_callback() <espargos.iq_receiver.IQReceiver.add_callback>`.
+16384 chunks, with no offset. Receive the samples with ``receiver.measurements["interval"].subscribe()``.
 
 **Accumulate** averages matching complex IQ samples from repeated waveforms
 on each sensor before transfer. Its main application is :doc:`iq-radar`, where
@@ -164,7 +207,7 @@ on a common grid. See :ref:`iq-batched-accumulate` for the schedule and callback
 
 **Signal** waits for a signal to cross a threshold, then captures the same
 event on all sensors in IQ RX mode. This is useful for short bursts such as WiFi
-traffic. Use :meth:`add_signal_capture_callback() <espargos.iq_receiver.IQReceiver.add_signal_capture_callback>` to receive complete captures.
+traffic. Use ``receiver.measurements["signal"].subscribe()`` to receive complete captures.
 
 .. note::
 
@@ -175,35 +218,43 @@ traffic. Use :meth:`add_signal_capture_callback() <espargos.iq_receiver.IQReceiv
 
    A multi-board :class:`Pool <espargos.pool.Pool>` acknowledges each board's
    Signal events independently, including when consuming raw chunks. Use a
-   single-board pool for the complete-event callback. For synchronized captures
+   subscription to ``receiver.measurements["signal"]`` to receive validated events.
+   Each capture identifies its originating Board object in ``capture.board``.
+   Its IQ array has shape ``(1, rows, columns, samples)``. For live previews, subscribe to ``receiver.measurements["signal"].chunks``.
+   Previews may arrive even if the full event cannot be validated. For synchronized captures
    across boards, use Interval or Accumulate.
+
+   To retire events yourself, pass ``auto_acknowledge=False`` to the Signal
+   subscription and call ``receiver.acknowledge_signal_capture(capture)`` after
+   processing each accepted capture. Events excluded by the subscription still
+   receive automatic acknowledgements unless another manual subscriber accepts them.
 
 For example:
 
 .. code-block:: python
 
-   receiver.apply_config({"trigger": {
+   pool.configure(trigger={
        "mode": "signal",
        "threshold": 64,
        "antennas": list(range(8)),
        "holdoff_ms": 300,
        "capture_chunks": 56,
        "quiet_threshold": 0,
-   }})
+   })
 
-These are also the Signal defaults. ``antennas`` lists which antennas may
-request a capture. Every active IQ receiver records the event, including those
+These are also the Signal defaults. ``antennas`` lists the indices of the
+sensors that may request a capture. Every active IQ receiver records the event, including those
 outside the trigger mask. Other sensor positions contain NaN in the SDK capture.
 A threshold is measured in ADC counts (I or Q). Set
-``quiet_threshold`` above zero to require a quiet period before a new onset.
+``quiet_threshold`` above zero to require a quiet period before the next onset.
 Unknown fields and settings for a different mode are rejected.
 
 .. _iq-accumulate:
 
 Accumulate mode
-----------------
+---------------
 
-Accumulation requires coherent repetition: the signal must return with the
+Accumulation requires coherent repetition. The signal must return with the
 same sample alignment and stable phase on each repetition. There must be no
 significant carrier-frequency offset (CFO) or sampling-frequency offset (SFO)
 between TX and RX over the averaging window. CFO rotates the signal's phase.
@@ -220,23 +271,29 @@ Choose ``vector_chunks`` so that ``vector_chunks * 256`` received samples cover
 one waveform repetition, or an integer multiple of it. ``interval_chunks`` sets
 the output interval in units of 256 received samples. For example::
 
-   receiver.apply_config({"trigger": {
+   pool.configure(trigger={
        "mode": "accumulate",
        "vector_chunks": 4,
        "interval_chunks": 32768,
        "offset_chunks": 0,
-   }})
-   receiver.add_accumulation_callback(handle_average)
+   })
+   receiver.measurements["accumulate"].subscribe(handle_average, accept_when=lambda w: w.coverage_consistent)
 
 This produces 1024-sample vectors at intervals of 32768 chunks.
-:meth:`add_accumulation_callback() <espargos.iq_receiver.IQReceiver.add_accumulation_callback>`
-delivers :class:`IQAccumCluster <espargos.iq_accum_cluster.IQAccumCluster>` objects. The :attr:`iq <espargos.iq_accum_cluster.IQAccumCluster.iq>` attribute contains the averages.
-By default, a callback receives a window only when all active receivers have
+``receiver.measurements["accumulate"]``
+delivers :class:`IQAccumCluster <espargos.iq.rx.accum_cluster.IQAccumCluster>` objects. The :attr:`iq <espargos.iq.rx.accum_cluster.IQAccumCluster.iq>` attribute contains the averages.
+With this predicate, the callback receives a window only when all active receivers have
 accumulated matching source chunks. This keeps their measurements comparable
 when packets are lost or acquisition falls behind. At high input rates the
 firmware selects a common stride between repetitions so all sensors can drain
 their partial sums. Each packet reports the nominal and actual count per lane
 and a hash of the source chunks used.
+
+A sensor delivers up to 180 chunks of averaged vectors per second, which is
+180 vectors with ``vector_chunks`` of 1. With a shorter interval it delivers
+only some of the windows and the signal in the others is lost. For the lowest
+noise at a given output rate, make the interval as long as that rate allows
+instead of requesting short windows.
 
 Longer averaging reduces uncorrelated noise, but also reduces the output rate
 and can suppress signals whose phase changes during the window, including
@@ -248,29 +305,62 @@ to observe. Use Interval mode when you need individual, unaveraged captures.
 Batched accumulation
 --------------------
 
-Use short profiles to observe changes between repetitions, with a gap between
-batches for readout. For example::
+Batched accumulation records several short accumulations in a row, with a
+gap between batches for readout. It shows how the signal changes from one
+repetition to the next. For example::
 
-   receiver.apply_config({"trigger": {
+   pool.configure(trigger={
        "mode": "batched_accumulate",
        "profile_length_chunks": 4,
        "profile_period_chunks": 24,
        "profiles_per_batch": 256,
        "batch_period_chunks": 24000,
-   }})
-   receiver.add_accumulation_callback(handle_average)
+   })
+   receiver.measurements["batched_accumulate"].subscribe(handle_average, accept_when=lambda w: w.coverage_consistent)
 
 This captures 256 profiles spaced 24 source chunks apart in each batch. Each
-callback delivers one profile of 1024 averaged complex samples per antenna.
+callback delivers one profile of 1024 averaged complex samples per sensor.
 Set the batch period to zero for automatic scheduling. With an explicit period,
 divide the profile's ``source_chunk_start`` by the batch period using integer
 division to identify its batch on the current chunk grid. Check source indices
 for missing profiles before processing a batch. The fraction of input chunks
-represented for each antenna is available as ``profile.input_coverage``. It is
+represented for each sensor is available as ``profile.input_coverage``. It is
 the sum of its section counts divided by the profile period, counting missing
 sections as zero. This excludes inter-batch gaps.
 
-Signal Analyzer Demo
+Receiver options
+----------------
+
+:attr:`pool.iq_rx <espargos.pool.Pool.iq_rx>` has a few members besides its
+measurement sources:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 34 66
+
+   * - Member
+     - Purpose
+   * - ``gain_phase_compensation``
+     - A change of receiver gain shifts the phase of the samples. With this
+       option on, new clusters are corrected for the shift.
+   * - ``reference_id(capture)``
+     - Identifies the phase reference of a capture. It changes when you
+       retune or recalibrate, so start a fresh average when it does.
+   * - ``calibrating``
+     - ``True`` while a calibration measurement is running.
+   * - ``clear_chunks()``
+     - Drops captures that are still waiting for sensors to report.
+   * - ``buffer_stats``
+     - Counters for received, dropped and expired messages. See
+       :doc:`receiving-measurements`.
+
+.. code-block:: python
+
+   rx = pool.iq_rx
+   rx.gain_phase_compensation = True
+   print(rx.calibrating, rx.buffer_stats.dropped)
+
+Signal analyzer demo
 --------------------
 
 From a checkout with the demo dependencies installed, run:
@@ -283,7 +373,7 @@ Open **RX** to set the frequency, gain, and trigger mode. Use **App** to switch
 between waterfalls, spectra, I/Q traces, and constellations.
 
 .. figure:: _static/iq-signal-analyzer-signal.png
-   :alt: Live power waterfalls from all eight antennas in Signal trigger mode.
+   :alt: Live power waterfalls from all eight sensors in Signal trigger mode.
    :width: 100%
 
    Signal-triggered traffic captured on an ESPARGOS array at 2437 MHz.

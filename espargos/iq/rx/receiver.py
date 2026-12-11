@@ -1,0 +1,829 @@
+#!/usr/bin/env python
+
+"""IQ capture, synchronization and receive calibration for a Pool.
+
+Interval chunks are grouped by synchronized sample index. Signal captures use
+capture IDs and offsets. Callbacks receive complete clusters by default, or
+partial clusters when their predicate allows them.
+
+Reference calibration aligns the sample grids and measures phase and delay,
+including REF path compensation. The 24-bit chunk counter is unwrapped into
+monotonic indices within each sample grid, including across counter wraps.
+"""
+
+from dataclasses import dataclass, replace
+from collections import OrderedDict
+import threading
+import time
+
+import numpy as np
+
+from espargos import constants
+from espargos.board import EspargosHTTPStatusError
+from espargos.delivery.assembler import ClusterAssembler
+from espargos.sensor_calibration import ClockReferenceScope, SensorCalibration, compute_reference_path_delays
+from espargos.calibration import Calibration, CalibrationError
+
+from .measurements import IQMeasurements
+from espargos.iq.calibration import reference as iq_reference
+from espargos.hardware.control_legacy import check_iq_rx_settings
+from espargos.iq.calibration import tone as iq_tone
+from .accum_cluster import IQAccumCluster
+from .stream import IQ_RX_STREAM_RATES, IQStreamCluster, IQStreamPacket, receive_sample_rate
+from .cluster import CHUNK_SAMPLES, IQCluster
+from .packet import DECIM_TO_FS, IQ_CHUNK_FLAG_REFERENCE, IQ_CHUNK_FLAG_REFERENCE_READY, IQ_SYNC_INFO_GRID_SYNCED, IQAccumPacket, IQChunkPacket
+from .signal_capture import IQSignalAssembler, IQSignalCluster
+from espargos.iq import control as iq_control
+
+__all__ = ["DECIM_TO_FS", "IQCalibrationError", "IQReceiver", "SENSOR_COUNT", "iq_receiver_config"]
+
+_CACHE_STREAM = "stream"
+_CACHE_CHUNKS = "chunks"
+_CACHE_SIGNAL_CHUNKS = "signal_chunks"
+_CACHE_ACCUMULATIONS = "accumulations"
+
+# Quiet window (seconds, beyond the configured holdoff) after which the
+# Signal liveness watchdog inspects the array. Well above the bounded
+# per-event transport time (~0.2 s) and the Signal settle timeout.
+_SIGNAL_WATCHDOG_QUIET_SECONDS = 5.0
+
+SENSOR_COUNT = 8
+
+_CALIBRATION_MAX_RESIDUAL_RAD = 0.30
+_SIGNAL_EPOCH_MISMATCH_RECOVERY_THRESHOLD = 3
+
+
+def iq_receiver_config(config, sensor_index=0):
+    """Return one receiver from a canonical controller IQ config."""
+    for receiver in config.get("receivers", []):
+        if int(receiver.get("antid", -1)) == int(sensor_index):
+            return receiver
+    raise ValueError(f"IQ config has no receiver entry for antenna {sensor_index}")
+
+
+class IQCalibrationError(CalibrationError):
+    """Raised when the IQ fine time/phase calibration fails."""
+
+
+class _BoardSignalTransport:
+    """Validate and retire events in one controller's capture-ID namespace."""
+
+    def __init__(self, receiver, board, board_index=0):
+        self.receiver = receiver
+        self.board_index = board_index
+        self.board = board
+        self._logger = receiver._logger
+        self._signal_recovery_lock = threading.Lock()
+        self._signal_epoch_mismatch_streak = 0
+        self._signal_recovery_running = False
+        self._signal_recovery_not_before = 0.0
+        # A previous client may have left the shared trigger waiting for an
+        # acknowledgement. In that case even the first chunk cannot arrive.
+        self.last_chunk_at = time.monotonic()
+        self._signal_watchdog_stop = threading.Event()
+        self._signal_watchdog_thread = None
+        self._signal_pending_ack = None
+        self.assembler = IQSignalAssembler(on_rejected_event=self._signal_event_rejected)
+
+    @property
+    def auto_maintenance(self):
+        with self.receiver._cluster_callbacks_lock:
+            return all(h.auto_acknowledge or not h.accepts_signal_board(self.board_index) for h in self.receiver._cluster_callbacks)
+
+    def acknowledge(self, generation, capture_id, context):
+        """Best-effort automatic retirement without killing pool processing."""
+
+        if self._signal_pending_ack is not None:
+            pending_generation, pending_id, _ = self._signal_pending_ack
+            if generation == pending_generation and IQSignalAssembler._forward(pending_id, capture_id):
+                generation, capture_id, context = self._signal_pending_ack
+
+        for attempt in range(3):
+            try:
+                iq_control.acknowledge_signal_capture(self.board, int(generation), int(capture_id))
+                self._signal_pending_ack = None
+                return True
+            except Exception as error:
+                if attempt == 2:
+                    self._signal_pending_ack = (generation, capture_id, context)
+                    self._signal_ack_retry_at = time.monotonic() + 0.2
+                    self._logger.warning(
+                        "Could not retire Signal event %d:%d after %s: %s",
+                        generation,
+                        capture_id,
+                        context,
+                        error,
+                    )
+                    return False
+                time.sleep(0.01 * (attempt + 1))
+
+    def retry_pending(self):
+        pending = self._signal_pending_ack
+        if pending is not None and time.monotonic() >= self._signal_ack_retry_at:
+            self.acknowledge(*pending)
+
+    def _signal_capture_accepted(self):
+        with self._signal_recovery_lock:
+            self._signal_epoch_mismatch_streak = 0
+
+    def _signal_capture_rejected(self, reason):
+        """Recover fail-closed Signal state without accepting bad data.
+
+        One mismatch can be a transient bank-boundary race and is safely
+        dropped. Consecutive mismatches, or a settled incomplete sensor set,
+        mean the fail-closed capture barrier needs an array-wide generation
+        reset. This is the programmatic equivalent of the settings change that
+        used to make a stalled GUI resume. It does not disturb the synchronized
+        IQ sample grid.
+        """
+
+        epoch_mismatch = reason.startswith("array source epoch mismatch")
+        incomplete = reason.startswith("settled incomplete sensor set") or (reason.startswith("Signal event ") and (" incomplete when event " in reason or reason.endswith("exceeded pending-event window")))
+        if not epoch_mismatch and not incomplete:
+            return
+        with self._signal_recovery_lock:
+            # Chunks already in UDP/WebSocket/controller buffers can describe
+            # the retired generation for a short time after a rearm. Do not
+            # turn that harmless tail into a storm of new generations.
+            if time.monotonic() < getattr(self, "_signal_recovery_not_before", 0.0):
+                return
+            if epoch_mismatch:
+                self._signal_epoch_mismatch_streak += 1
+                if self._signal_epoch_mismatch_streak < _SIGNAL_EPOCH_MISMATCH_RECOVERY_THRESHOLD:
+                    return
+            else:
+                self._signal_epoch_mismatch_streak = 0
+            if self._signal_recovery_running:
+                return
+            self._signal_recovery_running = True
+            self._signal_recovery_not_before = time.monotonic() + 2.0
+
+        def recover():
+            try:
+                if epoch_mismatch:
+                    self._logger.warning(
+                        "Signal source banks diverged for %d consecutive " "events; resetting the array-wide capture barrier",
+                        _SIGNAL_EPOCH_MISMATCH_RECOVERY_THRESHOLD,
+                    )
+                else:
+                    self._logger.warning("Signal event had an incomplete sensor set; resetting " "the array-wide capture barrier")
+                # Event validation stays on this host. Ask the controller only
+                # to perform the physical all-sensor boundary: hold BOOT low,
+                # broadcast a fresh generation, then release the shared net.
+                self._signal_try_rearm("dropped-event recovery")
+            except Exception as error:
+                self._logger.warning("automatic Signal recovery failed: %s", error)
+            finally:
+                with self._signal_recovery_lock:
+                    self._signal_epoch_mismatch_streak = 0
+                    self._signal_recovery_running = False
+
+        threading.Thread(
+            target=recover,
+            name="iq-signal-recovery",
+            daemon=True,
+        ).start()
+
+    def _signal_try_rearm(self, context) -> bool:
+        """Config-checked, retried barrier rearm. True when the rearm was sent.
+
+        ``set_iq_control {"rearm_signal": true}`` is only valid while the
+        stored configuration is Signal mode. A mode change racing the recovery
+        thread must be a silent skip, not a one-shot failure that leaves a
+        genuinely wedged barrier stalled forever.
+        """
+
+        for attempt in range(3):
+            try:
+                config = iq_control.get_config(self.board)
+                trigger = config.get("trigger", {})
+                if trigger.get("mode") != "signal" or not trigger.get("antennas"):
+                    self._logger.info(
+                        "Signal rearm (%s) skipped: array no longer in Signal mode",
+                        context,
+                    )
+                    return False
+                iq_control.rearm_signal_capture(self.board)
+                return True
+            except Exception as error:
+                if attempt == 2:
+                    self._logger.warning(
+                        "Signal rearm (%s) failed after 3 attempts: %s",
+                        context,
+                        error,
+                    )
+                    return False
+                time.sleep(0.5 * (attempt + 1))
+        return False
+
+    def start_watchdog(self):
+        if self._signal_watchdog_thread is not None:
+            return
+        self._signal_watchdog_stop.clear()
+        self._signal_watchdog_thread = threading.Thread(
+            target=self._signal_watchdog_loop,
+            name="iq-signal-watchdog",
+            daemon=True,
+        )
+        self._signal_watchdog_thread.start()
+
+    def _signal_watchdog_loop(self):
+        while not self._signal_watchdog_stop.wait(1.0):
+            if not self.receiver.processing or not self.auto_maintenance:
+                continue  # a coordinator holds ACKs deliberately
+            stamp = self.last_chunk_at
+            if stamp is None:
+                continue
+            quiet = time.monotonic() - stamp
+            if quiet < _SIGNAL_WATCHDOG_QUIET_SECONDS:
+                continue
+            with self._signal_recovery_lock:
+                if self._signal_recovery_running or time.monotonic() < (self._signal_recovery_not_before):
+                    continue
+                self._signal_recovery_running = True
+                # Whatever the check concludes, do not re-inspect (or hammer a
+                # temporarily unreachable controller) more than every 2 s.
+                self._signal_recovery_not_before = time.monotonic() + 2.0
+            try:
+                self._signal_watchdog_check(quiet)
+            finally:
+                with self._signal_recovery_lock:
+                    self._signal_recovery_running = False
+
+    def _signal_watchdog_check(self, quiet):
+        try:
+            config = iq_control.get_config(self.board)
+        except Exception:
+            return
+        trigger = config.get("trigger", {})
+        if trigger.get("mode") != "signal" or not trigger.get("antennas"):
+            # No longer in Signal mode: disarm until Signal traffic returns.
+            self.last_chunk_at = None
+            return
+        if quiet < trigger["holdoff_ms"] / 1000.0 + _SIGNAL_WATCHDOG_QUIET_SECONDS:
+            return  # a long configured holdoff is legitimate dead time
+        if not config.get("boot_released", False):
+            return  # controller-held start barrier in progress
+        if config.get("boot_line_high", False):
+            # Armed with the shared net high: the RF environment is genuinely
+            # quiet. Restamp so the next check needs another full quiet window.
+            self.last_chunk_at = time.monotonic()
+            return
+        # Signal mode, holdoff long expired, zero chunk traffic, and a sensor
+        # holds the shared BOOT net low: the fail-closed barrier is wedged
+        # (e.g. an ACK lost in transit, or a local capture fault). Reset it.
+        self._logger.warning(
+            "Signal capture pipeline silent for %.1f s with the BOOT net held " "low; resetting the array-wide capture barrier",
+            quiet,
+        )
+        self._signal_try_rearm("liveness watchdog")
+        self.last_chunk_at = time.monotonic()
+
+    def _signal_event_rejected(self, generation, capture_id, reason):
+        """Internal assembler rejection hook: transport hygiene + recovery."""
+        self.acknowledge(generation, capture_id, f"rejection ({reason})")
+        if self.auto_maintenance:
+            self._signal_capture_rejected(reason)
+
+    def feed(self, cluster, receivers=None):
+        """Validate one board-local chunk and retire completed captures."""
+        for capture in self.assembler.add_cluster(cluster, receivers):
+            capture = replace(capture, board=self.board, clock_group=self.receiver._board_clocks[self.board_index])
+            with self.receiver._cluster_callbacks_lock:
+                subscriptions = tuple(self.receiver._cluster_callbacks)
+            snapshots = {None: capture}
+            deliveries = []
+            for sub in subscriptions:
+                try:
+                    selected = sub.signal_snapshot(capture, self.board_index, snapshots)
+                except Exception:
+                    self._logger.exception("Could not select Signal capture %d for a subscriber", capture.capture_id)
+                    continue
+                if selected is not None:
+                    deliveries.append((sub, selected))
+            if all(sub.auto_acknowledge for sub, _ in deliveries):
+                self._signal_capture_accepted()
+                self.acknowledge(int(capture.config_generation.flat[0]), capture.capture_id, "acceptance")
+            for sub, selected in deliveries:
+                sub.deliver_signal(selected)
+
+    def close(self):
+        self._signal_watchdog_stop.set()
+        if self._signal_watchdog_thread is not None and self._signal_watchdog_thread is not threading.current_thread():
+            self._signal_watchdog_thread.join()
+
+
+@dataclass
+class _ReceiveCalibration:
+    model: SensorCalibration | None = None
+    sample_rate: float | None = None
+    center_frequency: float | None = None
+    epoch: bytes | None = None
+    grid_origin: np.ndarray | None = None
+
+
+class IQReceiver(ClusterAssembler):
+    """Manage IQ capture and assemble synchronized chunk clusters.
+
+    :param owner: The owning Pool. Obtain this receiver through ``pool.iq_rx``.
+    :param chunk_settle_timeout: Seconds an incomplete cluster may wait for
+        stragglers before it is offered to ordinary raw-IQ partial-snapshot
+        consumers.
+    :param signal_settle_timeout: Seconds a Signal chunk offset may wait for
+        all active IQ receivers on its board. On expiry the host can retire the
+        incomplete event and release its slot in the sensor snapshot queue.
+    :param gain_phase_compensation: Correct deterministic phase jumps caused
+        by changes between analog gain states (enabled by default)
+    """
+
+    def __init__(
+        self,
+        owner,
+        chunk_settle_timeout=15.0,
+        signal_settle_timeout=2.0,
+        gain_phase_compensation=True,
+    ):
+        super().__init__(owner)
+        self.measurements = IQMeasurements(self)
+        self._expected = np.ones(self.shape, dtype=bool)
+        self._board_clocks = tuple(owner._clock_by_host[b.host] for b in self.boards)
+        self._group_rows = {g: np.array([clock == g for clock in self._board_clocks]) for g in owner.clock_groups}
+        self._recent_stream_blocks = OrderedDict()
+        # One second of keys even if every sensor runs an independent grid.
+        self._stream_history_limit = max(1, len(self.boards)) * SENSOR_COUNT * (max(IQ_RX_STREAM_RATES) // IQStreamPacket.SAMPLE_COUNT)
+        self.chunk_settle_timeout = float(chunk_settle_timeout)
+        self.signal_settle_timeout = float(signal_settle_timeout)
+        self._gain_phase_enabled = bool(gain_phase_compensation)
+
+        # A synchronized grid shares one 24-bit counter across sensors.
+        # Before sync, or after a single-sensor reboot, counters advance independently.
+        self._unwrap_lock = threading.Lock()
+        self._unwrap_latest = OrderedDict()
+        self._unwrap_limit = 4 * (1 + len(self.boards) * SENSOR_COUNT)
+
+        self._capture_calibration = None
+        self._fits = {group: _ReceiveCalibration() for group in owner.clock_groups}
+        self._calibrating = False
+        self._reference_lock = threading.Lock()
+        self._reference_sequence = time.monotonic_ns() & 0xFFFFFFFF
+
+        for board_index, board_obj in enumerate(self.boards):
+            self._subscribe_sensor_messages(board_index, IQStreamPacket)
+            # Reference snapshots belong to the calibration, which subscribes to them itself.
+            self._subscribe_sensor_messages(board_index, IQChunkPacket, accept=lambda message: not message.payload.flags & (IQ_CHUNK_FLAG_REFERENCE | IQ_CHUNK_FLAG_REFERENCE_READY))
+            self._subscribe_sensor_messages(board_index, IQAccumPacket)
+
+        self._signal_transports = [_BoardSignalTransport(self, board, i) for i, board in enumerate(self.boards)]
+
+        for transport in self._signal_transports:
+            transport.start_watchdog()
+
+    def _signal_ready(self, cluster):
+        board = cluster.signal_board_index
+        return board is None or cluster.settled or np.all(cluster.completion[board][self._expected[board]])
+
+    def _feed_signal(self, cluster):
+        board = cluster.signal_board_index
+        if board is not None:
+            self._signal_transports[board].feed(cluster._signal_board_view(), self._expected[board : board + 1])
+
+    # ---- data plane: chunk clustering ----
+
+    def _expected_for(self, cluster):
+        mask = self._expected.copy()
+        if isinstance(cluster, IQCluster) and cluster.signal_board_index is not None:
+            mask[np.arange(len(mask)) != cluster.signal_board_index] = False
+        else:
+            mask[~self._group_rows[cluster.clock_group]] = False
+        return mask
+
+    def _complete(self, cluster):
+        rows = self._group_rows[cluster.clock_group]
+        expected = self._expected[rows]
+        return bool(np.any(expected) and np.all(cluster.completion[rows][expected]))
+
+    def acknowledge_signal_capture(self, capture):
+        """Release a retained Signal event after host-side validation."""
+
+        if not any(b is capture.board for b in self.boards):
+            raise ValueError("Signal capture belongs to another receiver")
+        generations = np.unique(np.asarray(capture.config_generation, dtype=np.uint32))
+        if generations.size != 1:
+            raise ValueError("Signal capture has inconsistent configuration generations")
+        iq_control.acknowledge_signal_capture(capture.board, int(generations[0]), int(capture.capture_id))
+
+    def _expire_cluster_caches(self):
+        super()._expire_cluster_caches()
+        if not self.calibrating:
+            for transport in self._signal_transports:
+                transport.retry_pending()
+
+    def _close(self):
+        for transport in self._signal_transports:
+            transport.close()
+        super()._close()
+
+    def clear_chunks(self):
+        """Drop all pending chunk clusters and reset the index unwrapping.
+
+        Used after a re-sync: the anchored re-fire resets all sensors' chunk
+        counters, so pre-sync clusters can never complete and would only
+        pollute the store.
+        """
+        self._recent_stream_blocks.clear()
+        self._clear_cluster_cache(_CACHE_STREAM)
+        self._clear_cluster_cache(_CACHE_CHUNKS)
+        self._clear_cluster_cache(_CACHE_SIGNAL_CHUNKS)
+        self._clear_cluster_cache(_CACHE_ACCUMULATIONS)
+        with self._unwrap_lock:
+            self._unwrap_latest.clear()
+
+    def _get_cluster_cache_name(self, board_index, sensor_message) -> str:
+        payload = sensor_message.payload
+        if isinstance(payload, IQStreamPacket):
+            return _CACHE_STREAM
+        if isinstance(payload, IQAccumPacket):
+            return _CACHE_ACCUMULATIONS
+        if payload.is_signal_capture and payload.capture_id != 0xFFFFFFFF:
+            self._signal_transports[board_index].last_chunk_at = time.monotonic()
+            return _CACHE_SIGNAL_CHUNKS
+        return _CACHE_CHUNKS
+
+    def _grid_domain(self, board_index, sensor_index, packet):
+        group = self._board_clocks[board_index]
+        if packet.sync_info & IQ_SYNC_INFO_GRID_SYNCED and group not in self._owner._clock_errors:
+            return group
+        return (board_index, sensor_index, packet.fire_time_ns)
+
+    def _get_cluster_key(self, board_index, sensor_message) -> int:
+        p = sensor_message.payload
+        if isinstance(p, IQStreamPacket):
+            # Free-running counters are local to an individual antenna.
+            local = self._grid_domain(board_index, sensor_message.sensor_index, p) if p.synchronized else (board_index, sensor_message.sensor_index, p.fire_time_ns)
+            generation = p.config_generation if len(self._board_clocks[board_index].boards) == 1 else None
+            return (p.sync_info, generation, local, p.center_freq_hz, p.sample_rate_hz, p.first_sample)
+        if isinstance(sensor_message.payload, IQAccumPacket):
+            payload = sensor_message.payload
+            return (
+                self._grid_domain(board_index, sensor_message.sensor_index, payload),
+                int(payload.sync_info) & 0xFFFF,
+                payload.config_generation if len(self._board_clocks[board_index].boards) == 1 else None,
+                int(payload.source_chunk_start),
+                int(payload.source_chunk_end),
+                payload.is_batched,
+                int(payload.vector_chunks),
+                int(payload.sample_rate_hz),
+                int(payload.center_freq_hz),
+                self._unwrap_index(payload.source_chunk_start, board_index, sensor_message.sensor_index, payload),
+            )
+        payload = sensor_message.payload
+        if payload.is_signal_capture and payload.capture_id != 0xFFFFFFFF:
+            # Signal association is defined by the wired-BOOT consensus event,
+            # so a bad source epoch cannot split one event into misleading
+            # partial chunk clusters. IQSignalAssembler independently requires
+            # all participating source epochs to agree before it publishes the event;
+            # this synthetic, contiguous key is association-only.
+            return (1 << 128) | (int(board_index) << 96) | (int(payload.config_generation) << 64) | (int(payload.capture_id) << 32) | int(payload.capture_chunk_offset)
+        return self._unwrap_index(payload.source_chunk_index, board_index, sensor_message.sensor_index, payload)
+
+    def _unwrap_index(self, source, board, sensor, payload):
+        raw = int(source) & 0x00FFFFFF
+        domain = (self._grid_domain(board, sensor, payload), payload.sync_info & 0xFFFF, payload.sample_rate_hz)
+        with self._unwrap_lock:
+            # Keep the newest observation in each domain. An out-of-order
+            # pre-wrap packet maps to the previous turn of that same counter.
+            newest = self._unwrap_latest.get(domain, raw)
+            delta = (raw - newest + (1 << 23)) % (1 << 24) - (1 << 23)
+            index = newest + delta
+            self._unwrap_latest[domain] = max(index, newest)
+            self._unwrap_latest.move_to_end(domain)
+            if len(self._unwrap_latest) > self._unwrap_limit:
+                self._unwrap_latest.popitem(last=False)
+            return index
+
+    def _resolve_cluster_key(self, cache_name, proposed_key, cache, board_index, sensor_message):
+        if cache_name == _CACHE_STREAM and proposed_key in self._recent_stream_blocks:
+            return None
+        if cache_name == _CACHE_CHUNKS:
+            payload = sensor_message.payload
+            # A local engine restart can reuse an index while old chunks are
+            # still in flight. Only a synchronized grid names the same sample
+            # across boards, whose configuration counters are independent.
+            if not payload.sync_info & IQ_SYNC_INFO_GRID_SYNCED or self._board_clocks[board_index] in self._owner._clock_errors:
+                session = (board_index, sensor_message.sensor_index, payload.fire_time_ns, payload.config_generation)
+            elif len(self._board_clocks[board_index].boards) == 1:
+                session = (board_index, payload.config_generation)
+            else:
+                session = self._board_clocks[board_index]
+            return (payload.sync_info & 0xFFFF, payload.sample_rate_hz, session, proposed_key)
+        return proposed_key
+
+    def _on_cluster_removed(self, cache_name, cluster_key, sensor_cluster):
+        if cache_name == _CACHE_STREAM:
+            # A delayed duplicate after delivery must not open a second block
+            # for the same sensors and sample index.
+            self._recent_stream_blocks[cluster_key] = None
+            if len(self._recent_stream_blocks) > self._stream_history_limit:
+                self._recent_stream_blocks.popitem(last=False)
+
+    def _on_cluster_cache_cleared(self, cache_name):
+        if cache_name == _CACHE_STREAM:
+            self._recent_stream_blocks.clear()
+
+    def _create_cluster(self, cache_name, cluster_key, board_index, first_message) -> IQCluster:
+        from espargos.iq.calibration.response import group_responses
+
+        clock = self._board_clocks[board_index]
+        active = self._owner._phase_delay_calibration
+        cached = self._capture_calibration
+        if cached is None or cached[0] is not active:
+            cached = active, group_responses(active, self.boards)
+            self._capture_calibration = cached
+        references = cached[1].get(clock, ())
+        if cache_name == _CACHE_STREAM:
+            block = IQStreamCluster(first_message.payload, self.board_revisions)
+            block.settled = not block.synchronized or self._board_clocks[board_index] in self._owner._clock_errors
+            block._references = references
+            block._hosts = self._owner.hosts
+            block.calibration = active
+            block.clock_group = clock
+            return block
+        if cache_name == _CACHE_ACCUMULATIONS:
+            cluster = IQAccumCluster(
+                first_message.payload,
+                self.board_revisions,
+                gain_phase_compensation=self._gain_phase_enabled,
+            )
+            cluster.chunk_index = cluster_key[-1]
+            cluster._references = references
+            cluster._hosts = self._owner.hosts
+            cluster.calibration = active
+            cluster.clock_group = clock
+            cluster.settled = not (first_message.payload.sync_info & IQ_SYNC_INFO_GRID_SYNCED) or cluster.clock_group in self._owner._clock_errors
+            return cluster
+        cluster = IQCluster(
+            cluster_key[-1] if cache_name == _CACHE_CHUNKS else cluster_key,
+            self.board_revisions,
+            gain_phase_compensation=self._gain_phase_enabled,
+        )
+
+        cluster._references = references
+        cluster._hosts = self._owner.hosts
+        cluster.calibration = active
+        cluster.clock_group = clock
+        if cache_name == _CACHE_CHUNKS:
+            cluster.settled = not (first_message.payload.sync_info & IQ_SYNC_INFO_GRID_SYNCED) or cluster.clock_group in self._owner._clock_errors
+        elif cache_name == _CACHE_SIGNAL_CHUNKS:
+            cluster.signal_board_index = board_index
+        return cluster
+
+    def _on_cluster_updated(self, cache_name, cluster_key, sensor_cluster) -> bool:
+        final = sensor_cluster.settled or (self._signal_ready(sensor_cluster) if cache_name == _CACHE_SIGNAL_CHUNKS else self._complete(sensor_cluster))
+        if final and cache_name == _CACHE_SIGNAL_CHUNKS:
+            self._feed_signal(sensor_cluster)
+        self._try_callbacks(sensor_cluster, final=final)
+        return final
+
+    def _on_cluster_expired(self, cache_name, cluster_key, sensor_cluster):
+        sensor_cluster.settled = True
+        if cache_name == _CACHE_SIGNAL_CHUNKS:
+            self._feed_signal(sensor_cluster)
+        self._try_callbacks(sensor_cluster, final=True, expired=True)
+
+    def _get_cluster_cache_timeout(self, cache_name: str) -> float | None:
+        if cache_name == _CACHE_STREAM:
+            return min(0.15, self.chunk_settle_timeout)
+        if cache_name == _CACHE_SIGNAL_CHUNKS:
+            return self.signal_settle_timeout
+        return self.chunk_settle_timeout
+
+    @property
+    def gain_phase_compensation(self) -> bool:
+        """Whether new clusters compensate gain-state phase jumps."""
+
+        return self._gain_phase_enabled
+
+    @gain_phase_compensation.setter
+    def gain_phase_compensation(self, enabled: bool) -> None:
+        self._gain_phase_enabled = bool(enabled)
+
+    # ---- configuration ----
+
+    def _invalidate(self, sensors=None):
+        self._invalidate_rx_phases(self._owner.sensors if sensors is None else sensors)
+        self.clear_chunks()
+
+    def _invalidate_rx_phases(self, sensors):
+        for antenna in sensors:
+            model = self._fit(self._owner._clock_by_host[antenna.host]).model
+            if model is None:
+                continue
+            bi = self._owner.hosts.index(antenna.host)
+            row, col = self.boards[bi].revision.sensor_index_to_row_col(antenna.index)
+            model.phase_offsets[bi, row, col] = np.nan
+
+    def _fanout(self, fn, only=None):
+        """Run fn(board) on all (or selected) boards concurrently and return the
+        per-board exceptions (None where fn succeeded)."""
+        indices = range(len(self.boards)) if only is None else [i for i, selected in enumerate(only) if selected]
+        errors = [None] * len(self.boards)
+
+        def run(i):
+            try:
+                fn(self.boards[i])
+            except Exception as e:
+                errors[i] = e
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in indices]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        return errors
+
+    # ---- master board / reference tone ----
+
+    def _fit(self, clock_group=None):
+        group = clock_group or self._owner._operation_clock()
+        return self._fits[group]
+
+    @property
+    def master_board(self):
+        group = self._owner._operation_clock()
+        return self._owner.master_for(group)
+
+    @property
+    def calibrating(self) -> bool:
+        """Whether synchronization or calibration is using the broadband REF path. See also :attr:`Pool.calibrating <espargos.pool.Pool.calibrating>`."""
+        return self._calibrating
+
+    def _reference_for(self, capture, calibration=None):
+        if isinstance(capture, IQStreamCluster) and not capture.synchronized:
+            return None
+        rows = slice(None)
+        if isinstance(capture, IQSignalCluster) and capture.board is not None:
+            board = self.boards.index(capture.board)
+            rows = slice(board, board + 1)
+        groups = getattr(capture, "_references", ())
+        if calibration is not None:
+            from espargos.iq.calibration.response import group_responses
+
+            states = {c.state for ref in groups for c in ref.group.corrections}
+            groups = group_responses(calibration, self.boards, states=states).get(capture.clock_group, ())
+        for group in groups:
+            if group.matches(capture, rows):
+                return group, rows
+        return None
+
+    def reference_id(self, capture, *, calibration=None):
+        """The phase reference shared by this capture's sensors, or None without a matching calibration.
+
+        Captures with equal IDs can be combined coherently.
+        """
+        match = self._reference_for(capture, calibration)
+        return match[0].reference_id if match is not None else None
+
+    def _weights(self, capture, fft_size, calibration=None):
+        """Read-only FFT-shifted correction factors, or None without a matching reference."""
+        if not isinstance(fft_size, (int, np.integer)) or fft_size < 1:
+            raise ValueError("FFT size must be a positive integer")
+        match = self._reference_for(capture, calibration)
+        if match is None:
+            return None
+        group, rows = match
+        weights = group.weights(fft_size)
+        return weights if rows == slice(None) else weights[rows]
+
+    def apply_calibration(self, capture, *, spectrum=None, calibration=None):
+        """Return calibrated IQ samples, or correct a supplied FFT-shifted spectrum.
+
+        The first three axes are boards, rows and columns. For a supplied
+        spectrum the final axis is frequency. Intermediate axes may hold
+        multiple FFT windows from the same capture.
+        """
+        time_domain = spectrum is None
+        values = capture.iq if time_domain else np.asarray(spectrum)
+        if values.ndim < 4 or values.shape[:3] != capture.completion.shape:
+            raise ValueError("Expected board, row and column axes followed by samples or frequency bins")
+        weights = self._weights(capture, values.shape[-1], calibration)
+        if weights is None:
+            raise IQCalibrationError("No common IQ calibration for the reporting sensors at this frequency, sample rate and capture epoch")
+        if time_domain:
+            values = np.fft.fftshift(np.fft.fft(values, axis=-1), axes=-1)
+        corrected = values * weights.reshape((*weights.shape[:3], *((1,) * (values.ndim - 4)), weights.shape[-1]))
+        return np.fft.ifft(np.fft.ifftshift(corrected, axes=-1), axis=-1) if time_domain else corrected
+
+    def _sync(self, center_hz=None, rx_gain=None, attempts=5, cable_lengths=None, cable_velocity_factors=None, timeout=3.0, iq_ready_timeout=3.0, *, scope=None, publish=False):
+        """Synchronize and calibrate from one broadband REF session.
+
+        Acquire a common sample grid, fit phase/delay, validate on fresh data,
+        then restore receive settings and publish the calibration atomically.
+        By default, choose RX gain for the configured internal or external
+        reference path. Pass ``rx_gain`` to override acquisition gain. The
+        Bluetooth phase measurement uses the operating receiver gains unless
+        explicitly overridden. Retries vary the reference waveform and power.
+        """
+        t0 = time.monotonic()
+        if attempts < 1:
+            raise ValueError("attempts must be positive")
+        from espargos.iq.calibration.scope import CalibrationScope
+
+        scope = scope or CalibrationScope(self)
+        configs = iq_reference._map(iq_control.get_config, self.boards)
+        preserve_grid = scope.check_sync(configs, scope.roles())
+        # Separate boards can have independently established local grids.
+        # Only reuse a local grid for a single board, or a required subgroup.
+        warm_grid = len(scope.active) == 1 and scope.has_grid(configs)
+        bi, a = scope.pairs[0]
+        row, col = self.boards[bi].revision.sensor_index_to_row_col(a)
+        ref = bi * 8 + row * 4 + col
+        streaming = configs[bi].get("trigger", {}).get("mode") == "downsample"
+        bluetooth = configs[bi].get("capture_path") == "bluetooth" or streaming
+
+        def capture_profile(config):
+            downsample = config.get("trigger", {}).get("mode") == "downsample"
+            bt = config.get("capture_path") == "bluetooth" or downsample
+            return (bt, downsample, config.get("bluetooth_filter_khz") if bt else None, config.get("bluetooth_filter_mode", "centered") if bt else None)
+
+        if any(capture_profile(configs[idx]) != capture_profile(configs[bi]) for idx in scope.active):
+            raise IQCalibrationError("Select the same capture path, filter and sampling mode on participating boards")
+        coarse_gain = iq_reference.reference_gain(self, rx_gain) if bluetooth else rx_gain
+        keep_bluetooth_epoch = bluetooth and warm_grid
+        with iq_reference.reference_session(self, center_hz, coarse_gain, scope, keep_bluetooth_epoch) as (center, fs):
+            timing_center = iq_reference.BLUETOOTH_TIMING_CENTER_HZ if bluetooth else center
+            self._fit().model = None
+            for attempt in range(attempts):
+                try:
+                    # The transport can time out while a controller services a
+                    # firmware update. A new REF acquisition needs a live data
+                    # subscription even when its HTTP requests still succeed.
+                    for board_index in scope.active:
+                        board = self.boards[board_index]
+                        if not board.is_stream_connected:
+                            board.start(transports=self._owner._transports)
+                    if bluetooth and attempt:
+                        iq_reference.configure_timing_capture(scope, timing_center, coarse_gain)
+                    if keep_bluetooth_epoch and attempt == 0:
+                        seqs = None
+                    elif preserve_grid or (warm_grid and attempt == 0):
+                        iq_control.set_reference(self.master_board, "iq", timing_center, iq_reference.REFERENCE_BACKOFF)
+                        scope.apply_rx({"trigger": {"mode": "interval", "interval_chunks": 4096, "burst_chunks": 4}})
+                        seqs = None
+                    else:
+                        seqs = iq_reference.acquire_grid(self, timing_center, timeout, scope)
+                    if bluetooth:
+                        from espargos.iq.calibration.stream import measure_bluetooth
+
+                        trigger = configs[bi]["trigger"] if streaming else {"mode": "interval", "interval_chunks": max(64, round(fs / 256 / 100)), "burst_chunks": 4}
+                        scope.apply_rx({"capture_path": "bluetooth", "rf_freq_hz": center, "trigger": trigger})
+                        timing, phi, epoch, grid_origin = measure_bluetooth(self, scope, configs, center, fs, iq_ready_timeout, attempt, rx_gain)
+                        break
+                    training = iq_reference.collect(self, count=32, timeout=iq_ready_timeout, seqs=seqs, mask=scope.mask)
+                    tau, phi, quality = iq_reference.fit(training, ref, scope.mask)
+                    validation = iq_reference.collect(self, count=32, timeout=iq_ready_timeout, seqs=seqs, mask=scope.mask)
+                    tau2, phi2, _ = iq_reference.fit(validation, ref, scope.mask)
+                    if not np.array_equal(training[0].fire_time_ns[scope.mask], validation[0].fire_time_ns[scope.mask]):
+                        raise IQCalibrationError("Capture epoch changed during calibration")
+                    residual = np.abs(np.angle(np.exp(1j * (phi2 - phi)))) + np.pi * np.abs(tau2 - tau) * (36e6 / 80e6)
+                    if np.nanmax(residual) > _CALIBRATION_MAX_RESIDUAL_RAD:
+                        raise IQCalibrationError(f"Broadband validation residual {np.nanmax(residual):.3f} rad")
+                    break
+                except RuntimeError as error:
+                    if attempt + 1 == attempts:
+                        raise IQCalibrationError(str(error)) from error
+                    self._logger.info("Acquiring a fresh broadband grid: %s", error)
+            if not bluetooth:
+                timing = tau / 80e6
+                epoch = np.where(scope.mask, training[0].fire_time_ns, 0).astype(np.uint64).tobytes()
+                grid_origin = training[0].grid_origin_ns.copy()
+            if not bluetooth and fs != 80e6:
+                # The ADC subsamples without anti-alias filtering. Measure
+                # the full reference band at 80 MS/s, then transfer the delay
+                # using the measured starts of the two capture epochs.
+                scope.apply_rx({"adc_decimation": {rate: decimation for decimation, rate in DECIM_TO_FS.items()}[fs], "trigger": {"mode": "interval", "interval_chunks": max(128, 2 ** round(np.log2(fs / 256 / 100))), "burst_chunks": 4}})
+                self.clear_chunks()
+                target = iq_reference.collect(self, count=4, seqs=seqs, mask=scope.mask)[0]
+                timing = iq_reference.transfer_delay(timing, training[0].grid_origin_ns, target.grid_origin_ns, ref)
+                epoch = np.where(scope.mask, target.fire_time_ns, 0).astype(np.uint64).tobytes()
+                grid_origin = target.grid_origin_ns.copy()
+            shape = (len(self.boards), constants.ROWS_PER_BOARD, constants.ANTENNAS_PER_ROW)
+            calibration = SensorCalibration(
+                sensor_shape=shape,
+                timing_offsets=(-timing).reshape(shape),
+                phase_offsets=phi.reshape(shape),
+                phase_reference_frequency=center,
+                clock_scope=ClockReferenceScope.POOL,
+                reference_path_delays=compute_reference_path_delays(self.boards, board_cable_lengths=cable_lengths, board_cable_vfs=cable_velocity_factors),
+            )
+        # Publish only after validation AND restoration succeeded.
+        self._fits[self._owner._operation_clock()] = _ReceiveCalibration(calibration, fs, center, epoch, grid_origin)
+        if bluetooth:
+            self._logger.info("Narrowband calibration verified at %d Sa/s in %.3f s", fs, time.monotonic() - t0)
+        else:
+            self._logger.info("Broadband calibration verified: coherence %.3f, residual %.3f rad, %.3f s", np.nanmin(quality), np.nanmax(residual), time.monotonic() - t0)
+        from espargos.iq.calibration.orchestration import snapshot
+
+        if publish:
+            result = snapshot(self, scope=scope)
+            self._owner._publish_calibration(result)
+        return calibration

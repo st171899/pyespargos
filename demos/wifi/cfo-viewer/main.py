@@ -12,7 +12,7 @@ import argparse
 import numpy as np
 import PyQt6.QtCore
 
-import espargos.csi_processing
+import espargos.wifi.processing
 
 
 class EspargosDemoCFOViewer(CSIBacklogMixin, ESPARGOSWiFiApplication):
@@ -47,6 +47,8 @@ class EspargosDemoCFOViewer(CSIBacklogMixin, ESPARGOSWiFiApplication):
 
         self.pooldrawer.configManager().updateAppState.connect(self._on_pool_config_changed)
         self._update_channel_config_from_pooldrawer()
+        # The drawer reads the boards' channel during startup.
+        self.initComplete.connect(self._update_channel_config_from_pooldrawer)
 
     def _on_update_app_state(self, newcfg):
         if "max_age" in newcfg:
@@ -110,7 +112,7 @@ class EspargosDemoCFOViewer(CSIBacklogMixin, ESPARGOSWiFiApplication):
         if not hasattr(self, "pool") or not hasattr(self, "backlog"):
             return
 
-        self.backlog.set_callback_predicate(self._make_predicate())
+        self.backlog.accept_when = self._make_predicate()
 
     @PyQt6.QtCore.pyqtProperty(float, constant=False, notify=maxAgeChanged)
     def maxCSIAge(self):
@@ -141,7 +143,7 @@ class EspargosDemoCFOViewer(CSIBacklogMixin, ESPARGOSWiFiApplication):
         elif self._secondary_channel_mode == 2:
             secondary_channel = self._channel_primary - 4
 
-        return espargos.csi_processing.get_center_frequency(self._channel_primary, secondary_channel)
+        return espargos.wifi.processing.get_center_frequency(self._channel_primary, secondary_channel)
 
     def onInitComplete(self):
         self._register_backlog_callback()

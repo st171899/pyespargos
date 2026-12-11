@@ -110,6 +110,6 @@ def local_geometry(revision, receiver_ids=range(8)):
     """Use physical antenna positions on just the selected board."""
     geometry = np.full((2, 4), -1, dtype=int)
     for antenna_id in receiver_ids:
-        row, column = revision.antenna_id_to_row_col(antenna_id)
+        row, column = revision.sensor_index_to_row_col(antenna_id)
         geometry[row, column] = antenna_id
     return geometry

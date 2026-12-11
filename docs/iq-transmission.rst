@@ -1,5 +1,9 @@
-IQ Transmission
+IQ transmission
 ===============
+
+In ``iq_tx`` mode a sensor transmits samples that you supply. With
+several sensors transmitting the same waveform, the array forms a beam
+that you can point in a direction.
 
 This page explains how to transmit arbitrary cyclic IQ waveforms. You choose
 the samples for one period, and the sensors play them in a loop. To stream
@@ -23,12 +27,12 @@ non-repeating data, see :doc:`iq-transmit-streaming`.
    experimental and can produce high EIRP. Use this feature at your own risk.
 
 To configure a **signal**, choose a waveform, set its amplitude and select
-the antennas that will transmit it. You can steer the signal across those
-antennas to form a beam, or assign independent signals to individual antennas.
+the sensors that will transmit it. You can steer the signal across those
+sensors to form a beam, or assign independent signals to individual sensors.
 Each sensor continuously replays its IQ buffer at 80, 40, 32 or 16 MSa/s.
-If several signals share an antenna, it transmits their sum.
+If several signals share a sensor, it transmits their sum.
 
-Depending on the digital amplitude and RF gain settings, each antenna can
+Depending on the digital amplitude and RF gain settings, each sensor can
 transmit more than 20 dBm (100 mW). High transmit amplitudes and RF gains
 can produce very strong signals and unwanted emissions such as harmonics.
 At these settings, expect the array to draw more current than its power
@@ -42,26 +46,33 @@ The tone is available at the Reference port.
 
 .. code-block:: python
 
-   from espargos import Pool
-   from espargos.waveforms import CW
+   from espargos import IQReciprocity, Pool
+   from espargos.iq.tx.waveforms import CW
 
    with Pool("192.168.1.2") as pool:
        pool.configure(mode="iq_tx", frequency_hz=2380e6,
-                      bandwidth_mhz=40, rf_gain={"a": 0, "b": 0},
-                      output="reference")
-       tx = pool.tx
+                      sample_rate_hz=80e6, bandwidth_hz=40e6,
+                      rf_gain={"a": 0, "b": 0}, feed="reference")
+       tx = pool.iq_tx
        tone = tx.signals.add(waveform=CW(offset_hz=1.25e6), amplitude=0.05)
-       pool.calibrate(tx_method="reciprocity")
+       pool.calibrate(IQReciprocity())
 
        pool.start_transmission()
        input("Transmitting. Press Enter to mute... ")
        pool.stop_transmission()
 
 By default a signal uses the sensors currently in IQ TX mode. It keeps that
-antenna selection until you change it. Each antenna starts with unit weight
+sensor selection until you change it. Each sensor starts with unit weight
 and retains its calibration corrections.
 
-The default loop contains 1024 samples. Set :attr:`tx.samples <espargos.iq_transmitter.IQTransmitter.samples>`
+:meth:`start_transmission() <espargos.pool.SensorSelection.start_transmission>` and
+:meth:`stop_transmission() <espargos.pool.SensorSelection.stop_transmission>` act on the
+sensors of the pool or selection they are called on. Pass ``amplitude=`` to
+``start_transmission()`` to scale the prepared waveform (the default is 1.0).
+For selected sensors in WiFi mode, the same calls start and pause their
+packet schedule. See :doc:`wifi-transmission`.
+
+The default loop contains 1024 samples. Set :attr:`tx.samples <espargos.iq.tx.transmitter.IQTransmitter.samples>`
 to a power of two from 256 to 8192. The signals on an array share the loop
 length and playback rate. The default rate is 80 MSa/s. For example, call
 ``pool.configure(sample_rate_hz=16_000_000)`` with the sensors in IQ TX mode
@@ -75,7 +86,7 @@ capture interval. At 8192 samples it is 102.4, 204.8, 256 or 512 µs at
 80, 40, 32 or 16 MSa/s respectively. Changing the length can also invalidate
 calibration. Waveform frequencies and durations retain their physical units at every
 rate. Raw IQ sample arrays are played at the selected rate without resampling.
-Below 80 MSa/s, use ``pool.calibrate(tx_method="monitor")``. Reciprocal
+Below 80 MSa/s, use ``pool.calibrate(espargos.IQMonitor())``. Reciprocal
 calibration and reuse of calibration across replay restarts require 80 MSa/s:
 the slower replay start has a sample ambiguity that its timestamp does not
 resolve. The monitor measures the final running transmitters directly.
@@ -83,12 +94,11 @@ resolve. The monitor measures the final running transmitters directly.
 To send a live waveform or a sequence of symbols from your computer, see
 :doc:`iq-transmit-streaming`.
 
-An individual array can also use ``tx_method="monitor"`` for calibration.
+An individual array can also use ``pool.calibrate(espargos.IQMonitor())`` for calibration.
 See :doc:`calibration-methods` for the two methods and their requirements.
 
-To transmit through an antenna feed, configure ``output="antenna_r"`` or
-``"antenna_l"`` instead. ``"isolated"`` disconnects both antennas and Reference.
-``configure()`` also accepts ``"isolation"`` as an alias for ``"isolated"``.
+To transmit through an antenna feed, configure ``feed="antenna_r"`` or
+``"antenna_l"`` instead. ``"isolated"`` disconnects both antenna feeds and Reference.
 Stopping transmission replaces the samples with silence while replay keeps
 running, preserving calibration timing. Closing the pool also stops TX.
 
@@ -100,7 +110,7 @@ parameters instead of uploading a buffer of samples, which allows faster
 waveform switching.
 
 Waveforms contain only source parameters. Amplitude and steering belong to
-the signal, while frequency, RF gain, bandwidth and output feed belong to the
+the signal, while frequency, RF gain, bandwidth and feed belong to the
 radio configuration.
 
 .. list-table::
@@ -110,17 +120,17 @@ radio configuration.
    * - Waveform
      - Example
    * - Complex tone
-     - :class:`CW(offset_hz=1e6) <espargos.waveforms.CW>`
+     - :class:`CW(offset_hz=1e6) <espargos.iq.tx.waveforms.CW>`
    * - Two tones
-     - :class:`TwoTone(first_hz=-1e6, second_hz=1e6) <espargos.waveforms.TwoTone>`
+     - :class:`TwoTone(first_hz=-1e6, second_hz=1e6) <espargos.iq.tx.waveforms.TwoTone>`
    * - Linear chirp
-     - :class:`LFM(start_hz=-40e6, stop_hz=40e6, duration_s=0.4e-6, delay_s=0) <espargos.waveforms.LFM>`
+     - :class:`LFM(start_hz=-40e6, stop_hz=40e6, duration_s=0.4e-6, delay_s=0) <espargos.iq.tx.waveforms.LFM>`
    * - Repeating noise
-     - :class:`Noise(seed=123) <espargos.waveforms.Noise>`
+     - :class:`Noise(seed=123) <espargos.iq.tx.waveforms.Noise>`
    * - Repeating QPSK sequence
-     - :class:`QPSK(seed=123) <espargos.waveforms.QPSK>`
+     - :class:`QPSK(seed=123) <espargos.iq.tx.waveforms.QPSK>`
    * - Uploaded IQ samples
-     - :class:`IQSamples(complex_samples) <espargos.waveforms.IQSamples>` or :meth:`IQSamples.from_file("signal.npy") <espargos.waveforms.IQSamples.from_file>`
+     - :class:`IQSamples(complex_samples) <espargos.iq.tx.waveforms.IQSamples>` or :meth:`IQSamples.from_file("signal.npy") <espargos.iq.tx.waveforms.IQSamples.from_file>`
 
 Two tones have equal amplitude. Their offsets are independent and measured
 relative to the radio's center frequency, each within half the selected sample
@@ -129,7 +139,7 @@ the default 80 MSa/s rate.
 
 We can replace a signal's waveform directly::
 
-   from espargos.waveforms import LFM
+   from espargos.iq.tx.waveforms import LFM
 
    tone.waveform = LFM(duration_s=0.4e-6, delay_s=1e-6)
 
@@ -137,24 +147,24 @@ Chirp duration and delay must use whole samples (12.5 ns at 80 MSa/s,
 25 ns at 40 MSa/s, 31.25 ns at 32 MSa/s, 62.5 ns at 16 MSa/s) and fit
 inside the replay buffer. The remainder of the buffer is silent.
 
-:class:`IQSamples <espargos.waveforms.IQSamples>` copies a one-dimensional complex array and quantizes it once.
+:class:`IQSamples <espargos.iq.tx.waveforms.IQSamples>` copies a one-dimensional complex array and quantizes it once.
 Each I and Q value must lie within ±1. Files may contain a complex NumPy array
 or two columns of I/Q values in CSV or whitespace-separated text. The sample
-count must match :attr:`tx.samples <espargos.iq_transmitter.IQTransmitter.samples>`. Values retain their scale unless we explicitly
-request :meth:`IQSamples.from_file(path, normalize=True) <espargos.waveforms.IQSamples.from_file>`.
+count must match :attr:`tx.samples <espargos.iq.tx.transmitter.IQTransmitter.samples>`. Values retain their scale unless we explicitly
+request :meth:`IQSamples.from_file(path, normalize=True) <espargos.iq.tx.waveforms.IQSamples.from_file>`.
 
 These sources repeat. Noise and QPSK waveforms do not generate a continuing
-stream of new data.
+stream of fresh data.
 
 Synthesize samples in Python
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Each waveform also provides :meth:`synthesize() <espargos.waveforms.Waveform.synthesize>`. We can inspect its samples
+Each waveform also provides :meth:`synthesize() <espargos.iq.tx.waveforms.Waveform.synthesize>`. We can inspect its samples
 without connecting to an array, use them in a simulation, or save them to a
 file::
 
    import numpy as np
-   from espargos.waveforms import LFM
+   from espargos.iq.tx.waveforms import LFM
 
    chirp = LFM(start_hz=-20e6, stop_hz=20e6, duration_s=1e-6,
                delay_s=0.2e-6)
@@ -168,7 +178,7 @@ amplitude, steering and calibration. Pass ``sample_rate_hz=40e6`` to
 Synthesis follows the sensor's frequency
 rounding and sample quantization. Tone and chirp frequencies are rounded to
 multiples of ``sample_rate_hz / samples``. Noise and QPSK use the same seeded sequence as
-the sensor. :meth:`IQSamples.synthesize() <espargos.waveforms.Waveform.synthesize>` returns the quantized uploaded samples.
+the sensor. :meth:`IQSamples.synthesize() <espargos.iq.tx.waveforms.Waveform.synthesize>` returns the quantized uploaded samples.
 
 .. figure:: _static/iq-lfm.svg
    :alt: In-phase and quadrature samples of a delayed linear chirp
@@ -182,29 +192,83 @@ the sensor. :meth:`IQSamples.synthesize() <espargos.waveforms.Waveform.synthesiz
 Steer one or more beams
 -----------------------
 
-Use ``steering=`` to choose where a beam points when you configure its signal.
-For example, to transmit a tone toward a receiver at 20°, set the direction
-when you add the tone. You can later change that setting with ``beam.steering``.
-The sensors reuse the waveform when you change its direction or amplitude.
+A signal that all sensors transmit forms a beam. Its ``steering=`` setting
+is a beamformer. The beamformer takes a target and calculates one complex
+weight per sensor. For a distant receiver the target is a
+:class:`Beamspace <espargos.steering.Beamspace>` direction. For example, to
+transmit a tone toward a receiver at 20°, set the beamformer when you add
+the tone. You can later change that setting with ``beam.steering``.
+The sensors reuse the waveform when you change its steering or amplitude.
 
 .. code-block:: python
 
-   from espargos.steering import Beamspace
-   from espargos.waveforms import CW
+   from espargos.steering import Bartlett, Beamspace
+   from espargos.iq.tx.waveforms import CW
 
    beam = tx.signals.add(
        waveform=CW(offset_hz=1e6),
        amplitude=0.05,
-       steering=Beamspace(azimuth_deg=20, elevation_deg=0),
+       steering=Bartlett(Beamspace.from_angles(azimuth_deg=20, elevation_deg=0)),
    )
-   beam.steering = Beamspace(azimuth_deg=-15, elevation_deg=5)
+   beam.steering = Bartlett(Beamspace.from_angles(azimuth_deg=-15, elevation_deg=5))
 
 Azimuth and elevation are both 0° at boresight.
 
-The array calculates steering phases at the radio’s center frequency. Away from
+Two beamformers are available:
+
+* :class:`Bartlett <espargos.steering.Bartlett>` is the conventional
+  beamformer. Every sensor transmits at full amplitude, with phases that
+  add up in the chosen direction. ``taper="chebyshev"`` with
+  ``sidelobe_db=30`` or ``taper="hamming"`` lowers the sidelobes. The beam
+  then becomes wider and the array radiates less power.
+* :class:`MVDR <espargos.steering.MVDR>` keeps full gain toward the chosen
+  direction and radiates as little as possible in directions you name.
+  ``nulls=[...]`` lists those directions. ``nulls="other_beams"`` uses the
+  directions of the other beams on the same sensors, which keeps two
+  beams from leaking into each other. ``covariance=R`` takes a receive
+  covariance matrix of the same sensors and suppresses the directions that
+  were strong on reception. Without any of these, MVDR gives the same
+  weights as Bartlett.
+
+::
+
+   from espargos.steering import MVDR
+
+   target = Beamspace.from_angles(azimuth_deg=20)
+   beam.steering = Bartlett(target, taper="chebyshev", sidelobe_db=30)
+   beam.steering = MVDR(target, nulls=[Beamspace.from_angles(azimuth_deg=-35)])
+
+A receiver close to the array sees a curved wavefront, and a direction
+alone no longer describes it. This matters within roughly ``2 D² / λ`` of
+an aperture of width ``D``, which is about 0.6 m for one board and 4 m for
+an aperture kit. For such a receiver the target is a
+:class:`Point <espargos.steering.Point>`, and the beam focuses on that
+location. Both beamformers accept points as targets and as nulls::
+
+   from espargos.steering import Point
+
+   beam.steering = Bartlett(Point.in_aperture(0.2, 0.0, 0.8))
+   beam.steering = MVDR(Point.in_world(1.5, 2.0, 1.2), nulls=[Point.in_world(0.5, 2.5, 1.2)])
+
+``Point.in_aperture(x, y, z)`` is in metres from the centre of the
+aperture: x horizontal and y vertical with the same signs as beamspace u
+and v, z in front of the array. ``Point.in_world(x, y, z)`` uses the
+coordinates of the :ref:`aperture poses <array-layout-pose>` in the layout
+file, so the aperture needs a pose.
+
+Both scale their weights so that the strongest sensor transmits at the
+signal's ``amplitude``. A null costs some gain toward the target when it
+lies close to the main beam. ``loading`` sets that trade-off, and a larger
+value gives up less gain for a shallower null. One board can place at most
+seven nulls. Reflections in a room reach the receiver from other
+directions, so the power measured at a nulled position indoors usually
+drops by 10 to 15 dB, not to zero. The ``covariance`` form accounts for
+reflections because it uses the measured channel.
+
+The array calculates steering phases at the radio's center frequency. Away from
 boresight, a tone offset from that frequency points at a slightly different
 angle. This shift is called beam squint. In the web interface, enable **Beam
-squint compensation** to apply a delay to the waveform at each antenna.
+squint compensation** to apply a delay to the waveform at each sensor.
 
 If the direction changes as part of the transmission, use :doc:`iq-beam-steering`.
 For example, a sensor can sweep the same tone through a list of angles, or
@@ -218,65 +282,78 @@ can mix four cyclic beams and one optional live stream.
 The sum of the amplitude-weight magnitudes must not exceed one. The library
 raises an error if either limit is exceeded.
 
-Beamspace steering across boards requires their antenna positions, one calibrated
+Beamformers across boards require the sensor positions, one calibrated
 :doc:`clock group <clock-groups>` and reference distribution. For a combined aperture, load its layout::
 
    with Pool.from_config("config/aperture-kit-8x4.yml") as pool:
        pool.configure(mode="iq_tx", frequency_hz=2380e6)
-       tx = pool.tx
+       tx = pool.iq_tx
        # Add signals, calibrate and start as above.
 
-Independent antenna signals and custom weights
------------------------------------------------
+A layout with several apertures gives each aperture its own beams. A
+direction, an aperture point and a taper are relative to one aperture, so
+the sensors of such a signal must all lie in that aperture, for example
+``sensors=pool.apertures["left"]``. A signal that spans several apertures
+can focus on a ``Point.in_world()`` target, because the poses place all
+its sensors in one coordinate system.
+
+Independent sensor signals and custom weights
+---------------------------------------------
 
 The four-contribution limit applies per sensor, not per pool. We can therefore
 assign a different waveform to every sensor in an aperture kit:
 
 .. code-block:: python
 
-   from espargos.waveforms import CW
+   from espargos.iq.tx.waveforms import CW
 
    with tx.update():
        tx.signals.clear()
-       for index, antenna in enumerate(pool.antennas):
+       for index, sensor in enumerate(pool.sensors):
            tx.signals.add(
                waveform=CW(offset_hz=(index + 1) * 625e3),
                amplitude=0.01,
-               antennas=[antenna],
+               sensors=[sensor],
            )
 
-``antennas`` accepts :class:`Antenna <espargos.calibration.Antenna>` objects or a selection such as
-:meth:`pool.select(boards=["ba1"], antennas=[0, 1]) <espargos.pool.Pool.select>`. Every selected sensor must be
+``sensors`` accepts :class:`Sensor <espargos.calibration.Sensor>` objects or a selection such as
+:meth:`pool.select(boards=["ba1"], sensors=[0, 1]) <espargos.pool.Pool.select>`. Every selected sensor must be
 in IQ TX mode. We can change a signal's selection with
-:meth:`signal.update(antennas=selection) <espargos.tx_signal.TXSignal.update>`.
+:meth:`signal.update(sensors=selection) <espargos.iq.tx.signals.TXSignal.update>`.
 
-For custom spatial weights, we use :class:`Weights <espargos.steering.Weights>` instead of :class:`Beamspace <espargos.steering.Beamspace>`::
+For custom spatial weights, we use :class:`Weights <espargos.steering.Weights>` instead of a beamformer::
 
    from espargos.steering import Weights
 
    signal.steering = Weights(
-       {antenna_a: 1.0, antenna_b: 0.5j},
+       {sensor_a: 1.0, sensor_b: 0.5j},
    )
 
-To shift a looped waveform in time on individual antennas, set
-``signal.delay_samples = {antenna_b: 1.5}``. Here antenna B plays the
+To shift a looped waveform in time on individual sensors, set
+``signal.delay_samples = {sensor_b: 1.5}``. Here sensor B plays the
 waveform 1.5 samples later, wrapping at the end of the loop. The delay is
 relative to the calibrated timing and uses the selected playback rate.
-Other antennas use zero delay. Scheduled steering preserves these delays.
+Other sensors use zero delay. Scheduled steering preserves these delays.
 
-Unspecified antennas use unit weight. Each sensor applies its weight after calibration. Starting a geometric beam requires valid TX
-corrections with a common reference for its antennas. Independently calibrated
-groups must be calibrated together before using them in the same beam.
+Unspecified sensors use unit weight. Each sensor applies its weight after calibration. Starting a beam with a beamformer requires valid TX
+corrections with a common reference for its sensors. Independently calibrated
+groups need one calibration that covers all their sensors before they can form a beam.
 Waveforms can still be prepared before calibration. Explicit
 :class:`Weights <espargos.steering.Weights>` leave phase alignment to the caller.
 
-:class:`Beamspace <espargos.steering.Beamspace>` uses the antenna positions
-from :meth:`Pool.from_config() <espargos.pool.Pool.from_config>`. For a custom
-geometry, calculate one complex weight per antenna and pass the mapping to
+The beamformers use the sensor positions from
+:meth:`Pool.from_config() <espargos.pool.Pool.from_config>`. To inspect
+their result, call ``beamformer.weights(positions, frequency_hz)`` with the
+horizontal and vertical sensor positions in metres, shape ``(sensors, 2)``.
+World targets need a :class:`SensorArray <espargos.steering.SensorArray>`
+with the world positions in place of that array.
+:func:`array_pattern() <espargos.algorithms.beamforming.array_pattern>`
+then predicts the relative power that these weights radiate in any
+direction. For a custom geometry, calculate one complex weight per sensor and pass the mapping to
 :class:`Weights <espargos.steering.Weights>`.
 
 Updating and removing signals
-------------------------------
+-----------------------------
 
 Signal edits normally apply immediately. A handle remains valid until we
 remove it::
@@ -291,19 +368,24 @@ remains on a sensor, it replays silence.
 We can batch several edits into one update::
 
    with tx.update():
-       first.steering = Beamspace(azimuth_deg=15)
+       first.steering = Bartlett(Beamspace.from_angles(azimuth_deg=15))
        second.amplitude = 0.03
 
 The library validates the whole configuration before sending waveform commands.
 Immediate updates reach sensors as the commands arrive. To apply them at a
-shared replay boundary, use :meth:`tx.update(start_sample=boundary) <espargos.iq_transmitter.IQTransmitter.update>`. The boundary
+shared replay boundary, use :meth:`tx.update(start_sample=boundary) <espargos.iq.tx.transmitter.IQTransmitter.update>`. The boundary
 is a sample number on the synchronized replay timeline and must be a multiple
-of :attr:`tx.samples <espargos.iq_transmitter.IQTransmitter.samples>`. Allow enough time to transfer and prepare every contribution.
+of :attr:`tx.samples <espargos.iq.tx.transmitter.IQTransmitter.samples>`. Allow enough time to transfer and prepare every contribution.
 Scheduled updates require running, synchronized TX and an unchanged replay
 length. The firmware switches buffers in software, so the actual switch can
-lag the requested boundary slightly. :meth:`tx.read() <espargos.iq_transmitter.IQTransmitter.read>` reports each sensor's
+lag the requested boundary slightly. :meth:`tx.read() <espargos.iq.tx.transmitter.IQTransmitter.read>` reports each sensor's
 ``applied_sample``. Scheduling does not provide a rollback of commands already
 sent if a later device fails.
+
+``tx.authorized()`` asks each board whether transmission is authorized and
+returns one boolean per board. After a connection
+failure, ``tx.reconnect()`` recovers the streams and the device state. It
+leaves the transmitters muted, so call ``start_transmission()`` again.
 
 Calls are blocking. Use one control thread for configuration, signal edits and
 calibration. In a GUI, that should be a worker thread. Capture callbacks should
@@ -312,19 +394,12 @@ queue data for processing rather than reconfigure hardware.
 Reference monitor
 -----------------
 
-The reference monitor captures short bursts from the master board's controller
-(or the standalone board's controller), independently of sensor transmission.
-We configure it through the pool::
+The controller radio of the clock master can capture short bursts from the
+reference path, independently of sensor transmission. See
+:ref:`controller-monitor`. In a multi-clock pool, select the boards of one
+clock group first, as in ``pool.select(boards=group.hosts).reference``.
 
-   monitor = pool.configure_monitor({"enabled": True})
-   bursts = monitor.collect(count=3)
-   pool.configure_monitor({"enabled": False})
-
-:meth:`collect() <espargos.reference_monitor.ReferenceMonitor.collect>` returns fresh complex sample arrays. Closing the pool stops its
-monitor and releases the subscription. In a multi-clock pool, pass
-``clock_group=group`` when enabling or disabling a monitor to select its master.
-
-IQ Transmit Beamforming Demo
+IQ transmit beamforming demo
 ----------------------------
 
 From the pyespargos checkout, with the demo dependencies installed::
@@ -337,10 +412,14 @@ For the aperture kit::
 
 The demo selects IQ TX on all sensors, calibrates at startup, then starts
 transmitting on the right antenna feed. Each beam tab controls one signal.
-We can choose its waveform and drag its handle in the beamspace plot. The demo
+We can choose its waveform and drag its handle in the beamspace plot. Below
+the plot, each beam selects its beamformer, a taper for Bartlett, and for
+MVDR whether to place nulls on the other beams. **Focus on a point** turns
+the direction into a point at the entered distance. The plot shows the
+predicted pattern of the selected beam behind the handles. The demo
 shares the amplitude budget between beams by dividing the selected amplitude
 by the beam count. The reference monitor has a separate start/stop control.
 Closing the demo mutes the transmitters.
 
 See :doc:`iq-radar` for simultaneous IQ reception, orthogonal pilots and
-TX–RX timing calibration.
+the TX–RX link measurement.

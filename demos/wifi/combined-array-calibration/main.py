@@ -1,14 +1,16 @@
 #!/usr/bin/env python
 
 import argparse
-from html import parser
+import math
 import pathlib
 import sys
 
 sys.path.append(str(pathlib.Path(__file__).absolute().parents[3]))
 
 import numpy as np
+import yaml
 import espargos
+from espargos.calibration import fit_phase_delay
 
 import PyQt6.QtCharts
 import PyQt6.QtCore
@@ -16,6 +18,32 @@ import PyQt6.QtCore
 from demos.wifi.common.application import ESPARGOSWiFiApplication, SingleCSIFormatMixin
 from demos.common.application import CombinedArrayMixin
 from demos.common.config_manager import ConfigManager
+
+
+def installation_residual(csi, frequency_hz, subcarriers, names, hosts, revisions, previous=None):
+    """Per-sensor phase and delay that make the averaged over-the-air response flat.
+
+    ``csi`` is the calibrated response of a far source in front of the array,
+    shaped (boards, rows, columns, subcarriers). The result has the layout
+    file's ``installation_residual`` form. It is relative: the mean delay is
+    zero and the first sensor's phase is unchanged. ``previous`` is the
+    residual that was already applied while measuring (``pool.installation_residual``).
+    """
+    offsets = np.asarray(subcarriers) * 312.5e3
+    fits = np.asarray([[[fit_phase_delay(sensor, offsets) for sensor in row] for row in board] for board in csi])
+    phases, delays = fits[..., 0] - fits[0, 0, 0, 0], fits[..., 1] - np.mean(fits[..., 1])
+    result = {}
+    for b, (name, host, revision) in enumerate(zip(names, hosts, revisions)):
+        old_frequency, old_phases, old_delays = (previous or {}).get(host, (frequency_hz, (0.0,) * 8, (0.0,) * 8))
+        entry = {"frequency_hz": float(frequency_hz), "phase_rad": [], "delay_s": []}
+        for index in range(8):
+            row, column = revision.sensor_index_to_row_col(index)
+            # The correction removes what was observed. An earlier residual is referred to this frequency and kept.
+            phase = old_phases[index] - 2 * math.pi * (frequency_hz - old_frequency) * old_delays[index] - phases[b, row, column]
+            entry["phase_rad"].append(round(float(np.angle(np.exp(1j * phase))), 5))
+            entry["delay_s"].append(float(f"{old_delays[index] - delays[b, row, column]:.4e}"))
+        result[name] = entry
+    return result
 
 
 class EspargosDemoCombinedArrayCalibration(CombinedArrayMixin, SingleCSIFormatMixin, ESPARGOSWiFiApplication):
@@ -36,7 +64,7 @@ class EspargosDemoCombinedArrayCalibration(CombinedArrayMixin, SingleCSIFormatMi
             "--outfile",
             type=str,
             default="",
-            help="Path to .npy file to save calibration result upon exit",
+            help="Write the installation residual (per-sensor phase and delay) to this YAML file upon exit. Copy it into the array layout file.",
         )
 
         super().__init__(
@@ -53,6 +81,7 @@ class EspargosDemoCombinedArrayCalibration(CombinedArrayMixin, SingleCSIFormatMi
 
         # Calibration setup
         self.calibration_values = None
+        self._frequency_hz = None
         self._subcarrier_range = [
             -32,
             32,
@@ -73,7 +102,7 @@ class EspargosDemoCombinedArrayCalibration(CombinedArrayMixin, SingleCSIFormatMi
 
     def onInitComplete(self):
         # Set up CSI callback
-        self.receiver.add_callback(self.onCSI)
+        self.receiver.measurements.subscribe(self.onCSI)
 
         # Set up poll timer
         self.poll_timer = PyQt6.QtCore.QTimer(self)
@@ -110,7 +139,7 @@ class EspargosDemoCombinedArrayCalibration(CombinedArrayMixin, SingleCSIFormatMi
 
         # Calculate subcarrier range based on preamble format
         preamble_format = self._configured_preamble_format()
-        self._subcarrier_range = list(espargos.csi_packet.get_csi_format_subcarrier_indices(preamble_format))
+        self._subcarrier_range = [int(i) for i in espargos.wifi.native.packet.get_csi_format_subcarrier_indices(preamble_format)]
         self.subcarrierRangeChanged.emit()
 
     def poll_csi(self):
@@ -120,45 +149,19 @@ class EspargosDemoCombinedArrayCalibration(CombinedArrayMixin, SingleCSIFormatMi
     def onCSI(self, clustered_csi):
         preamble_format = self._configured_preamble_format()
 
-        if self.receiver.calibration is None:
+        try:
+            csi = self.receiver.apply_calibration(clustered_csi, preamble_format)
+        except (ValueError, espargos.CalibrationError):
             return
-
-        # Deserialize CSI based on preamble format
-        if preamble_format == "lltf":
-            if not clustered_csi.has_lltf:
-                self.logger.warning("Received CSI without LLTF data; skipping calibration update.")
-                return
-            csi = clustered_csi.deserialize_csi_lltf()
-            csi = self.receiver.calibration.apply_lltf(csi)
-            espargos.csi_processing.remove_mean_sto(csi)
-            espargos.csi_processing.interpolate_lltf_gap(csi)
-        elif preamble_format == "ht20":
-            if not clustered_csi.has_ht20ltf:
-                self.logger.warning("Received CSI without HT20-LTF data; skipping calibration update.")
-                return
-            csi = clustered_csi.deserialize_csi_ht20ltf()
-            csi = self.receiver.calibration.apply_ht20(csi)
-            espargos.csi_processing.remove_mean_sto(csi)
-            espargos.csi_processing.interpolate_ht20ltf_gap(csi)
-        elif preamble_format == "ht40":
-            if not clustered_csi.has_ht40ltf:
-                self.logger.warning("Received CSI without HT40-LTF data; skipping calibration update.")
-                return
-            csi = clustered_csi.deserialize_csi_ht40ltf()
-            csi = self.receiver.calibration.apply_ht40(csi)
-            espargos.csi_processing.remove_mean_sto(csi)
-            espargos.csi_processing.interpolate_ht40ltf_gap(csi)
-        elif preamble_format == "he20":
-            if not clustered_csi.has_he20ltf:
-                self.logger.warning("Received CSI without HE20-LTF data; skipping calibration update.")
-                return
-            csi = clustered_csi.deserialize_csi_he20ltf()
-            csi = self.receiver.calibration.apply_he20(csi)
-            espargos.csi_processing.remove_mean_sto(csi)
-            espargos.csi_processing.interpolate_he20ltf_gaps(csi)
-
-        else:
-            raise ValueError(f"Unsupported preamble format: {preamble_format}")
+        self._frequency_hz = next(iter(clustered_csi.states.values())).frequency_hz
+        espargos.wifi.processing.remove_mean_sto(csi)
+        interpolate = {
+            "lltf": espargos.wifi.processing.interpolate_lltf_gap,
+            "ht20": espargos.wifi.processing.interpolate_ht20ltf_gap,
+            "ht40": espargos.wifi.processing.interpolate_ht40ltf_gap,
+            "he20": espargos.wifi.processing.interpolate_he20ltf_gaps,
+        }
+        interpolate[preamble_format](csi)
 
         # Update calibration values with exponential decay filter
         update_rate = self.appconfig.get("update_rate")
@@ -171,7 +174,7 @@ class EspargosDemoCombinedArrayCalibration(CombinedArrayMixin, SingleCSIFormatMi
 
             csi_to_interpolate = np.asarray([csi, self.calibration_values])
             weights = np.asarray([update_rate, 1.0 - update_rate])
-            self.calibration_values = espargos.csi_processing.csi_interp_iterative(csi_to_interpolate, weights)
+            self.calibration_values = espargos.wifi.processing.coherent_average_csi(csi_to_interpolate, weights)
 
     @PyQt6.QtCore.pyqtSlot(list)
     def updateCalibrationResult(self, phaseSeries):
@@ -191,9 +194,14 @@ class EspargosDemoCombinedArrayCalibration(CombinedArrayMixin, SingleCSIFormatMi
                 phase_series.replace([PyQt6.QtCore.QPointF(s, p) for s, p in zip(self._subcarrier_range, ant_phase)])
 
     def onAboutToQuit(self):
+        # The timer only exists once initialization has finished.
+        if hasattr(self, "poll_timer"):
+            self.poll_timer.stop()
         outfile = self.args.outfile
-        if len(outfile) > 0:
-            np.save(outfile, self.calibration_values)
+        if len(outfile) > 0 and self.calibration_values is not None:
+            residual = installation_residual(self.calibration_values, self._frequency_hz, self._subcarrier_range, self.pool.names, self.pool.hosts, [b.revision for b in self.pool.boards], self.pool.installation_residual)
+            pathlib.Path(outfile).write_text("# Copy into the array layout file.\n" + yaml.safe_dump({"installation_residual": residual}, default_flow_style=None, sort_keys=False))
+            self.logger.info(f"Wrote the installation residual to {outfile}")
         super().onAboutToQuit()
 
     @PyQt6.QtCore.pyqtProperty(int, constant=False, notify=sensorCountChanged)

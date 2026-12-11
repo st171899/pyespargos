@@ -9,7 +9,7 @@ from demos.common.camera.overlay import CameraOverlayModel
 
 
 class CSIOverlay(CameraOverlayModel):
-    polarization_methods = ("FFT", "Bartlett")
+    polarization_methods = ("Bartlett", "MUSIC", "MVDR", "Root-MUSIC")
     receiverPowerChanged = PyQt6.QtCore.pyqtSignal(float)
     receiverPowerUnitChanged = PyQt6.QtCore.pyqtSignal()
     activeAntennasChanged = PyQt6.QtCore.pyqtSignal(float)
@@ -53,8 +53,8 @@ class CSIOverlay(CameraOverlayModel):
             if self.appconfig.get("visualization", "manual_exposure"):
                 value_range = {
                     "MUSIC": 1e1,
-                    "MVDR": 1e4,
-                    "FFT": 1e6,
+                    "Root-MUSIC": 1e1,
+                    "MVDR": 1e1,
                     "Bartlett": 1e6,
                 }[self.appconfig.get("beamformer", "type")]
                 exposure = self.appconfig.get("visualization", "exposure")
@@ -69,12 +69,13 @@ class CSIOverlay(CameraOverlayModel):
                     frequency_space[..., 1:] * np.conj(frequency_space[..., :-1]),
                     axis=(0, -1),
                 )
-                delay_by_beam = np.angle(weighted_delay_phase)
-                mean_delay = np.angle(np.sum(weighted_delay_phase))
+                # A delay of one tap rotates adjacent tones by -2π / tone_count.
+                relative_phase = np.angle(weighted_delay_phase * np.sum(weighted_delay_phase).conj())
+                relative_delay = -relative_phase * frequency_space.shape[-1] / (2 * np.pi)
                 hsv = np.zeros((frequency_space.shape[1], frequency_space.shape[2], 3))
                 hsv[:, :, 0] = (
                     np.clip(
-                        (delay_by_beam - mean_delay) / self.appconfig.get("beamformer", "max_delay"),
+                        relative_delay / self.appconfig.get("beamformer", "max_delay"),
                         0,
                         1,
                     )

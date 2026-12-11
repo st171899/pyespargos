@@ -9,9 +9,21 @@ from PyQt6.QtCore import QObject, QTimer, QUrl, pyqtProperty, pyqtSignal, pyqtSl
 from .iq_calibration import ensure_replay_sample_rate
 from .iq_tx_waveform import waveform, load_iq, default_beam_settings, synthesized_waveform
 from .iq_application import ESPARGOSIQApplication
-from espargos.steering import Beamspace
-from espargos.waveforms import IQSamples
+from espargos import IQMonitor, IQReciprocity
+from espargos.constants import SPEED_OF_LIGHT
+from espargos.steering import Bartlett, Beamspace
+from espargos.iq.tx.waveforms import IQSamples
 from pathlib import Path
+
+
+def beam_direction(beam):
+    return Bartlett(Beamspace.from_coordinates(beam["u"], beam["v"]))
+
+
+def beam_delays(session, sensors, steering):
+    direction = steering.target
+    boards = {board.host: index for index, board in enumerate(session.boards)}
+    return {sensor: float(session.positions[boards[sensor.host], sensor.index] @ [direction.u, direction.v]) * 80e6 / SPEED_OF_LIGHT for sensor in sensors}
 
 
 class IQTxController(QObject):
@@ -98,7 +110,7 @@ class IQTxController(QObject):
             if self.session is None:
                 if self.session_factory is None:
                     self.pool.open()
-                    self.session = self.pool.tx
+                    self.session = self.pool.iq_tx
                 else:
                     self.session = self.session_factory(self.pool)
             elif not self.data["connected"]:
@@ -328,10 +340,10 @@ class IQTxController(QObject):
                 source = cached[1]
             else:
                 source = synthesized_waveform(beam)
-            u, v = beam["u"], beam["v"]
-            az = np.degrees(np.arctan2(u, np.sqrt(max(0, 1 - u * u - v * v))))
-            el = np.degrees(np.arcsin(np.clip(v, -1, 1)))
-            sources.append(dict(waveform=source, amplitude=beam["amplitude"] / len(beams), steering=Beamspace(azimuth_deg=az, elevation_deg=el, squint=beam["squint"])))
+            steering = beam_direction(beam)
+            sensors = [sensor for sensor in self.pool.sensors if self.session.states[self.pool.hosts.index(sensor.host)]["modes"][sensor.index] == "iq_tx"]
+            delays = beam_delays(self.session, sensors, steering) if beam["squint"] else None
+            sources.append(dict(waveform=source, amplitude=beam["amplitude"] / len(beams), steering=steering, delay_samples=delays))
         with self.session.update(samples=samples):
             while len(self.session.signals) > len(sources):
                 self.session.signals[-1].remove()
@@ -391,7 +403,7 @@ class IQTxController(QObject):
                             i, q = words & 1023, (words >> 10) & 1023
                             previews[index] = (key, (np.where(i >= 512, i - 1024, i) + 1j * np.where(q >= 512, q - 1024, q)) / 511)
                 self.steering_cleared = True
-                result = self.pool.calibrate(tx_method=method, path=path) if "calibrate" in kinds else None
+                result = self.pool.calibrate(IQMonitor() if method == "monitor" else IQReciprocity(path=path)) if "calibrate" in kinds else None
                 if "start" in kinds and not self.closing:
                     if not any("iq_tx" in m for m in modes):
                         raise ValueError("Select at least one IQ TX sensor.")
@@ -461,7 +473,7 @@ class IQTxController(QObject):
             self.monitor = monitor
             self.data["monitor"] = monitor is not None
 
-        self._run(lambda: self.pool.configure_monitor(config), finished)
+        self._run(lambda: self.pool.reference.configure_monitor(config), finished)
 
     def _monitor_frame(self):
         if self.monitor and self.monitor.latest is not None:

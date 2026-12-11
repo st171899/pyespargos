@@ -18,6 +18,12 @@ def default_beam_settings():
         file="",
         u=0.0,
         v=0.0,
+        beamformer="bartlett",
+        taper="none",
+        sidelobe_db=30.0,
+        null_others=True,
+        focus=False,
+        distance_m=1.0,
     )
 
 
@@ -37,7 +43,7 @@ def load_iq(path, samples):
 
 
 def synthesized_waveform(beam):
-    from espargos.waveforms import CW, TwoTone, LFM, Noise, QPSK
+    from espargos.iq.tx.waveforms import CW, TwoTone, LFM, Noise, QPSK
 
     kind = beam["type"]
     if kind == "cw":

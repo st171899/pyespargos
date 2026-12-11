@@ -2,6 +2,7 @@
 
 import multiprocessing
 import queue
+import signal
 import socket
 import time
 from types import MethodType
@@ -10,8 +11,9 @@ from types import MethodType
 def _capture(sock, output, stop, counters):
     # Batching avoids one multiprocessing message per tiny controller datagram.
     # Queue and batch sizes bound storage; overload is explicit, never silent.
-    from espargos.sensor import SENSOR_PACKET_TYPE_HEADER, SensorPacket, SensorMessageReassembler
+    from espargos.hardware.sensor import SENSOR_PACKET_TYPE_HEADER, SensorPacket, SensorMessageReassembler
 
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     reassembler = SensorMessageReassembler()
     magic = SENSOR_PACKET_TYPE_HEADER.to_bytes(4, "little")
     sock.settimeout(0.005)
@@ -86,7 +88,7 @@ def _buffered_udp_loop(board):
 
 
 def _dispatch_message(board, message):
-    from espargos.sensor import SensorMessage, get_sensor_message_type_header
+    from espargos.hardware.sensor import SensorMessage, get_sensor_message_type_header
 
     if not isinstance(message, SensorMessage):
         return board._radar_original_stream_handler(message)

@@ -1,25 +1,43 @@
-# Shader Compilation
+# WiFi CSI camera
 
-The camera demo uses fragment and vertex shaders, which must be available in compiled form (`.qsb` files). Pre-compiled shaders are shipped in this repository, so normally no additional steps are required.
-
-If the demo does not work (e.g., shader-related errors on startup), try re-compiling the shaders yourself using the `compile_shader.sh` (Linux / macOS) or `compile_shader.bat` (Windows) scripts. This requires the Qt Shader Baker (`qsb`) to be installed, and you may need to adapt the path to `qsb` in the script.
-
-Camera capture, settings, projection, marker support, image textures and shaders
-are shared with the IQ and BLE cameras in `demos/common/camera`. The compilation scripts
-here forward to that directory. WiFi decoding, CSI processing, MAC selection
-and polarization estimation remain specific to this demo.
-
-The shared camera displays the natural forward-facing image by default. Use the camera/overlay flip controls if a mirrored view is wanted. Field of
-view and azimuth/elevation alignment controls are shared by all three demos.
-
-Camera options use the standard configuration overrides:
+The camera estimates arrival directions from WiFi CSI and overlays them on a
+video image. From the SDK checkout, run:
 
 ```sh
--o app.camera.enable=false
--o app.receiver.csi_completion_timeout=0.2
--o 'app.receiver.additional_calibration="calibration.npy"'
+python demos/wifi/camera/main.py -s 192.168.1.2
 ```
 
-`--no-camera` is also available as a shortcut for `-o app.camera.enable=false`.
+Add `--no-camera` for the radio display alone. To work with CSI estimated
+from packet waveforms, including 802.11b packets, use the
+[WiFi IQ camera](../../wifi_iq/camera).
 
-For packet IQ, run the [WiFi IQ camera](../../wifi_iq/camera).
+Choose the beamformer in the **App** drawer. Bartlett shows received power
+across directions and can color the map by relative delay. MVDR and MUSIC
+scan the packet backlog using each antenna's reported feed. Root-MUSIC
+displays fitted bearings on a filled rectangular array. **Multipath** lets
+MUSIC and Root-MUSIC estimate the number of arrivals. The
+[direction-finding guide](../../../docs/beamforming.rst) explains how to
+interpret these estimates and use the same SDK methods in Python.
+
+Turn on **Polarization** to draw ellipses when the observed feeds distinguish
+the two polarization components. Choose random antenna feeds to collect a
+range of feed combinations. Camera field of view, alignment and flip settings
+are shared with the other radio cameras.
+
+To change the minimum packet coverage, pass a configuration override at
+startup:
+
+```sh
+-o app.receiver.min_antennas=2
+```
+
+A per-sensor phase and delay that the cabled reference cannot see belongs in
+the array layout file as `installation_residual`. Measure it with the
+combined array calibration demo.
+
+## Shaders
+
+The precompiled camera shaders ship with the checkout. After editing a shader,
+use `compile_shader.sh` (Linux or macOS) or `compile_shader.bat` (Windows) with
+Qt Shader Baker (`qsb`). These scripts build the shared shaders in
+`demos/common/camera`.

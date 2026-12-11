@@ -47,7 +47,7 @@ import PyQt6.QtCharts
 
 import espargos
 
-from espargos import CHUNK_SAMPLES, DECIM_TO_FS, IQAccumCluster, IQStreamBlock, SENSOR_COUNT
+from espargos import CHUNK_SAMPLES, DECIM_TO_FS, IQAccumCluster, IQStreamCluster, SENSOR_COUNT
 from demos.iq.common.application import IQCaptureApplication
 from demos.iq.common.iq_waterfall import WaterfallImageProvider, power_db_row
 
@@ -90,9 +90,10 @@ class EspargosSignalAnalyzer(IQCaptureApplication):
         # clusters delivered by the pool's processing worker, drained by the
         # render thread (bounded so a stalled render cannot grow it unboundedly)
         self._pending_lock = threading.Lock()
-        self._pending_clusters = []
+        self._pending_clusters = {}
         self._display_config = {}
         self._display_schedule = None
+        self._display_capture = None
         self._display_epoch = None
         self._stream_epochs = deque(maxlen=8)
         self._display_epoch_time = -1.0
@@ -216,6 +217,7 @@ class EspargosSignalAnalyzer(IQCaptureApplication):
             return
         self.active_board = index
         self._stream_epochs.clear()
+        self._display_capture = None
         self._display_epoch = None
         self.block_acc = {}
         self.last_display_block = -1
@@ -331,10 +333,9 @@ class EspargosSignalAnalyzer(IQCaptureApplication):
             return
         self._spectrum_config_read_at = now
         try:
-            cfg = self.receiver.get_config()
-            sample_rate_hz = DECIM_TO_FS.get(int(cfg.get("adc_decimation", 1)), DECIM_TO_FS[1])
-            receivers = cfg.get("receivers", [])
-            center_hz = float(receivers[0].get("rf_freq_hz", 2437e6)) if receivers else 2437e6
+            cfg = self.pool.select(boards=self.pool.hosts[:1], sensors=[0]).configuration()
+            sample_rate_hz = float(cfg.get("sample_rate_hz", DECIM_TO_FS[1]))
+            center_hz = float(cfg.get("frequency_hz", 2437e6))
             with self._sample_window_lock:
                 self._spectrum_sample_rate_hz = sample_rate_hz
                 self._spectrum_center_hz = center_hz
@@ -342,40 +343,36 @@ class EspargosSignalAnalyzer(IQCaptureApplication):
             print(f"spectrum config refresh error: {e}", file=sys.stderr)
 
     def _on_iq_cluster(self, cluster):
-        """Keep the live cluster until the short display deadline.
-
-        The pool continues filling it as other sensors arrive. Registering
-        on first arrival avoids waiting for the library's much longer timeout
-        before seeing a partial cluster.
-        """
+        """Keep the newest snapshot for each pending display row."""
+        now = time.monotonic()
         with self._pending_lock:
-            self._pending_clusters.append((time.monotonic(), cluster))
+            received = self._pending_clusters.get(cluster.id, (now,))[0]
+            self._pending_clusters[cluster.id] = received, cluster
             if len(self._pending_clusters) > 2048:
-                del self._pending_clusters[:1024]
+                del self._pending_clusters[next(iter(self._pending_clusters))]
 
     def _drain_sets(self):
         """Drain raw or accumulated clusters into 256-sample display sets.
 
-        An accumulated vector is split back into its ordered vector sections,
-        using ``source_chunk_start + lane`` as the display-grid index. This is
-        the same mapping as the controller web waterfall and lets the existing
-        fft_size/256 block assembler consume either wire format unchanged.
+        Each 256-sample section of an accumulated vector occupies one display
+        slot, indexed by its source chunk start plus the section offset.
         """
         with self._pending_lock:
             cutoff = time.monotonic() - DISPLAY_SETTLE_SECONDS
-            count = 0
-            while count < len(self._pending_clusters) and self._pending_clusters[count][0] <= cutoff:
-                count += 1
-            clusters = self._pending_clusters[:count]
-            del self._pending_clusters[:count]
+            ready = []
+            for key, (received, _) in self._pending_clusters.items():
+                if received > cutoff:
+                    break
+                ready.append(key)
+            clusters = [self._pending_clusters.pop(key) for key in ready]
         board = self.active_board
         if not clusters or board >= len(self.receiver.boards):
             return []
         revision = self.receiver.boards[board].revision
-        positions = [revision.antenna_id_to_row_col(antenna_id) for antenna_id in range(SENSOR_COUNT)]
+        positions = [revision.sensor_index_to_row_col(sensor_index) for sensor_index in range(SENSOR_COUNT)]
         sets = []
         for arrived, cluster in clusters:
-            if isinstance(cluster, IQStreamBlock):
+            if isinstance(cluster, IQStreamCluster):
                 present = cluster.completion[board]
                 if not np.any(present) or (self.display_mode == "phase" and not cluster.synchronized):
                     continue
@@ -387,20 +384,27 @@ class EspargosSignalAnalyzer(IQCaptureApplication):
                         continue
                     self._stream_epochs.append(epoch)
             elif isinstance(cluster, IQAccumCluster):
-                epoch = ("accum", tuple(cluster.config_generation[board].flat))
+                # Sensors that did not report hold no generation. They must not look like a new configuration.
+                generations = cluster.config_generation[board]
+                epoch = ("accum", tuple(sorted(set(generations[generations != 0].tolist()))))
             else:
                 present = cluster.completion
                 epoch = ("raw", int(cluster.sync_info[present][0]) & 0xFFFF, int(cluster.sample_rate_hz[present][0]), bool(cluster.flags[present][0] & 256))
+            reference = None
+            if self.display_mode == "phase" and self.iqcontrol is not None and self.iqcontrol.apply_calibration:
+                reference = self.receiver.reference_id(cluster)
+                epoch += (reference, self.fft_size)
             if epoch != self._display_epoch:
                 if arrived < self._display_epoch_time:
                     continue
                 self._display_epoch = epoch
+                self._display_capture = (cluster, board, positions) if reference is not None else None
                 self.block_acc = {}
                 self.block_time = {}
                 self.last_display_block = -1
                 sets.clear()
             self._display_epoch_time = arrived
-            if isinstance(cluster, IQStreamBlock):
+            if isinstance(cluster, IQStreamCluster):
                 self.display_chunk_samples = cluster.iq.shape[-1]
                 with self._sample_window_lock:
                     self._spectrum_center_hz = cluster.center_freq_hz
@@ -540,11 +544,14 @@ class EspargosSignalAnalyzer(IQCaptureApplication):
             spectra = np.fft.fftshift(np.fft.fft(np.asarray(windows) * self._win, axis=-1), axes=-1)
             masks = np.asarray(masks)
             if mode == "phase":
-                if self.iqcontrol is not None:
-                    for a in range(SENSOR_COUNT):
-                        corr = self.iqcontrol.display_correction(self.active_board, a, self.fft_size)
-                        if corr is not None:
-                            spectra[:, a] *= corr
+                if self._display_capture is not None:
+                    # One reference covers every window of this display epoch, so its first capture stands for all of them.
+                    capture, board, positions = self._display_capture
+                    grid = np.zeros((*capture.completion.shape, len(spectra), spectra.shape[-1]), spectra.dtype)
+                    for a, pos in enumerate(positions):
+                        grid[(board, *pos)] = spectra[:, a]
+                    grid = self.receiver.apply_calibration(capture, spectrum=grid)
+                    spectra = np.stack([grid[(board, *pos)] for pos in positions], axis=1)
                 spectra *= np.conj(spectra[:, :1])
                 pooled = pool_complex_to_width(spectra, self.display_width)
                 pixels = (PHASE_MAPPER.cmap(PHASE_MAPPER.norm(np.angle(pooled))) * 255).astype(np.uint8)
@@ -599,9 +606,9 @@ class EspargosSignalAnalyzer(IQCaptureApplication):
         self.engine.rootContext().setContextProperty("iqcontrol", self.iqcontrol)
         # Observe each cluster from its first arrival; the display has its own
         # bounded settling window, independent of calibration/library consumers.
-        self.receiver.add_callback(self._on_iq_cluster, callback_predicate=lambda cluster: True)
-        self.receiver.add_accumulation_callback(self._on_iq_cluster, callback_predicate=lambda cluster: True)
-        self.receiver.add_stream_callback(self._on_iq_cluster, include_partial=True)
+        # Draw Signal chunks as they arrive, including previews of incomplete events.
+        self.receiver.measurements.subscribe(on_update=self._on_iq_cluster, accept_when=lambda m: m.trigger_mode != "signal")
+        self.receiver.measurements["signal"].chunks.subscribe(on_update=self._on_iq_cluster)
 
         self.iqcontrol.sync_async()
         self.start_render()

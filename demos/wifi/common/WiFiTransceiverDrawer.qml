@@ -287,7 +287,7 @@ Drawer {
                 property var encode: function(v) { return Math.round(v) }
                 property var decode: function(v) { return Math.max(-128, Math.min(127, Number(v ?? 0))) }
                 Component.onCompleted: poolConfigManager.register(this)
-                onValueChanged: poolConfigManager.onControlChanged(this)
+                onValueChanged: poolConfigManager?.onControlChanged(this)
                 from: -128
                 to: 127
                 value: 0
@@ -296,7 +296,7 @@ Drawer {
             }
 
 			// Section MAC filter
-			Label { Layout.columnSpan: 2; text: "Firmware MAC Filter"; color: "#9fb3c8" }
+			Label { Layout.columnSpan: 2; text: "Sensor MAC filter"; color: "#9fb3c8" }
 			Label { text: "Enable Filter"; color: "#ffffff"; horizontalAlignment: Text.AlignRight; Layout.alignment: Qt.AlignRight; Layout.fillWidth: true }
 			Switch {
 				id: macFilterSwitch

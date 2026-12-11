@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from .hardware.espargos_one.antenna import antenna_response
+
 
 def dominant_jones_vector(vectors: np.ndarray) -> np.ndarray:
     """Return the dominant polarization of complex vectors with shape (..., 2).
@@ -23,38 +25,25 @@ def dominant_jones_vector(vectors: np.ndarray) -> np.ndarray:
     return estimate
 
 
-def antenna_response(frequencies):
-    """Forward R/L receive matrices for ESPARGOS One (June 2026 revision).
-
-    Interpolate complex H/V-to-R/L response samples over 2.400–2.484 GHz.
-    The same common gain/phase convention is used for both rows. Frequencies
-    are in Hz. Output shape is ``(*frequencies.shape, 2, 2)``. Extrapolation
-    is rejected because this revision model covers only the 2.4 GHz band.
-    """
-    from ._antenna_response import FREQUENCIES, RESPONSE
-
-    frequencies = np.asarray(frequencies, dtype=float)
-    if not np.all(np.isfinite(frequencies)) or np.any(frequencies < FREQUENCIES[0]) or np.any(frequencies > FREQUENCIES[-1]):
-        raise ValueError("ESPARGOS One antenna response requires frequencies within 2.400–2.484 GHz")
-    result = np.empty((*frequencies.shape, 2, 2), complex)
-    for output in range(2):
-        for source in range(2):
-            samples = RESPONSE[:, output, source]
-            result[..., output, source] = np.interp(frequencies, FREQUENCIES, samples.real) + 1j * np.interp(frequencies, FREQUENCIES, samples.imag)
-    return result
-
-
-def inverse_jones_response(orientations, frequencies):
-    """Return (rows, columns, subcarriers, H/V, R/L) inverse response matrices."""
+def _rotations(orientations):
     orientations = np.asarray(orientations)
-    matrices = antenna_response(frequencies)
-    if orientations.ndim != 2 or matrices.ndim != 3 or matrices.shape[-2:] != (2, 2):
-        raise ValueError("Expected 2D antenna orientations and a 1D subcarrier frequency grid")
+    if orientations.ndim != 2:
+        raise ValueError("Expected a two-dimensional array of antenna orientations")
     rotations = np.zeros((*orientations.shape, 2, 2))
     for index, orientation in np.ndenumerate(orientations):
         if orientation is not None:
             rotations[index] = orientation.rotation_matrix()
-    return np.einsum("mnpo,sof->mnspf", rotations, np.linalg.inv(matrices))
+    return rotations
+
+
+def jones_response(orientations, frequencies):
+    """Forward response (rows, columns, frequency, R/L feed, global H/V)."""
+    return np.einsum("sfo,mnpo->mnsfp", antenna_response(frequencies), _rotations(orientations))
+
+
+def inverse_jones_response(orientations, frequencies):
+    """Inverse response (rows, columns, frequency, global H/V, R/L feed)."""
+    return np.einsum("mnpo,sof->mnspf", _rotations(orientations), np.linalg.inv(antenna_response(frequencies)))
 
 
 def polarization_ellipse(coherency, previous=None):

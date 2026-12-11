@@ -1,4 +1,4 @@
-IQ Receive Streaming
+IQ receive streaming
 ====================
 
 .. warning::
@@ -6,8 +6,12 @@ IQ Receive Streaming
    Continuous IQ receive streaming is experimental and under development.
    The associated demos are unstable, and the API will change without notice.
 
+The triggered captures of :doc:`iq-reception` record short pieces of a
+signal with gaps in between. Streaming delivers the samples without gaps,
+at a lower sample rate.
+
 For a narrowband signal that may last seconds or minutes, ESPARGOS can
-deliver consecutive complex samples from every receiving antenna. For
+deliver consecutive complex samples from every receiving sensor. For
 example, you can follow a carrier as it drifts or demodulate a signal that
 crosses many block boundaries. For short events that need several MHz of
 bandwidth, use the triggered captures in :doc:`iq-reception`.
@@ -27,9 +31,9 @@ a different center frequency.
 .. list-table::
    :header-rows: 1
 
-   * - Rate per antenna
+   * - Rate per sensor
      - Usable frequency offsets
-     - I/Q data from eight antennas
+     - I/Q data from eight sensors
    * - 16 kSa/s
      - ±6 kHz
      - 0.51 MB/s
@@ -50,13 +54,13 @@ a different center frequency.
    :alt: Measured response at all five sample rates.
 
    Shading marks the usable band and dashed lines mark the Nyquist limits.
-   For each antenna, 0 dB marks its usual signal level in the shaded band.
+   For each sensor, 0 dB marks its usual signal level in the shaded band.
 
 Receive a stream
 ----------------
 
 This example tunes all eight sensors to 2437 MHz and prints the RMS amplitude
-of each antenna in ADC counts. Replace the hostname with your controller's
+of each sensor in ADC counts. Replace the hostname with your controller's
 address.
 
 .. code-block:: python
@@ -71,45 +75,43 @@ address.
 
    with Pool("192.168.1.2") as pool:
        pool.configure(mode="iq_rx", frequency_hz=2437e6,
-                      sample_rate_hz=16000, rx_gain=30, output="antenna_r")
+                      sample_rate_hz=16000, rx_gain=30, feed="antenna_r")
        pool.calibrate()
-       pool.iq.add_stream_callback(report)
+       pool.iq_rx.measurements["downsample"].subscribe(report)
        pool.start_processing()
        input("Receiving. Press Enter to stop. ")
 
-Each block contains 128 samples per antenna, or 8 ms at 16 kSa/s.
+Each block contains 128 samples per sensor, or 8 ms at 16 kSa/s.
 ``block.iq[board, row, column]`` is a complex NumPy vector.
 The samples retain their measured amplitude and phase. To compare phase
-between antennas, get the correction once after calibration and apply it on
-the same frequency grid as the FFT. For example, the following can replace
+between sensors, apply the reference measured for the block on the FFT frequency grid. For example, the following can replace
 the callback registration in the example above:
 
 .. code-block:: python
 
-   receiver = pool.iq
-   correction = receiver.cal_correction(128)
+   receiver = pool.iq_rx
 
    def compare_phase(block):
-       if block.first_sample % 16000 == 0 and receiver.calibration_applies_to(block):
+       if block.first_sample % 16000 == 0 and receiver.reference_id(block) is not None:
            spectrum = np.fft.fftshift(np.fft.fft(block.iq, axis=-1), axes=-1)
-           calibrated = spectrum * correction
-           # Phase relative to antenna (row 0, column 0) on the first board.
+           calibrated = receiver.apply_calibration(block, spectrum=spectrum)
+           # Phase relative to the sensor at row 0, column 0 on the first board.
            phase = np.angle(calibrated * calibrated[0, 0, 0].conj())
            print(phase[..., 80])  # +2 kHz at 16 kSa/s
 
-   receiver.add_stream_callback(compare_phase)
+   receiver.measurements["downsample"].subscribe(compare_phase)
 
 Choose a fixed gain before calibrating for phase measurements. Each receiver
 is measured at its operating gain. An automatic gain change can shift phase
 during reception. Manual gain edits preserve the capture epoch and stored
 correction. After changing center frequency or sample rate, recalibrate
-and get a new correction. See :doc:`combined-arrays` for reference cable settings.
+to measure the correction again. See :doc:`combined-arrays` for reference cable settings.
 
 Recording consecutive samples
 -----------------------------
 
 The data rates above exclude packet headers. Use wired Ethernet for all eight
-antennas at 100 kSa/s. For a recording over a link that sometimes drops packets,
+sensors at 100 kSa/s. For a recording over a link that sometimes drops packets,
 open the pool with ``Pool("192.168.1.2").open(transports=["websocket"])``.
 The underlying TCP connection retransmits lost network data. A long network
 stall can still fill the sensor buffers, so check the sample indices with
@@ -119,21 +121,19 @@ Place each block at ``block.first_sample`` in the recording. Adjacent blocks
 are 128 samples apart. UDP can deliver blocks out of order, so a later
 arrival may fill a gap. Keep any remaining gaps on the time axis. Joining
 the samples across a gap introduces a false phase or frequency change.
-Start a new recording segment after synchronization or a change of sample
+Start another recording segment after synchronization or a change of sample
 rate or center frequency.
 
-By default the callback receives a block when all active IQ receivers have
-contributed. Pass ``include_partial=True`` to keep blocks with missing
-antennas. Inspect ``block.completion`` to see which antennas contributed.
+Use ``accept_when=lambda block: block.expected_sensors_present`` to require all active receivers in the group. Otherwise inspect ``block.completion`` for missing sensors.
 Missing samples are NaNs. Partial blocks may arrive after more recent
 complete blocks, so use the sample index when assembling a recording.
 
 For independently tuned sensors, or to inspect one sensor before array
-synchronization, use
-``board.iq.subscribe_stream(callback)``. Each message carries an
-``antenna_id`` and a ``payload`` with the first sample index, sample rate
-and a ``decode_iq()`` method. Free-running sensors have independent sample
-indices. The pool groups synchronized antennas tuned to the same frequency.
+synchronization, use ``board.subscribe(IQStreamPacket, callback)`` on a board from
+``pool.boards``. Each message carries a ``sensor_index`` and a ``payload``
+with the first sample index, sample rate and a ``decode_iq()`` method.
+Free-running sensors have independent sample indices. The pool groups
+synchronized sensors tuned to the same frequency.
 
 Signal analyzer
 ---------------

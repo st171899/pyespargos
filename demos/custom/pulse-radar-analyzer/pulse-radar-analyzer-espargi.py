@@ -34,13 +34,12 @@ import espargos
 from demos.custom.common.application import CombinedArrayMixin
 
 from espargos import CHUNK_SAMPLES, DECIM_TO_FS, IQAccumCluster, SENSOR_COUNT
-from espargos._iq_calibration.reciprocity_fit import DisconnectedLinks
-from espargos.iq_receiver import IQCalibrationError
-from espargos.iq_tx_control import CalibrationMeasurementError, _replay_preparation_failed
-from espargos.sensor import format_sensor
+from espargos.iq.calibration.reciprocity_fit import DisconnectedLinks
+from espargos import CalibrationError, IQCalibrationError
+from espargos.iq.tx.control import _replay_preparation_failed
 from demos.custom.common.iq_application import ESPARGOSIQApplication
 from demos.custom.common.iq_waterfall import WaterfallImageProvider, power_db_row
-from radar_tx import RadarTransmitter, configure_receivers, calibrate_radar_timing, reset_radar_boards
+from radar_tx import format_sensor, RadarTransmitter, configure_receivers, calibrate_radar_timing, reset_radar_boards
 from radar_transport import install_radar_transport
 from beamforming import AZIMUTH_DEG, ELEVATION_DEG, planar_power, horizontal_power, horizontal_mean_power, range_angle_power
 from clutter import RollingClutter, replay_sections
@@ -425,13 +424,13 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         self.request_mode(owner)
         self.radar_tx = RadarTransmitter(owner, self.args)
         self.radar_tx.configure()
-        receiver = owner.iq
+        receiver = owner.iq_rx
         install_radar_maintenance(receiver)
         return receiver
 
     def _array_groups(self):
         pool = getattr(self, "pool", None)
-        return {name: {"boards": tuple(sorted({pool.hosts.index(a.host) for a in aperture.antennas})), "indices": aperture.geometry.indices} for name, aperture in getattr(pool, "apertures", {}).items()}
+        return {name: {"boards": tuple(sorted({pool.hosts.index(a.host) for a in aperture.sensors})), "indices": aperture.geometry.indices} for name, aperture in getattr(pool, "apertures", {}).items()}
 
     def _receive_boards(self):
         pool, tx = getattr(self, "pool", None), getattr(self, "radar_tx", None)
@@ -679,7 +678,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 if b not in boards:
                     continue
                 for a in range(8):
-                    if self.pool.boards[b].revision.antenna_id_to_row_col(a) == divmod(local, 4):
+                    if self.pool.boards[b].revision.sensor_index_to_row_col(a) == divmod(local, 4):
                         channel = boards.index(b) * 8 + a
                         if channel in selected:
                             grid[cell] = channel
@@ -1365,7 +1364,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         self.txStateChanged.emit()
 
     def _retire_tx_calibration(self):
-        self.pool.calibrations = self.pool.calibrations.select(direction="rx")
+        self.pool.calibrations.forget(mode="iq_tx")
         self._calibrated_tx_setup = None
         self._tx_calibration_valid = False
         self._radar_timing = None
@@ -1469,7 +1468,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 self._tx_calibration_valid = valid
                 if not valid:
                     self._radar_timing = None
-                self.iqcontrol._end_reference(self.pool.iq.calibration is not None and self.iqcontrol.capture_valid is not False)
+                self.iqcontrol._end_reference(bool(self.pool.calibrations.select(mode="iq_rx").groups) and self.iqcontrol.capture_valid is not False)
             else:
                 self.iqcontrol._correction_cache.clear()
         self._tx_calibrating = False
@@ -1713,8 +1712,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             return float("nan")
         # TX probes bypass TX delay correction. Include the correction applied
         # to the restored waveform, then average circularly across replay wrap.
-        corrections = {c.state.antenna: c.delay_s for g in timing.calibration.select(direction="tx").groups for c in g.corrections}
-        delays = [delay + corrections[a] for a, delay in timing.delays_s.items()]
+        delays = timing
         tx = getattr(self, "radar_tx", None)
         args = getattr(tx, "args", None)
         samples = getattr(args, "samples", CHUNK_SAMPLES)
@@ -1992,7 +1990,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         selection = tuple((b, tx.receivers(b) if tx else tuple(range(8))) for b in boards)
         selection_key = (id(self.receiver), selection)
         if selection_key != getattr(self, "_completion_selection_key", None):
-            cells = [(b, *self.receiver.boards[b].revision.antenna_id_to_row_col(a)) for b, antennas in selection for a in antennas]
+            cells = [(b, *self.receiver.boards[b].revision.sensor_index_to_row_col(a)) for b, antennas in selection for a in antennas]
             self._completion_selection = tuple(np.asarray(v, dtype=int) for v in zip(*cells))
             self._completion_selection_key = selection_key
         return bool(cluster.completion[self._completion_selection].all())
@@ -2044,7 +2042,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 self.radarStatusChanged.emit()
                 self.angleChanged.emit()
                 return
-        selected = [(i * 8 + a, b, *self.receiver.boards[b].revision.antenna_id_to_row_col(a)) for i, b in enumerate(boards) for a in (self.radar_tx.receivers(b) if getattr(self, "radar_tx", None) else range(8))]
+        selected = [(i * 8 + a, b, *self.receiver.boards[b].revision.sensor_index_to_row_col(a)) for i, b in enumerate(boards) for a in (self.radar_tx.receivers(b) if getattr(self, "radar_tx", None) else range(8))]
         trigger = self._display_config.get("trigger", {})
         if radar:
             if not hasattr(self, "_radar_batch_gate"):
@@ -2725,7 +2723,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                         self.logger.info("%s calibrated in %.2f s", label, time.monotonic() - before)
                         return True
                     except Exception as error:
-                        transient = isinstance(error, (IQCalibrationError, DisconnectedLinks, CalibrationMeasurementError)) or str(error) == "A transmitter restarted during calibration"
+                        transient = isinstance(error, (IQCalibrationError, DisconnectedLinks, CalibrationError)) or str(error) == "A transmitter restarted during calibration"
                         transient |= retry is not None and _replay_preparation_failed(error)
                         if attempt == 0 and transient:
                             self.logger.info("%s retry after %.2f s: %s", label, time.monotonic() - before, error)
@@ -2742,26 +2740,6 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 prepare_tx()
 
             rx_measured = False
-            joint = measure_tx and measure_rx and settings["tx_calibration"] == "reciprocity" and reference_only and not mixed and len({a.host for a in candidate.antennas}) > 1
-            if joint:
-                self._radar_timing = None
-                stage = "calibrating both apertures"
-                before = time.monotonic()
-                self._tx_status = "Calibrating both apertures…"
-                self.txStateChanged.emit()
-                try:
-                    candidate.calibrate_joint()
-                except Exception as error:
-                    if not (isinstance(error, (IQCalibrationError, DisconnectedLinks, CalibrationMeasurementError, ValueError, TimeoutError)) or _replay_preparation_failed(error)):
-                        raise
-                    self.logger.info("Shared aperture calibration unavailable after %.2f s; measuring TX and RX separately: %s", time.monotonic() - before, error)
-                    restore_tx_roles()
-                else:
-                    self.logger.info("TX and RX calibrated on the same reference grid in %.2f s", time.monotonic() - before)
-                    self._calibrated_tx_setup = setup
-                    tx_valid = rx_valid = rx_measured = True
-                    measure_tx = measure_rx = False
-
             if measure_tx:
                 self._radar_timing = None
                 borrowed_rx = False
@@ -2770,13 +2748,12 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                     nonlocal borrowed_rx
                     restore_tx_roles()
                     if (
-                        not joint
-                        and not mixed
+                        not mixed
                         and settings["tx_calibration"] == "reciprocity"
                         and len(candidate.antennas) > 1
                         and len({a.host for a in candidate.antennas}) == 1
                         and len(self.pool.hosts) > 1
-                        and isinstance(error, (DisconnectedLinks, CalibrationMeasurementError))
+                        and isinstance(error, (DisconnectedLinks, CalibrationError))
                     ):
                         borrowed_rx = True
                         self.logger.info("Retrying TX with access to reciprocal pilots from RX boards")
@@ -2791,14 +2768,12 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 if mixed or borrowed_rx:
                     rx_valid = rx_measured = tx_valid and candidate.rx_calibration_valid(capture_valid=True)
                     measure_rx = group != "tx" and not rx_valid
-            elif tx_valid and not joint:
+            elif tx_valid:
                 self.logger.info("Reusing TX phase calibration")
             if measure_rx:
                 self._radar_timing = None
                 rx_valid = measure("RX phase", candidate.calibrate_rx)
             elif rx_valid and not rx_measured:
-                rx = self.pool.calibrations.select(antennas=candidate.rx_antennas, direction="rx")
-                self.pool.calibrations = rx.merge(self.pool.calibrations.select(direction="tx"))
                 self.logger.info("Reusing RX phase calibration")
             if group is None and rx_valid and tx_valid:
                 path = settings["timing_path"]
@@ -2807,10 +2782,9 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
 
                     def timing():
                         result = calibrate_radar_timing(self.pool, candidate.antennas, path, self.logger)
-                        current = self.pool.refresh_calibration()
                         if not candidate.calibration_valid():
                             raise RuntimeError("TX replay changed during range timing")
-                        self._radar_timing = result.for_calibration(current)
+                        self._radar_timing = result
                         self._timing_path_used = path
 
                     if not measure("Range zero", timing):
@@ -2874,8 +2848,10 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         self.iqcontrol.get_config_json()
         # Radar callbacks wait for the selected RX aperture or settled partial
         # data. The local waterfall starts settling from its selected board.
-        self.receiver.add_callback(self._on_iq_cluster, callback_predicate=self._receive_cluster_ready)
-        self.receiver.add_accumulation_callback(self._on_iq_cluster, callback_predicate=self._receive_cluster_ready)
+        for source in (self.receiver.measurements["interval"], self.receiver.measurements["accumulate"], self.receiver.measurements["signal"].chunks):
+            source.subscribe(on_first=self._on_iq_cluster, accept_when=self._receive_cluster_ready)
+        self.receiver.measurements["batched_accumulate"].subscribe(self._on_iq_cluster, accept_when=self._receive_cluster_ready)
+        self.receiver.measurements["signal"].subscribe(lambda capture: None)
 
         self._tx_settings["tx_sensors"] = [f"{self.pool.names[b]}.{a}" for b, a in sorted(self.radar_tx.selected)]
         self.txStateChanged.emit()

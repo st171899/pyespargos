@@ -96,6 +96,21 @@ Common.ESPARGOSApplication {
 				checked: true
 			}
 
+			Label { text: "Align Groups"; color: "#ffffff"; horizontalAlignment: Text.AlignRight; Layout.alignment: Qt.AlignRight; Layout.fillWidth: true }
+			Switch {
+				id: alignClockGroupsSwitch
+				property string configKey: "align_clock_groups"
+				property string configProp: "checked"
+				Component.onCompleted: appDrawer.configManager.register(this)
+				onCheckedChanged: appDrawer.configManager.onControlChanged(this)
+				implicitWidth: 210
+				checked: true
+				hoverEnabled: true
+				ToolTip.visible: hovered
+				ToolTip.delay: 400
+				ToolTip.text: "Clock groups have no common clock.\nOn: timing and phase are referenced separately in every clock group,\nso the antennas of a group stay stable against each other.\nOff: all boards share one timing and phase reference, which shows\nthe time and phase drift between the clock groups."
+			}
+
 			Loader {
                 active: window.selectablePreamble
                 visible: false
@@ -212,12 +227,12 @@ Common.ESPARGOSApplication {
 				ValueAxis {
 					id: csiAmplitudeSubcarrierAxis
 
-					min: (backend.timeDomain || backend.superResolution) ? -7 : -Math.floor(backend.subcarrierCount / 2)
-					max: (backend.timeDomain || backend.superResolution) ? 7 : Math.floor(backend.subcarrierCount / 2)
+					min: (backend.timeDomain || backend.superResolution) ? -backend.delayAxisLimit : -Math.floor(backend.subcarrierCount / 2)
+					max: (backend.timeDomain || backend.superResolution) ? backend.delayAxisLimit : Math.floor(backend.subcarrierCount / 2)
 					titleText: (backend.timeDomain || backend.superResolution) ? "<font color=\"#e0e0e0\">Delay [tap]</font>" : "<font color=\"#e0e0e0\">Subcarrier Index</font>"
 					titleFont.bold: false
 					gridLineColor: "#c0c0c0"
-					tickInterval: backend.superResolution ? 1 : 20
+					tickInterval: backend.superResolution ? (backend.delayAxisLimit > 7 ? 5 : 1) : 20
 					tickType: ValueAxis.TicksDynamic
 					labelsColor: "#e0e0e0"
 					labelFormat: "%d"
@@ -263,8 +278,8 @@ Common.ESPARGOSApplication {
 				ValueAxis {
 					id: csiPhaseSubcarrierAxis
 
-					min: (backend.timeDomain || backend.superResolution) ? -7 : -Math.floor(backend.subcarrierCount / 2)
-					max: (backend.timeDomain || backend.superResolution) ? 7 : Math.floor(backend.subcarrierCount / 2)
+					min: (backend.timeDomain || backend.superResolution) ? -backend.delayAxisLimit : -Math.floor(backend.subcarrierCount / 2)
+					max: (backend.timeDomain || backend.superResolution) ? backend.delayAxisLimit : Math.floor(backend.subcarrierCount / 2)
 					titleText: (backend.timeDomain || backend.superResolution) ? "<font color=\"#e0e0e0\">Delay [tap]</font>" : "<font color=\"#e0e0e0\">Subcarrier Index</font>"
 					titleFont.bold: false
 					gridLineColor: "#c0c0c0"

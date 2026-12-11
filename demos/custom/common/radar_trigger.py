@@ -1,6 +1,7 @@
 """Keep custom demo trigger settings stable across controller firmware."""
 
-from espargos.board import EspargosHTTPStatusError
+from espargos import EspargosHTTPStatusError
+from espargos.iq import control as iq_control
 
 
 def demo_iq_config(config):
@@ -23,7 +24,7 @@ def demo_iq_config(config):
 def set_iq_config(board, config):
     trigger = config.get("trigger", {})
     if trigger.get("mode") != "radar" or trigger.get("offset_chunks") or "accumulation_chunks" in trigger:
-        board.iq.set_config(config)
+        iq_control.set_config(board, config)
         return
     interval = trigger.get("interval_chunks", 24)
     translated = dict(
@@ -34,8 +35,8 @@ def set_iq_config(board, config):
         batch_period_chunks=interval * trigger.get("cycle_windows", 0),
     )
     try:
-        board.iq.set_config({**config, "trigger": translated})
+        iq_control.set_config(board, {**config, "trigger": translated})
     except EspargosHTTPStatusError as error:
         if error.status != 400 or "unknown trigger mode" not in (error.body or "").lower():
             raise
-        board.iq.set_config(config)
+        iq_control.set_config(board, config)

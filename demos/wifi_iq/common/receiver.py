@@ -1,11 +1,11 @@
-"""WiFi IQ controls for a single-board camera or other calibrated CSI display."""
+"""WiFi IQ controls for a camera or other calibrated CSI display. The settings apply to every board of the pool."""
 
 from concurrent.futures import ThreadPoolExecutor
 import logging
 import re
 
 from PyQt6 import QtCore
-from espargos import MACFilter
+from espargos import source_mac_matches
 
 
 class WiFiIQControls(QtCore.QObject):
@@ -19,7 +19,6 @@ class WiFiIQControls(QtCore.QObject):
     def __init__(self, pool, parent=None):
         super().__init__(parent)
         self.pool = pool
-        self.board = pool.boards[0]
         self._settings = {}
         self._backlog = None
         self._filter = None
@@ -67,22 +66,35 @@ class WiFiIQControls(QtCore.QObject):
         self.changed.emit()
         return self._executor.submit(self._configure, settings, calibrate)
 
+    def _read_settings(self):
+        """Settings of the receiving sensors. A setting that differs between sensors is a list."""
+        sensors = list(self.pool.configuration(per_sensor=True).values())
+        return {key: value if all(s.get(key) == value for s in sensors) else [s.get(key) for s in sensors] for key, value in sensors[0].items()}
+
     def _configure(self, settings, calibrate):
         actual, error = None, ""
         try:
+            if "channel" not in settings:
+                # Boards keep their own channel. The demos show one array, so boards that disagree move to the most common one.
+                channels = [s.get("channel") for s in self.pool.configuration(per_sensor=True).values()]
+                if len(set(channels)) > 1:
+                    channel = max(set(channels), key=channels.count)
+                    logging.getLogger(__name__).warning("The boards are on WiFi channels %s, using channel %d for all", sorted(set(channels)), channel)
+                    settings = {**settings, "channel": channel}
             if settings:
-                actual = self.pool.wifi_iq.configure(settings)
+                # Sliders report floating-point values.
+                settings = {key: round(value) if key in ("rx_gain", "filter_bw_mhz") and isinstance(value, float) else value for key, value in settings.items()}
+                self.pool.configure(**settings)
             if calibrate:
-                self.pool.wifi_iq.calibrate()
+                self.pool.calibrate()
         except Exception as exc:
             error = str(exc)
             logging.getLogger(__name__).exception("WiFi IQ configuration or calibration failed")
         finally:
-            if actual is None or calibrate:
-                try:
-                    actual = self.board.wifi_iq.get_config()
-                except Exception as exc:
-                    error = error or str(exc)
+            try:
+                actual = self._read_settings()
+            except Exception as exc:
+                error = error or str(exc)
             self._finished.emit(actual, error or ("Calibrated" if calibrate else "Configured"))
 
     @QtCore.pyqtSlot(object, str)
@@ -93,7 +105,7 @@ class WiFiIQControls(QtCore.QObject):
         self._status = status
         if config is not None:
             self._settings = config
-        self._calibrated = self.pool.wifi_iq.has_calibration()
+        self._calibrated = self.pool.calibrations.covers(self.pool)
         if self._pending:
             pending, self._pending = self._pending, {}
             self._submit(pending)
@@ -105,14 +117,17 @@ class WiFiIQControls(QtCore.QObject):
     def _refresh_calibration(self):
         if self._busy:
             return
-        calibrated = self.pool.wifi_iq.has_calibration()
+        calibrated = self.pool.calibrations.covers(self.pool)
         if self._calibrated != calibrated:
             self._calibrated = calibrated
             self.changed.emit()
 
-    def start(self, channel, rx_gain, *, gain_mode="manual", boot_sync=True, estimator="headers", rf_switch=2, calibrate=True):
+    def start(self, channel=None, rx_gain=None, *, gain_mode=None, boot_sync=None, estimator="headers", calibrate=True):
         self.setEstimator(estimator)
-        settings = dict(channel=channel, rx_gain=rx_gain, gain_mode=gain_mode, rf_switch=rf_switch, boot_sync=boot_sync)
+        if rx_gain is not None and gain_mode is None:
+            gain_mode = "manual"
+        overrides = dict(channel=channel, rx_gain=rx_gain, gain_mode=gain_mode, boot_sync=boot_sync)
+        settings = {key: value for key, value in overrides.items() if value is not None}
         return self._submit(settings, calibrate)
 
     @QtCore.pyqtSlot("QVariantMap")
@@ -148,7 +163,7 @@ class WiFiIQControls(QtCore.QObject):
         if self._filter is not None:
             self._backlog.remove_filter(self._filter)
         self._mac = bytes.fromhex(address).hex(":")
-        self._filter = MACFilter(address + "$") if address else None
+        self._filter = source_mac_matches(address + "$") if address else None
         if self._filter is not None:
             self._backlog.add_filter(self._filter)
         self.acquisitionChanged.emit()

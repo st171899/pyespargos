@@ -1,35 +1,11 @@
-#!/usr/bin/env python
+"""SDK for operating ESPARGOS arrays."""
 
-from . import board
-from . import constants
-from . import csi_compression
-from . import csi_calibration
-from . import csi_association
-from . import csi_backlog
-from . import csi_packet
-from . import csi_cluster
-from . import wifi_transceiver
-from . import wifi_tx
-from . import wifi_tx_packet
-from . import sensor
-from . import sensor_backlog
-from . import sensor_cluster
-from . import array_processing
-from .array_geometry import AperturePose, ArrayGeometry, AntennaOrientation
-from . import polarization
-from . import csi_processing
-from . import delay_estimation
-from . import pool
-from . import revisions
-from . import sensor_calibration
-from . import gain_phase_calibration
-from . import uart
-from . import wifi
-from . import board_wifi_rx
-from . import board_wifi_tx
+import logging as _logging
+import sys as _sys
+
+from . import algorithms, polarization, steering
 from .board import (
     Board,
-    BoardCapability,
     BoardControl,
     EspargosAPIVersionError,
     EspargosHTTPStatusError,
@@ -37,16 +13,15 @@ from .board import (
     EspargosUnexpectedResponseError,
     SensorMessageSubscription,
 )
-from .csi_backlog import CSIBacklog, CSIBacklogFilter, Exclude11bFilter, MACFilter
-from .csi_calibration import CSICalibration
-from .csi_cluster import CSICluster
-from .csi_association import FrameIdentity, FrameIdentityMatch, FrameSignature
-from .csi_packet import CSIPacket
-from .wifi_transceiver import WiFiTransceiver, CalibrationError
-from .wifi_tx import WiFiTxConfig
-from .wifi_tx_packet import WiFiTxReportPacket
-from .revisions import BoardRevision, BoardRevisionDensiflorus
-from .sensor import (
+from .pool import Pool, Aperture, SensorSelection
+from .clock_group import ClockGroup
+from .array_geometry import AperturePose, ArrayGeometry, AntennaOrientation
+from .calibration import Sensor, CalibrationState, SensorCorrection, CalibrationGroup, Relation, Calibration, CalibrationError, CalibrationStore, CalibrationProcedure, fit_phase_delay
+from .delivery.assembler import ClusterAssembler
+from .sensor_calibration import ClockReferenceScope, SensorCalibration
+from .configuration import ConfigurationContext, ConfigurationUpdate
+from .revisions import BoardRevision, BoardRevisionDensiflorus, EspargosOne
+from .hardware.sensor import (
     RFSwitchState,
     SensorFragment,
     SensorFragmentHeader,
@@ -54,12 +29,13 @@ from .sensor import (
     SensorMessageReassembler,
     SensorPacket,
 )
-from .sensor_backlog import BacklogField, BacklogFilter, SensorBacklog
-from .sensor_calibration import ClockReferenceScope, SensorCalibration
-from .calibration import Antenna, CalibrationState, AntennaCorrection, CalibrationGroup, Calibration
-from . import waveforms, steering
-from .sensor_cluster import ClusterCollisionError, SensorCluster
-from .wifi import (
+from .delivery.backlog import BacklogField, SensorBacklog
+from .delivery.buffer import BufferPolicy, BufferStats
+from .delivery.cluster import ClusterCollisionError, SensorCluster
+from .delivery.subscriptions import ClusterSource, Subscription
+from .wifi.association import FrameCandidate, FrameMatch, FrameSignature
+from .wifi.backlog import CSIBacklog, exclude_11b, source_mac_matches
+from .wifi.frames import (
     FrameControl,
     SequenceControl,
     WiFiFrameKey,
@@ -67,13 +43,24 @@ from .wifi import (
     WiFiPhyRate,
     WiFiTxPower,
 )
-from . import board_iq
-from .board_iq import IQCapability
-from .iq_backlog import IQBacklog, IQBacklogFilter
-from .iq_cluster import CHUNK_SAMPLES, IQCluster
-from .iq_rx_stream import IQStreamBlock, IQStreamPacket
-from .iq_accum_cluster import IQAccumCluster
-from .iq_packet import (
+from .wifi.iq import WiFiIQPacket, WiFiIQReceiver, WiFiIQCluster
+from .wifi.native.calibration import CSICalibration
+from .wifi.native.cluster import CSICluster
+from .wifi.native.packet import CSIPacket
+from .wifi.transceiver import WiFiTransceiver
+from .wifi.tx.packet import WiFiTxReportPacket
+from .wifi.tx.schedule import WiFiTxConfig
+from .ble.backlog import BLEBacklog
+from .ble.cluster import BLECluster
+from .ble.iq import BLEPacketIQ, BLEChannelResponse
+from .ble.packet import BLEPacket
+from .ble.processing import BLEPhase
+from .ble.receiver import BLEReceiver, BLECalibrationError
+from .iq.rx.accum_cluster import IQAccumCluster
+from .iq.rx.backlog import IQBacklog
+from .iq.rx.cluster import CHUNK_SAMPLES, IQCluster
+from .iq.rx.measurements import IQMeasurements
+from .iq.rx.packet import (
     IQ_ACCUM_TYPE_HEADER,
     IQ_CHUNK_TYPE_HEADER,
     IQ_CHUNK_SAMPLE_WORDS,
@@ -83,52 +70,128 @@ from .iq_packet import (
     IQAccumPacket,
     IQChunkPacket,
 )
-from .iq_signal_capture import (
+from .iq.rx.receiver import DECIM_TO_FS, SENSOR_COUNT, IQCalibrationError, IQReceiver, iq_receiver_config
+from .iq.rx.signal_capture import (
     IQ_SIGNAL_BANK_CHUNKS,
     IQ_SIGNAL_MAX_CAPTURE_CHUNKS,
     IQSignalAssembler,
-    IQSignalCapture,
+    IQSignalCluster,
 )
-from .iq_receiver import DECIM_TO_FS, SENSOR_COUNT, IQCalibrationError, IQReceiver, iq_receiver_config
-from .iq_transmitter import IQTransmitter
-from .clock_group import ClockGroup
-from .pool import Pool, Aperture, AntennaSelection
-import logging as _logging
-import sys as _sys
+from .iq.rx.stream import IQStreamCluster, IQStreamPacket
+from .iq.tx.transmitter import IQTransmitter
+from .delays import DelayEstimator, DelayEstimate
+from .beamforming import DirectionEstimator, BeamformingHistory, DirectionEstimate, SpatialMeasurement, MeasurementAxes, fit_polarized_wave
 
-board.Board.register_capability("wifi_rx", board_wifi_rx.WiFiRxCapability)
-board.Board.register_capability("wifi_tx", board_wifi_tx.WiFiTxCapability)
-board.Board.register_capability("iq", board_iq.IQCapability)
+from .modes import Mode, CalibrationContext, register_mode, registered_modes, get_mode
+from .reference import Reference
+from .iq.mode import IQRxMode, IQTxMode
+from .wifi.mode import WiFiMode
+from .wifi.iq.mode import WiFiIQMode
+from .ble.mode import BLEMode
+from .iq.calibration_procedures import IQReference, IQMonitor, IQReciprocity, IQTxRxLink
+from .wifi.calibration_procedures import WiFiReference, WiFiTxRxLink
+from .wifi.iq.calibration_procedures import WiFiIQReference
+from .ble.calibration_procedures import BLEReference
 
-from .wifi_iq import WiFiIQPacket, WiFiIQCapability, WiFiIQReceiver
-from .board_ble import BLECapability
-from .ble_packet import BLEPacket
-from .ble_cluster import BLECluster
-from .ble_backlog import BLEBacklog
-from .ble_phase_history import BLEPhaseHistory
-from .ble_receiver import BLEReceiver, BLECalibrationError
-from .ble_calibration import BLECalibration
-from .ble_processing import BLEPhase
-from .ble_iq import BLEPacketIQ, BLEChannelResponse
-from .ble_beamforming import BLEBeamformer, BLEBeamformingConfig, BLEBeamformingResult
-from .receiver_buffer import BufferPolicy, BufferStats
-from .configuration import ConfigurationContext, ConfigurationUpdate
+# Registration order is calibration order: IQ first (it re-locks its sensors), then the packet modes.
+for _mode in (IQRxMode(), IQTxMode(), WiFiMode(), BLEMode(), WiFiIQMode()):
+    register_mode(_mode)
 
-board.Board.register_capability("wifi_iq", WiFiIQCapability)
-Pool.register_receiver("wifi_iq", WiFiIQReceiver, sensor_mode="wifi_iq")
-board.Board.register_capability("ble", BLECapability)
-Pool.register_receiver("wifi", WiFiTransceiver, sensor_mode="wifi")
-Pool.register_receiver("iq", IQReceiver, sensor_mode="iq_rx")
-Pool.register_receiver("ble", BLEReceiver, sensor_mode="ble")
+# The supported developer API. Other names in this module (wire constants and packet
+# classes) stay importable for low-level work but may change between releases.
+__all__ = [
+    # system
+    "Pool",
+    "SensorSelection",
+    "Aperture",
+    "ClockGroup",
+    "Sensor",
+    "Reference",
+    "Board",
+    "Logger",
+    # mode handles
+    "WiFiTransceiver",
+    "WiFiIQReceiver",
+    "BLEReceiver",
+    "IQReceiver",
+    "IQTransmitter",
+    # captures and their delivery
+    "ClusterAssembler",
+    "SensorCluster",
+    "CSICluster",
+    "WiFiIQCluster",
+    "BLECluster",
+    "IQCluster",
+    "IQAccumCluster",
+    "IQStreamCluster",
+    "IQSignalCluster",
+    "ClusterSource",
+    "Subscription",
+    "SensorBacklog",
+    "BacklogField",
+    "CSIBacklog",
+    "BLEBacklog",
+    "IQBacklog",
+    "BufferPolicy",
+    "BufferStats",
+    # calibration
+    "Calibration",
+    "CalibrationGroup",
+    "CalibrationState",
+    "SensorCorrection",
+    "Relation",
+    "CalibrationStore",
+    "CalibrationError",
+    "CalibrationProcedure",
+    "IQReference",
+    "IQMonitor",
+    "IQReciprocity",
+    "IQTxRxLink",
+    "WiFiReference",
+    "WiFiTxRxLink",
+    "WiFiIQReference",
+    "BLEReference",
+    "fit_phase_delay",
+    "BLECalibrationError",
+    "IQCalibrationError",
+    # geometry and direction finding
+    "ArrayGeometry",
+    "AperturePose",
+    "AntennaOrientation",
+    "DirectionEstimator",
+    "DelayEstimator",
+    "DelayEstimate",
+    "DirectionEstimate",
+    "BeamformingHistory",
+    "SpatialMeasurement",
+    "MeasurementAxes",
+    "fit_polarized_wave",
+    "algorithms",
+    "polarization",
+    "steering",
+    # errors
+    "EspargosAPIVersionError",
+    "EspargosHTTPStatusError",
+    "EspargosStreamConnectionError",
+    "EspargosUnexpectedResponseError",
+    "ClusterCollisionError",
+]
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __title__ = "pyespargos"
 __description__ = "Python library for working with the ESPARGOS WiFi channel sounder"
 __uri__ = "http://github.com/ESPARGOS/pyespargos"
 
 
 class ColorFormatter(_logging.Formatter):
-    """Formatter that adds ANSI colors based on log level."""
+    """Formatter that adds ANSI colors based on log level.
+
+    ``%(tag)s`` in the format is the logger name at a fixed width of
+    ``TAG_WIDTH`` characters, so that messages line up. Longer names are
+    shortened in the middle.
+    """
+
+    TAG_WIDTH = 28
 
     RESET = "\033[0m"
     COLORS = {
@@ -144,6 +207,11 @@ class ColorFormatter(_logging.Formatter):
 
     def format(self, record):
         color = self.COLORS.get(record.levelno, self.RESET)
+        name, width = record.name, self.TAG_WIDTH
+        if len(name) > width:
+            head = (width - 1) // 2
+            name = name[:head] + "…" + name[len(name) - (width - 1 - head) :]
+        record.tag = name.ljust(width)
         msg = super().format(record)
         return f"{color}{msg}{self.RESET}"
 
@@ -155,7 +223,7 @@ class Logger:
 
     _logger = _logging.getLogger("pyespargos")
     _stderr_handler = _logging.StreamHandler(_sys.stderr)
-    _stderr_handler.setFormatter(ColorFormatter("[%(name)-20s] %(message)s"))
+    _stderr_handler.setFormatter(ColorFormatter("[%(tag)s] %(message)s"))
     _logger.addHandler(_stderr_handler)
     _logger.setLevel(level=_logging.INFO)
 
@@ -178,8 +246,8 @@ def _load_addons():
     """
     Load ESPARGOS addon packages.
 
-    Addons extend pyespargos on import, e.g. by registering additional Board
-    capabilities or application modalities. Two discovery mechanisms are
+    Addons extend pyespargos on import, e.g. by registering additional sensor
+    modes or application modalities. Two discovery mechanisms are
     supported:
 
     - Addon checkouts in the ``addons/`` directory of a pyespargos repository

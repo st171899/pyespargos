@@ -8,6 +8,8 @@ Drawer {
     id: drawer
     property int headerHeight: 0
     readonly property int rfSwitchMode: feed.value
+    // The pool's feed names, indexed by the values of the RF input buttons.
+    readonly property var feeds: ["isolated", "reference", "antenna_r", "antenna_l", "random"]
     implicitHeight: parent ? parent.height - headerHeight : 0
     implicitWidth: 400
     y: headerHeight
@@ -35,12 +37,12 @@ Drawer {
         const cfg = wifiIQControls.settings
         if (cfg.channel === undefined) return
         channel.currentIndex = cfg.channel - 1
-        gainMode.checked = cfg.gain_mode === "auto"
-        if (!gain.pressed) gain.value = cfg.rx_gain
-        feed.value = typeof cfg.rf_switch === "number" ? cfg.rf_switch : -1
+        gainMode.currentIndex = gainMode.modes.indexOf(cfg.gain_mode)
+        if (!gain.pressed && typeof cfg.rx_gain === "number") gain.value = cfg.rx_gain
+        feed.value = feeds.indexOf(cfg.feed)
         shared.checked = cfg.boot_sync
         triggers.mask = cfg.boot_trigger_mask ?? 255
-        rate.value = cfg.max_pps
+        if (typeof cfg.max_pps === "number") rate.value = cfg.max_pps
         const words = Math.max(cfg.ofdm_words, cfg.dsss_words)
         capture.model = [...new Set([1024, 1536, 2048, 3072, 4096, words])].sort((a,b) => a-b)
         capture.currentIndex = capture.model.indexOf(words)
@@ -98,7 +100,7 @@ Drawer {
                 onActivated: trainingConfig.onControlChanged(this)
             }
             FieldLabel { text: "RF input" }
-            Common.RFSwitchControl { id: feed; modes: [0, 2, 3, 4, 1]; onActivated: wifiIQControls.apply({rf_switch: value}) }
+            Common.RFSwitchControl { id: feed; modes: [0, 2, 3, 4, 1]; onActivated: wifiIQControls.apply({feed: drawer.feeds[value]}) }
             FieldLabel { text: "Analog RX filter" }
             ComboBox { id: filter; onActivated: wifiIQControls.apply({filter_bw_mhz: [0, 255, bandwidth.value][currentIndex]}); model: ["Native", "Open", "Manual"]; enabled: wifiIQControls.settings.filter_bw_mhz !== undefined }
             FieldLabel { text: "Bandwidth" }
@@ -110,12 +112,19 @@ Drawer {
                 from: 13; to: 40; valueText: Math.round(value) + " MHz"
             }
             Section { text: "Gain" }
-            FieldLabel { text: "Automatic" }
-            Switch { id: gainMode; onToggled: wifiIQControls.apply({gain_mode: checked ? "auto" : "manual"}) }
+            FieldLabel { text: "Gain mode" }
+            ComboBox {
+                id: gainMode
+                readonly property var modes: ["auto", "manual"]
+                model: ["Automatic", "Manual"]
+                displayText: currentIndex >= 0 ? currentText : wifiIQControls.settings.gain_mode === "expert" ? "Expert" : "Per sensor"
+                onActivated: wifiIQControls.apply({gain_mode: modes[currentIndex]})
+            }
             FieldLabel { text: "RX Gain" }
             Common.GainSlider {
                 id: gain
-                enabled: !gainMode.checked
+                enabled: gainMode.currentIndex === 1
+                valueText: !pressed && Array.isArray(wifiIQControls.settings.rx_gain) ? "Per sensor" : Math.round(value).toString()
                 onValueChanged: if (pressed && !gainUpdate.running) gainUpdate.start()
                 onEdited: { gainUpdate.stop(); wifiIQControls.apply({rx_gain: value}) }
                 Timer { id: gainUpdate; interval: 100; onTriggered: wifiIQControls.apply({rx_gain: gain.value}) }
@@ -160,7 +169,7 @@ Drawer {
                 currentIndex: modes.indexOf(wifiIQControls.estimator)
                 onActivated: wifiIQControls.setEstimator(modes[currentIndex])
             }
-            Section { text: "Transmitter MAC filter"; visible: backend.hasBacklog }
+            Section { text: "Source MAC filter (host)"; visible: backend.hasBacklog }
             FieldLabel { text: "Enable Filter"; visible: backend.hasBacklog }
             Switch {
                 visible: backend.hasBacklog

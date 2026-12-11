@@ -21,9 +21,10 @@ from PyQt6 import QtCore, QtGui, QtQuick, QtQml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
 from demos.iq.common.application import ESPARGOSIQApplication
-from espargos.iq_packet import DECIM_TO_FS
+import espargos
 from espargos.calibration import CalibrationState
 from mimo_processing import MIMOProcessor, pilots, C, RATE, SAMPLES, INTERVAL, DOPPLER_WINDOWS, DOPPLER_OVERSAMPLING, SAMPLE_RATES, Sampling, render_maps
+from espargos.iq import control as iq_control
 
 
 class RadarImages(QtQuick.QQuickImageProvider):
@@ -95,6 +96,7 @@ class MIMORadar(ESPARGOSIQApplication):
         "sample_rate": 80.0,  # MSa/s
         "range_maximum": 0.0,  # metres; 0 selects the sample-rate default
         "rx_gain": 25,
+        "automatic_gain": True,
         "tx_feed": 1,
         "rx_feed": 1,
         "floor_db": 12.0,
@@ -112,9 +114,13 @@ class MIMORadar(ESPARGOSIQApplication):
         "sample_rate",
         "range_maximum",
         "rx_gain",
+        "automatic_gain",
         "tx_feed",
         "rx_feed",
     )
+    # The receivers see the transmitters' direct signal far above every echo. The noise floor is lowest
+    # when that signal fills the converter's range. It rises by a few dB with 6 dB less gain or with clear clipping.
+    GAIN_TARGET_DBFS = -0.8
 
     def _add_argparse_arguments(self, parser):
         # Use YAML and -o for radar settings.
@@ -147,7 +153,7 @@ class MIMORadar(ESPARGOSIQApplication):
             raise ValueError("app.tx_calibration must be auto, monitor, or reciprocity")
         if not 0 <= config["floor_db"] < config["ceiling_db"] <= 70:
             raise ValueError("Color limits must satisfy 0 ≤ floor_db < ceiling_db ≤ 70")
-        for key in ("linear_scale", "automatic_maximum", "full_velocity_range"):
+        for key in ("linear_scale", "automatic_maximum", "full_velocity_range", "automatic_gain"):
             if not isinstance(config[key], bool):
                 raise ValueError(f"app.{key} must be a boolean")
 
@@ -327,6 +333,8 @@ class MIMORadar(ESPARGOSIQApplication):
         self._frequency = self._settings["frequency"] * 1e6
         self._captures = queue.Queue(maxsize=256)
         self._peak_dbfs = None
+        self._peak_hold = -math.inf
+        self._rx_gain = int(self._settings["rx_gain"])
         self._coverage = 0
         self._capturing = False
         self._callback = None
@@ -348,9 +356,9 @@ class MIMORadar(ESPARGOSIQApplication):
             if not board.transmit_authorized:
                 raise PermissionError(f"Enable transmit authorization on {board.host} before starting this demo.")
 
-        tx = self._pool.tx
+        tx = self._pool.iq_tx
         self._processor = MIMOProcessor(tx.positions.reshape(-1, 2), self._frequency, history=self._history, sample_rate=self._sampling.rate, range_maximum=self._settings["range_maximum"])
-        antennas = list(self._pool.antennas)
+        antennas = list(self._pool.sensors)
         self._tx_antennas = [antennas[i] for i in self._processor.tx_indices]
         self._rx_antennas = [antennas[i] for i in self._processor.rx_indices]
 
@@ -359,48 +367,49 @@ class MIMORadar(ESPARGOSIQApplication):
         rx_positions = []
         for antenna in self._rx_antennas:
             board_index, board = boards[antenna.host]
-            row, column = board.revision.antenna_id_to_row_col(antenna.antid)
+            row, column = board.revision.sensor_index_to_row_col(antenna.index)
             rx_positions.append((board_index, row, column))
         self._index = tuple(np.array(rx_positions).T)
 
         status(f"Configuring two transmitters and {len(self._rx_antennas)} receivers…")
         self.request_mode(self._pool)
-        self._pool.select(antennas=self._rx_antennas).configure(mode="iq_rx", frequency_hz=self._frequency, rx_gain=self._settings["rx_gain"])
-        decimation = next(key for key, rate in DECIM_TO_FS.items() if rate == self._sampling.rate)
-        self._pool.iq.apply_config(
-            {
-                "capture_path": "wifi",
-                "adc_decimation": decimation,
-                "filter_bw_mhz": 0,
-                "rf_switch": (3, 2)[self._rx_feed],
-                "trigger": {"mode": "interval"},
-            }
+        # Capture settings are shared by a board's receivers, so every sensor receives before the transmitters are selected.
+        self._pool.configure(
+            mode="iq_rx",
+            frequency_hz=self._frequency,
+            rx_gain=self._settings["rx_gain"],
+            capture_path="wifi",
+            sample_rate_hz=self._sampling.rate,
+            bandwidth_hz=0,
+            feed=("antenna_l", "antenna_r")[self._rx_feed],
         )
+        self._pool.configure(trigger={"mode": "interval"})
+        self._receivers = self._pool.select(sensors=self._rx_antennas)
 
-        self._transmitters = self._pool.select(antennas=self._tx_antennas)
+        self._transmitters = self._pool.select(sensors=self._tx_antennas)
         self._transmitters.configure(
             mode="iq_tx",
             frequency_hz=self._frequency,
             sample_rate_hz=int(RATE),
             rf_gain={"a": 2, "b": 0},
-            bandwidth_mhz=0,
-            output=("antenna_l", "antenna_r")[self._tx_feed],
+            bandwidth_hz=0,
+            feed=("antenna_l", "antenna_r")[self._tx_feed],
         )
         with tx.update(samples=self._processor.tx_samples):
             for antenna, waveform in zip(self._tx_antennas, pilots(self._sampling.rate)):
-                tx.signals.add(waveform=waveform, amplitude=self._settings["amplitude"], antennas=[antenna])
+                tx.signals.add(waveform=waveform, amplitude=self._settings["amplitude"], sensors=[antenna])
 
+        # Receivers, transmitters and the delay between them. Without arguments the pool chooses the transmitter method.
         tx_method = self._settings["tx_calibration"]
+        status(f"Calibrating RX, TX and TX–RX timing through Reference ({tx_method})…")
         if tx_method == "auto":
-            tx_method = self._default_tx_calibration(self._pool)
-        status(f"Calibrating RX and TX through Reference ({tx_method})…")
-        self._pool.calibrate(tx_method=tx_method)
+            self._pool.calibrate()
+        else:
+            self._pool.calibrate(espargos.IQMonitor() if tx_method == "monitor" else espargos.IQReciprocity(), espargos.IQTxRxLink())
+        self._pool.require_calibration("FR+FT+F-delay")
 
-        status("Measuring TX–RX timing through Reference…")
-        self._timing = self._pool.calibrate_tx_rx_delay()
-
-        self._pool.iq.apply_config({"trigger": {"mode": "accumulate", "vector_chunks": 1, "interval_chunks": self._sampling.accumulation_chunks}})
-        self._callback = self._pool.iq.add_accumulation_callback(self._capture)
+        self._receivers.configure(trigger={"mode": "accumulate", "vector_chunks": 1, "interval_chunks": self._sampling.accumulation_chunks})
+        self._callback = self._pool.iq_rx.measurements["accumulate"].subscribe(self._capture, accept_when=lambda w: w.coverage_consistent)
         self._set_running(True)
 
         status("Collecting the initial background…")
@@ -408,22 +417,26 @@ class MIMORadar(ESPARGOSIQApplication):
 
     def _use_calibration(self, calibration):
         """Update RX corrections and check that range zero is still valid."""
-        rx_calibration = calibration.select(antennas=self._rx_antennas, direction="rx")
-        tx_calibration = calibration.select(antennas=self._tx_antennas, direction="tx")
-        active = rx_calibration.merge(tx_calibration)
+        rx_calibration = calibration.select(sensors=self._rx_antennas, direction="rx")
+        tx_calibration = calibration.select(sensors=self._tx_antennas, direction="tx")
+        states = {c.state.sensor: c.state for g in rx_calibration.groups for c in g.corrections}
+        tx_states = {c.state.sensor: c.state for g in tx_calibration.groups for c in g.corrections}
+        if set(states) != set(self._rx_antennas) or set(tx_states) != set(self._tx_antennas):
+            raise RuntimeError("Calibration is no longer valid. Recalibrate the radar.")
 
-        self._timing = self._timing.for_calibration(active)
+        # The hardware delay that remains from each transmitter to the corrected receivers. Removing it puts range zero at the antennas.
+        rx_states = [states[a] for a in self._rx_antennas]
+        try:
+            self._tx_rx_delays = {a: calibration.tx_rx_offset(tx_states[a], rx_states)[0] for a in self._tx_antennas}
+        except espargos.CalibrationError as error:
+            raise RuntimeError(f"TX–RX timing is no longer valid. Recalibrate the radar. ({error})") from error
         frequencies = self._frequency + self._processor.offsets
-        tx_response = np.stack([self._timing.response(antenna, frequencies) for antenna in self._tx_antennas])
+        tx_response = np.exp(2j * np.pi * np.outer([self._tx_rx_delays[a] for a in self._tx_antennas], self._processor.offsets))
         # Each tone belongs to just one TX. Fold its range-zero correction
         # into the receiver equalizer once per calibration.
         timing_response = np.sum(tx_response * self._processor.masks, axis=0)
 
-        states = {c.state.antenna: c.state for g in rx_calibration.groups for c in g.corrections}
-        if set(states) != set(self._rx_antennas):
-            raise RuntimeError("RX calibration is no longer valid. Recalibrate the radar.")
-
-        self._calibration = active
+        self._calibration = rx_calibration.merge(tx_calibration)
         self._epochs = np.array([states[a].epoch for a in self._rx_antennas], np.uint64)
         rx_response = rx_calibration.response([states[a] for a in self._rx_antennas], frequencies)
         self._correction = (rx_response * timing_response).astype(np.complex64)
@@ -449,12 +462,12 @@ class MIMORadar(ESPARGOSIQApplication):
 
         # Drop the backlog collected while checking transmitter status.
         self._clear_history()
-        self.logger.info("TX–RX hardware delays (ns): %s", {str(a): round(d * 1e9, 3) for a, d in self._timing.delays_s.items()})
+        self.logger.info("TX–RX hardware delays (ns): %s", {str(a): round(d * 1e9, 3) for a, d in self._tx_rx_delays.items()})
 
     def _check_transmitters(self):
-        statuses = dict(zip(self._pool.hosts, self._pool.tx.read()))
+        statuses = dict(zip(self._pool.hosts, self._pool.iq_tx.read()))
         for antenna in self._tx_antennas:
-            state = CalibrationState.from_tx_status(antenna.host, statuses[antenna.host]["sensors"][antenna.antid])
+            state = CalibrationState.from_tx_status(antenna.host, statuses[antenna.host]["sensors"][antenna.index])
             if not self._calibration.covers([state]):
                 raise RuntimeError("TX timing changed. Recalibrate RX + TX.")
 
@@ -483,6 +496,7 @@ class MIMORadar(ESPARGOSIQApplication):
 
         peak = float(np.max(cluster.adc_peak[idx]))
         self._peak_dbfs = 20 * math.log10(peak / 512) if peak > 0 else -math.inf
+        self._peak_hold = max(self._peak_hold, self._peak_dbfs)
         self._coverage = float(counts[0, 0]) / self._processor.interval_chunks
         try:
             self._captures.put_nowait((cluster.source_chunk_start, iq))
@@ -492,7 +506,7 @@ class MIMORadar(ESPARGOSIQApplication):
     def _set_running(self, running):
         self._capturing = False
         if running:
-            self._use_calibration(self._pool.refresh_calibration())
+            self._use_calibration(self._pool.calibrations.snapshot)
             self._transmitters.start_transmission()
             self._check_transmitters()
             self._capture_boundary()
@@ -501,6 +515,33 @@ class MIMORadar(ESPARGOSIQApplication):
 
         self._clear_history()
         self._capturing = running
+        if running and self._settings["automatic_gain"]:
+            self._tune_gain()
+
+    def _set_gain(self, gain):
+        self._rx_gain = int(gain)
+        self._pool.select(sensors=self._rx_antennas).configure(rx_gain=self._rx_gain)
+
+    def _tune_gain(self, windows=24, timeout=3):
+        """Set the RX gain so that the strongest receiver's peak is just below full scale."""
+        for _ in range(6):
+            self._clear_history()
+            self._peak_hold = -math.inf
+            try:
+                for _ in range(windows):
+                    self._captures.get(timeout=timeout)
+            except queue.Empty as error:
+                raise RuntimeError("No coherent accumulated IQ while adjusting the RX gain. Check the array and recalibrate.") from error
+            peak = self._peak_hold
+            # A clipped peak says nothing about the level above full scale.
+            step = -4 if peak >= -0.3 else math.floor(self.GAIN_TARGET_DBFS - peak) if math.isfinite(peak) else 0
+            gain = min(max(self._rx_gain + step, 0), 76)
+            if gain == self._rx_gain:
+                break
+            self._set_gain(gain)
+            self._capture_boundary()
+        self._clear_history()
+        self.logger.info("RX gain %d, peak %.1f dBFS", self._rx_gain, self._peak_hold)
 
     def _clear_history(self):
         self._peak_dbfs = None
@@ -509,11 +550,12 @@ class MIMORadar(ESPARGOSIQApplication):
         self._processor.reset()
 
     def _capture_boundary(self):
-        # Advance the generation so buffered captures can be rejected.
-        self._pool.iq.apply_config({})
-        generations = {b.host: b.iq.get_config()["config_generation"] for b in self._pool.boards}
+        # Advance the generation so buffered captures can be rejected. An empty write changes no setting.
+        for board in self._pool.boards:
+            iq_control.set_config(board, {})
+        generations = {b.host: iq_control.get_config(b)["config_generation"] for b in self._pool.boards}
         self._generations = np.array([generations[a.host] for a in self._rx_antennas], np.uint32)
-        self._pool.iq.clear_chunks()
+        self._pool.iq_rx.clear_chunks()
 
     def _set_feed(self, direction, feed):
         if feed not in ("antenna_l", "antenna_r"):
@@ -522,9 +564,9 @@ class MIMORadar(ESPARGOSIQApplication):
         running = self._capturing
         self._capturing = False
         if direction == "tx":
-            self._transmitters.configure(output=feed)
+            self._transmitters.configure(feed=feed)
         elif direction == "rx":
-            self._pool.iq.apply_config({"rf_switch": 3 if feed == "antenna_l" else 2})
+            self._receivers.configure(feed=feed)
         else:
             raise ValueError("Select TX or RX")
         self._capture_boundary()
@@ -537,14 +579,14 @@ class MIMORadar(ESPARGOSIQApplication):
         running = self._capturing
         self._capturing = False
         if "amplitude" in changed:
-            with self._pool.tx.update():
-                for tx_signal in self._pool.tx.signals:
+            with self._pool.iq_tx.update():
+                for tx_signal in self._pool.iq_tx.signals:
                     tx_signal.amplitude = config["amplitude"]
             if not running:
                 self._transmitters.stop_transmission()
             self._check_transmitters()
-        if "rx_gain" in changed:
-            self._pool.select(antennas=self._rx_antennas).configure(rx_gain=int(config["rx_gain"]))
+        if changed & {"rx_gain", "automatic_gain"} and not config["automatic_gain"]:
+            self._set_gain(config["rx_gain"])
         for direction in ("tx", "rx"):
             if direction + "_feed" in changed:
                 self._set_feed(direction, ("antenna_l", "antenna_r")[int(config[direction + "_feed"])])
@@ -552,7 +594,7 @@ class MIMORadar(ESPARGOSIQApplication):
         if changed & {"integration_time", "range_maximum"}:
             previous = self._processor
             self._processor = MIMOProcessor(
-                self._pool.tx.positions.reshape(-1, 2),
+                self._pool.iq_tx.positions.reshape(-1, 2),
                 self._frequency,
                 history=self._history,
                 sample_rate=self._sampling.rate,
@@ -563,11 +605,15 @@ class MIMORadar(ESPARGOSIQApplication):
             self._capture_boundary()
         self._clear_history()
         self._capturing = running
+        # The level at the receivers follows the transmit amplitude and the feeds.
+        if running and config["automatic_gain"] and changed & {"automatic_gain", "amplitude", "tx_feed", "rx_feed"}:
+            self._tune_gain()
 
     def _headroom_text(self):
         if self._peak_dbfs is None:
             return "Est. RX headroom: —"
-        return f"Est. RX headroom {-self._peak_dbfs:.1f} dB (peak {self._peak_dbfs:.1f} dBFS)"
+        gain = f"RX gain {self._rx_gain}{' (automatic)' if self._settings['automatic_gain'] else ''}"
+        return f"{gain} · Est. RX headroom {-self._peak_dbfs:.1f} dB (peak {self._peak_dbfs:.1f} dBFS)"
 
     def _next_frame(self, timeout=1):
         index, iq = self._captures.get(timeout=timeout)
@@ -581,7 +627,7 @@ class MIMORadar(ESPARGOSIQApplication):
         if pool is not None:
             try:
                 if self._callback is not None:
-                    pool.iq.remove_accumulation_callback(self._callback)
+                    self._callback.close()
             finally:
                 pool.close()
 

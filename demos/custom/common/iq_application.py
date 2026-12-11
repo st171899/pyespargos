@@ -4,7 +4,7 @@
 
 IQController runs Pool configuration and calibration calls without blocking
 QML. Receiver-specific controls, such as capture triggers and reference tones,
-use Pool.iq. ESPARGOSIQApplication connects these controls to the common shell.
+use Pool.iq_rx. ESPARGOSIQApplication connects these controls to the common shell.
 """
 
 import json
@@ -18,11 +18,8 @@ import PyQt6.QtCore
 from demos.custom.common.application import ESPARGOSApplication
 from demos.custom.common.radar_trigger import demo_iq_config, set_iq_config
 
-from espargos import Antenna, Pool, iq_tone
-from espargos.iq_cluster import CHUNK_SAMPLES
-from espargos.iq_packet import DECIM_TO_FS
-from espargos.iq_rx_stream import receive_sample_rate
-from espargos.iq_receiver import IQReceiver, iq_receiver_config
+from espargos import CHUNK_SAMPLES, IQReceiver, Pool
+from espargos.iq import control as iq_control
 
 __all__ = ["ESPARGOSIQApplication", "IQController"]
 
@@ -55,13 +52,13 @@ class IQController(PyQt6.QtCore.QObject):
     ):
         super().__init__(parent)
         self.pool = pool
-        self.receiver = pool.iq
+        self.receiver = pool.iq_rx
         self._sync_operation = sync_operation
         self._config_operation = config_operation
         self.logger = logger if logger is not None else logging.getLogger("pyespargos.iq_application")
         # GUI toggle: apply the fine calibration to displayed data
         self.apply_calibration = False
-        self._correction_cache = {}
+        self._correction_capture = None
         # reference-tone control: coalescing worker so the controller RPC never
         # blocks the GUI thread and rapid slider/field edits collapse to the last
         self._tone_state_lock = threading.Lock()
@@ -71,8 +68,7 @@ class IQController(PyQt6.QtCore.QObject):
         self._reference_busy = False
         self._sync_needed = True
         self.capture_valid = None
-        self.receiver.add_callback(self._observe_capture)
-        self.receiver.add_accumulation_callback(self._observe_capture)
+        self.receiver.measurements.subscribe(self._observe_capture)
 
     @PyQt6.QtCore.pyqtProperty(bool, notify=referenceBusyChanged)
     def referenceBusy(self):
@@ -89,23 +85,17 @@ class IQController(PyQt6.QtCore.QObject):
 
     def _observe_capture(self, capture):
         if not self._reference_busy:
-            valid = self.receiver.calibration_applies_to(capture)
+            valid = self.receiver.reference_id(capture) is not None
+            if valid:
+                self._correction_capture = capture
             self.capture_valid = valid
             self._set_sync_needed(not valid)
 
     def _check_calibration_config(self, config):
-        center = self.receiver.calibration_center_frequency
-        rate = self.receiver.calibration_sample_rate
-        frequencies = [r.get("rf_freq_hz", center) for r in config.get("receivers", [])]
-        frequencies.append(config.get("rf_freq_hz", center))
-        capture_rate = rate
-        if config.get("trigger", {}).get("mode") == "downsample" or "adc_decimation" in config:
-            capture_rate = receive_sample_rate(config)
-        elif "bluetooth_sample_rate_hz" in config:
-            capture_rate = config["bluetooth_sample_rate_hz"]
-        if self.receiver.calibration is None or any(f != center for f in frequencies) or capture_rate != rate:
-            self.capture_valid = False
-            self._set_sync_needed(True)
+        corrections = self.pool.calibrations.select(mode="iq_rx").groups
+        if not corrections or "rf_freq_hz" in config or "adc_decimation" in config:
+            self.capture_valid = None
+            self._correction_capture = None
 
     def _begin_reference(self):
         if self._reference_busy:
@@ -118,7 +108,7 @@ class IQController(PyQt6.QtCore.QObject):
         return True
 
     def _end_reference(self, succeeded):
-        self._correction_cache = {}
+        self._correction_capture = None
         self._set_sync_needed(not succeeded)
         self._reference_busy = False
         self.calibrationChanged.emit()
@@ -136,34 +126,10 @@ class IQController(PyQt6.QtCore.QObject):
             if self._config_operation is not None:
                 self._config_operation(config)
             else:
-                capture = dict(config)
-                radio = {}
-                for source, target in (("rf_freq_hz", "frequency_hz"), ("rx_gain", "rx_gain"), ("gain_mode", "gain_mode")):
-                    if source in capture:
-                        radio[target] = capture.pop(source)
-                if isinstance(radio.get("gain_mode"), int):
-                    radio["gain_mode"] = ("auto", "manual", "expert")[radio["gain_mode"]]
-                if "adc_decimation" in capture:
-                    radio["sample_rate_hz"] = DECIM_TO_FS[capture.pop("adc_decimation")]
-                if "rf_switch" in capture:
-                    radio["input"] = ("isolated", "reference", "antenna_r", "antenna_l")[capture.pop("rf_switch")]
-                if radio:
-                    receivers = [Antenna(board.host, a) for board in self.receiver.boards for a, mode in enumerate(board.iq.get_config()["modes"]) if mode == "iq_rx"]
-                    if receivers:
-                        self.pool.select(antennas=receivers).configure(**radio)
-                trigger = capture.get("trigger", {})
-                if trigger.get("mode") == "radar":
-                    capture.pop("trigger")
-                    if capture:
-                        self.receiver.apply_config(capture)
-                    errors = self.receiver._fanout(lambda board: set_iq_config(board, {"trigger": trigger}))
-                    failures = [f"{board.host}: {error}" for board, error in zip(self.receiver.boards, errors) if error is not None]
-                    if failures:
-                        raise RuntimeError("set_iq_control failed on " + "; ".join(failures))
-                elif capture:
-                    self.receiver.apply_config(capture)
+                for board in self.receiver.boards:
+                    set_iq_config(board, config)
             self._check_calibration_config(config)
-            self._correction_cache.clear()
+            self._correction_capture = None
             self.configChanged.emit(config)
         except Exception as e:
             self.logger.error(f"set_iq_control failed: {e}")
@@ -171,7 +137,7 @@ class IQController(PyQt6.QtCore.QObject):
     @PyQt6.QtCore.pyqtSlot(result=str)
     def get_config_json(self):
         try:
-            config = demo_iq_config(self.receiver.get_config())
+            config = demo_iq_config(iq_control.get_config(self.receiver.boards[0]))
             self._check_calibration_config(config)
             self.configChanged.emit(config)
             return json.dumps(config)
@@ -225,20 +191,14 @@ class IQController(PyQt6.QtCore.QObject):
         """Per-fftshifted-bin correction for (board, firmware antenna id) at
         FFT size n, from the pool's stored calibration; None if not
         calibrated."""
-        if self._sync_needed:
+        capture = self._correction_capture
+        if self._sync_needed or capture is None:
             return None
-        model = self.receiver.calibration
-        if model is not getattr(self, "_correction_model", None):
-            self._correction_cache.clear()
-            self._correction_model = model
-        corrections = self._correction_cache.get(n)
-        if corrections is None:
-            corrections = self.receiver.cal_correction(n)
-            if corrections is None:
-                return None
-            self._correction_cache[n] = corrections
-        row, col = self.receiver.boards[board_index].revision.antenna_id_to_row_col(antenna_id)
-        return corrections[board_index, row, col]
+        row, col = self.receiver.boards[board_index].revision.sensor_index_to_row_col(antenna_id)
+        correction = self.receiver._weights(capture, n)
+        if correction is None or not np.isfinite(correction[board_index, row, col, 0]):
+            return None
+        return correction[board_index, row, col]
 
     def display_correction(self, board_index, antenna_id, n=CHUNK_SAMPLES):
         """:meth:`cal_correction` gated by the apply-calibration GUI toggle —
@@ -283,28 +243,16 @@ class IQController(PyQt6.QtCore.QObject):
                 self.toneChanged.emit()
 
     def _apply_tone_request(self, mode, freq_mhz, atten_db):
-        if mode == "off":
-            self.receiver.set_reference_tone(enable=False)
-            return
-        backoff = int(round(max(0.0, min(atten_db, 20.0)) * 4))
-        freq_hz = freq_mhz * 1e6
-        if mode == "iq":
-            if not 2310e6 <= freq_hz <= 2640e6:
-                raise ValueError("Reference noise requires 2310–2640 MHz")
-            self.receiver.master_board.iq.set_reference("iq", freq_hz, backoff)
-        elif freq_hz <= iq_tone.TONE_MAX_HZ:
-            self.receiver.set_reference_tone(freq_hz, backoff_qdb=backoff)
+        signal = {"off": "off", "cw": "tone", "iq": "noise"}[mode]
+        if signal == "off":
+            self.pool.reference.configure(signal)
         else:
-            cap, f_expected, approximate = self.receiver.place_highband_tone(freq_hz, backoff_qdb=backoff)
-            if approximate:
-                self.logger.info(f"high-band tone at ~{f_expected:.0f} MHz (cap {cap}, target {freq_hz/1e6:.0f}; wandering band, drifts ±10+ MHz, read exact frequency off the waterfall)")
-            else:
-                self.logger.info(f"high-band tone at ~{f_expected:.0f} MHz (cap {cap}, target {freq_hz/1e6:.0f})")
+            self.pool.reference.configure(signal, frequency_hz=freq_mhz * 1e6, backoff_db=max(0.0, min(atten_db, 20.0)))
 
     @PyQt6.QtCore.pyqtSlot(result=str)
     def tone_get_json(self):
         try:
-            return json.dumps(self.receiver.get_reference_tone())
+            return json.dumps(iq_control.get_reference(self.pool.reference.board))
         except Exception as e:
             self.logger.error(f"get_reference failed: {e}")
             return "{}"
@@ -339,7 +287,7 @@ class ESPARGOSIQApplication(ESPARGOSApplication):
     def _create_receiver(self, owner) -> IQReceiver:
         self.request_mode(owner)
         owner.configure(mode="iq_rx")
-        return owner.iq
+        return owner.iq_rx
 
     def _calibration_message(self):
         controller = getattr(self, "iqcontrol", None)

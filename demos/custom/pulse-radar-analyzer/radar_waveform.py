@@ -3,7 +3,7 @@
 from dataclasses import replace
 
 import numpy as np
-from espargos.waveforms import CW, IQSamples, TwoTone
+from espargos.iq.tx.waveforms import CW, IQSamples, TwoTone
 from demos.custom.common.iq_calibration import DAC_RATE_HZ
 from demos.custom.common.iq_tx_waveform import synthesized_waveform
 

@@ -17,6 +17,7 @@ from demos.common.application import CombinedArrayMixin
 
 class EspargosDemoStochasticFading(CSIBacklogMixin, CombinedArrayMixin, SingleCSIFormatMixin, ESPARGOSWiFiApplication):
     REQUIRES_LAYOUT = False
+    REQUIRES_SHARED_CLOCK = False
     RAYLEIGH_SIGMA = 1.0 / np.sqrt(2.0)
     DEFAULT_X_MAX = 4.0
     AXIS_SMOOTHING = 0.15
@@ -36,21 +37,17 @@ class EspargosDemoStochasticFading(CSIBacklogMixin, CombinedArrayMixin, SingleCS
         "fit_model": "rayleigh",
     }
 
+    backlog_delivery = "final"
+
     def __init__(self, argv):
         parser = argparse.ArgumentParser(
             description="ESPARGOS Demo: Accumulate the magnitude distribution of a single CSI coefficient",
             add_help=False,
         )
         parser.add_argument("--no-calib", default=False, help="Do not calibrate", action="store_true")
-        parser.add_argument(
-            "--csi-completion-timeout",
-            type=float,
-            default=0.2,
-            help="Time after which CSI cluster is considered complete even if not all antennas have provided data. Set to zero to disable processing incomplete clusters.",
-        )
         super().__init__(argv, argparse_parent=parser)
 
-        self.initialize_pool(calibrate=not self.args.no_calib, backlog_cb_predicate=self._partial_cluster_predicate)
+        self.initialize_pool(calibrate=not self.args.no_calib)
 
         self._samples = np.empty(0, dtype=np.float32)
         self._backlog_cursor = 0
@@ -150,13 +147,6 @@ class EspargosDemoStochasticFading(CSIBacklogMixin, CombinedArrayMixin, SingleCS
         self.sampleCountChanged.emit()
         self.sampleProgressChanged.emit()
 
-    def _partial_cluster_predicate(self, cluster):
-        completion = cluster.completion
-        timeout_condition = False
-        if self.args.csi_completion_timeout > 0:
-            timeout_condition = np.sum(completion) >= 2 and cluster.age > self.args.csi_completion_timeout
-        return bool(np.all(completion) or timeout_condition)
-
     def _normalized_samples(self):
         return self._samples / max(self.normalizationScale, 1e-12)
 
@@ -233,14 +223,14 @@ class EspargosDemoStochasticFading(CSIBacklogMixin, CombinedArrayMixin, SingleCS
         if not len(csi_new):
             return
 
-        espargos.csi_processing.remove_mean_sto(csi_new)
+        espargos.wifi.processing.remove_mean_sto(csi_new)
         if key == "ht40":
-            espargos.csi_processing.interpolate_ht40ltf_gap(csi_new)
+            espargos.wifi.processing.interpolate_ht40ltf_gap(csi_new)
         elif key == "ht20":
-            espargos.csi_processing.interpolate_ht20ltf_gap(csi_new)
+            espargos.wifi.processing.interpolate_ht20ltf_gap(csi_new)
         elif key == "he20":
-            espargos.csi_processing.interpolate_he20ltf_gaps(csi_new)
-        csi_new = espargos.csi_processing.scale_csi_by_reported_gain(csi_new, rx_gain, fft_gain)
+            espargos.wifi.processing.interpolate_he20ltf_gaps(csi_new)
+        csi_new = espargos.wifi.processing.scale_csi_by_reported_gain(csi_new, rx_gain, fft_gain)
 
         magnitudes = np.abs(csi_new).reshape(-1)
         magnitudes = magnitudes[np.isfinite(magnitudes)]

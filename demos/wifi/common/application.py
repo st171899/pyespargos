@@ -2,7 +2,7 @@
 
 import PyQt6.QtCore
 
-import espargos.csi_processing
+import espargos.wifi.processing
 
 import numpy as np
 import copy
@@ -11,6 +11,7 @@ from demos.common.config_manager import ConfigManager, deep_update
 from demos.wifi.common.csi_backlog_settings import CSIBacklogSettings
 from demos.wifi.common.wifi_transceiver_drawer import WiFiTransceiverDrawer
 from demos.common.application import ESPARGOSApplication
+from espargos.wifi.native import control as wifi_control
 
 
 class CSIApplication(ESPARGOSApplication):
@@ -81,8 +82,11 @@ class ESPARGOSWiFiApplication(CSIApplication):
         for board in owner.boards:
             if board.api_version[0] >= 4:
                 # These demos use one channel per board. Clear overrides left
-                # by an application using independently tuned antennas.
-                board.wifi_rx.set_channel_overrides({"override_active": False})
+                # by an application using independently tuned sensors. A common
+                # channel is kept: it is what the receiver drawer last selected.
+                channels = wifi_control.get_channel_overrides(board)
+                if channels["override_active"] and len(set(zip(channels["channel-primary"], channels["channel-secondary"]))) > 1:
+                    wifi_control.set_channel_overrides(board, {"override_active": False})
         pool = owner.wifi
         pool.gain_phase_compensation = bool(self.get_initial_config("pool", "gain_phase_compensation", default=True))
         return pool
@@ -114,7 +118,7 @@ class ESPARGOSWiFiApplication(CSIApplication):
         self._measuring_reference = True
         self.progressChanged.emit()
         try:
-            self.pool.calibrate(**settings)
+            self.pool.calibrate(espargos.WiFiReference(**settings))
         finally:
             self._measuring_reference = False
             self.progressChanged.emit()
@@ -134,12 +138,14 @@ class ESPARGOSWiFiApplication(CSIApplication):
     def _on_pool_calibration_finished(self, success: bool, _error_message: str):
         self.progressChanged.emit()
         if hasattr(self, "backlog"):
-            self.backlog.apply_calibration = bool(success and self.receiver.calibration is not None)
+            self.backlog.apply_calibration = bool(success)
             self.backlog.clear()
 
 
 class CSIBacklogMixin:
     """Create the CSI backlog and expose its settings to the demo."""
+
+    backlog_delivery = "updates"
 
     def _extend_default_config(self, config):
         super()._extend_default_config(config)
@@ -163,10 +169,11 @@ class CSIBacklogMixin:
         available = espargos.CSIBacklog.fields_for(self.receiver)
         defaults = espargos.CSIBacklog.default_fields_for(self.receiver)
         self.backlog = espargos.CSIBacklog(
-            self.receiver,
+            self.receiver.measurements,
+            delivery=self.backlog_delivery,
             fields={field for field in available if config["fields"].get(field, field in defaults)},
             size=config["size"],
-            callback_predicate=backlog_cb_predicate,
+            accept_when=backlog_cb_predicate,
             apply_calibration=calibrate,
         )
         self.backlog_settings.set_backlog(self.backlog)
@@ -216,12 +223,21 @@ class SingleCSIFormatMixin:
         best_format = max(self.CSI_FORMATS, key=counts.get)
         return best_format if counts[best_format] > 0 else default
 
-    def get_backlog_csi(self, *additional_keys: str, allow_incomplete: bool = False, remove_global_sto=True, return_format: bool = False) -> np.ndarray | tuple[np.ndarray, ...] | None:
+    @staticmethod
+    def _interpolate_gaps(csi_key, csi_backlog):
+        if csi_key == "ht40":
+            espargos.wifi.processing.interpolate_ht40ltf_gap(csi_backlog)
+        elif csi_key == "ht20":
+            espargos.wifi.processing.interpolate_ht20ltf_gap(csi_backlog)
+        elif csi_key == "he20":
+            espargos.wifi.processing.interpolate_he20ltf_gaps(csi_backlog)
+
+    def get_backlog_csi(self, *additional_keys: str, allow_incomplete: bool = False, remove_global_sto=True, interpolate_gaps: bool = True, return_format: bool = False) -> np.ndarray | tuple[np.ndarray, ...] | None:
         """
         Retrieve latest CSI datapoints from backlog for the selected preamble format.
 
         Returns None if backlog does not exist (yet), is empty, or data is otherwise unavailable.
-        Automatically interpolates gaps for HT20/HT40 formats.
+        By default, interpolates gaps for HT20, HT40 and HE20.
 
         :param additional_keys: Additional backlog keys to retrieve alongside the CSI data.
         :param allow_incomplete: If True, keep CSI datapoints with at least one antenna with valid CSI and
@@ -230,6 +246,7 @@ class SingleCSIFormatMixin:
             the CSI cluster predicate can create incomplete clusters (timeout or accepting non-full completion state).
         :param remove_global_sto: If True, remove global STO from CSI data by re-centering the cluster on the mean STO.
             This should be true unless you want to do processing across multiple subsequent CSI datapoints where the global STO would be relevant.
+        :param interpolate_gaps: Disable when the caller will interpolate after its own timing correction.
         :param return_format: If true, include the concrete preamble format used
             for this readback as the first returned tuple element.
         :return: CSI array if no additional keys, tuple of (csi, *additional) if keys specified,
@@ -251,15 +268,18 @@ class SingleCSIFormatMixin:
 
         # Apply STO removal if requested
         if remove_global_sto:
-            espargos.csi_processing.remove_mean_sto(csi_backlog)
+            groups = [[self.pool.hosts.index(host) for host in group.hosts] for group in self.pool.clock_groups]
+            if len(groups) == 1:
+                espargos.wifi.processing.remove_mean_sto(csi_backlog)
+            else:
+                # Independent clock groups detect a packet at different instants, so each has its own timing offset.
+                for boards in groups:
+                    part = csi_backlog[:, boards]
+                    espargos.wifi.processing.remove_mean_sto(part)
+                    csi_backlog[:, boards] = part
 
-        # Interpolate DC subcarrier gap for HT formats
-        if csi_key == "ht40":
-            espargos.csi_processing.interpolate_ht40ltf_gap(csi_backlog)
-        elif csi_key == "ht20":
-            espargos.csi_processing.interpolate_ht20ltf_gap(csi_backlog)
-        elif csi_key == "he20":
-            espargos.csi_processing.interpolate_he20ltf_gaps(csi_backlog)
+        if interpolate_gaps:
+            self._interpolate_gaps(csi_key, csi_backlog)
 
         # Handle data containing NaN values (from incomplete CSI clusters)
         if np.any(np.isnan(csi_backlog)):

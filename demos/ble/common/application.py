@@ -11,7 +11,20 @@ from demos.common.latest_worker import LatestWorker
 from demos.ble.common.controller import BLEController
 from demos.ble.common.advertisers import Advertisers, advertiser_record
 from espargos import BufferPolicy
-from espargos.ble_receiver import BLECalibrationError
+from espargos.ble.receiver import BLECalibrationError
+
+
+def board_views(cluster):
+    """One view of the packet per board that reported it, as ``(board index, view)``.
+
+    A packet's cluster spans every board that received it. These demos treat
+    each board as an array of its own and combine the results afterwards.
+    """
+    expected = getattr(cluster, "expected", np.ones(cluster.shape, bool))
+    for board in cluster.boards:
+        mask = np.zeros(cluster.shape, bool)
+        mask[board] = True
+        yield board, cluster.snapshot(mask, expected)
 
 
 class ESPARGOSBluetoothApplication(ESPARGOSApplication):
@@ -44,6 +57,7 @@ class ESPARGOSBluetoothApplication(ESPARGOSApplication):
         self.controller.operationStarted.connect(self._clear)
         self.controller.configChanged.connect(self._receiver_config_changed)
         self.controller.stateChanged.connect(self.progressChanged)
+        self.controller.stateChanged.connect(self._report_startup_failure)
         self.receiver = None
         self._worker = LatestWorker(self._process)
         extra_context = self._initialize_display()
@@ -69,8 +83,8 @@ class ESPARGOSBluetoothApplication(ESPARGOSApplication):
     def _connected(self):
         self.receiver = self.controller.receiver
         self.receiver.settle_timeout = 0.05
-        self.receiver.add_callback(self._discover, lambda c: True)
-        self.receiver.add_callback(self._measure, include_partial=True)
+        self.receiver.measurements.subscribe(on_first=self._discover)
+        self.receiver.measurements.subscribe(self._measure)
         self.ready = True
         self.initComplete.emit()
 
@@ -105,26 +119,31 @@ class ESPARGOSBluetoothApplication(ESPARGOSApplication):
         identity = packet.address_type + ":" + (packet.advertiser or "")
         if self.controller.busy or cluster.is_calibration or not packet.is_advertisement or self._selected not in (identity, packet.advertiser) or np.count_nonzero(np.isfinite(cluster.rx_gain)) < self.appconfig.get("min_antennas"):
             return
-        self._worker.submit((identity, cluster.board_index), (cluster, time.monotonic() - cluster.age))
+        self._worker.submit((identity, cluster.boards), (cluster, time.monotonic() - cluster.age))
 
     def _process(self, item):
         cluster, received = item
         if received < self._after or time.monotonic() - received >= self.appconfig.get("backlog", "max_age"):
             return
-        try:
-            response = self.process_cluster(cluster)
-        except (BLECalibrationError, ValueError) as error:
-            self.errorOccurred.emit(str(error), received)
-            return
-        if response is not None:
-            self.responseArrived.emit(response, received)
+        for board, view in board_views(cluster):
+            try:
+                response = self.process_cluster(view, board)
+            except (BLECalibrationError, ValueError) as error:
+                self.errorOccurred.emit(str(error), received)
+                continue
+            if response is not None:
+                self.responseArrived.emit(response, received)
 
     def _report_error(self, message, received):
         if received >= self._after and not self.controller.busy:
             self.controller.report_error(message)
 
-    def process_cluster(self, cluster):
-        """Compute one display result on the worker thread."""
+    def packet_iq(self, cluster):
+        receiver = self.controller.receiver
+        return receiver.apply_calibration(cluster) if self.appconfig.get("calibrated") else receiver.packet_iq(cluster)
+
+    def process_cluster(self, cluster, board):
+        """Compute the display result of one board's view of a packet on the worker thread."""
         raise NotImplementedError
 
     def _received(self, response, received):
@@ -157,6 +176,14 @@ class ESPARGOSBluetoothApplication(ESPARGOSApplication):
 
     def _startup_pending(self):
         return self.controller.busy and not self.controller.ready
+
+    def _report_startup_failure(self):
+        """Show the error of a connection attempt that ended without a receiver."""
+        controller = self.controller
+        if controller.ready or controller.busy or self._startup_error or controller.status in ("", "Not connected"):
+            return
+        self._startup_error = controller.status
+        self.startupErrorChanged.emit()
 
     def _calibration_message(self):
         return self.controller.status if self.controller.calibrating else ""

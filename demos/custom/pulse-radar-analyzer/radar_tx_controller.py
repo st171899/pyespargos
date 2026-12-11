@@ -4,9 +4,8 @@ import copy
 from types import SimpleNamespace
 from pathlib import Path
 from demos.custom.common.iq_tx_waveform import load_iq
-from radar_tx import beam_direction
 from radar_waveform import prepare_beam, prepare_source, pulse_timing, source_sample_counts
-from espargos.waveforms import IQSamples
+from espargos.iq.tx.waveforms import IQSamples
 import numpy as np
 from PyQt6.QtCore import pyqtSlot
 from demos.custom.common.iq_tx_controller import IQTxController
@@ -132,8 +131,11 @@ class RadarTxController(IQTxController):
 
     def _store_directions(self):
         beams = copy.deepcopy(self.data["beams"][: self.data["count"]])
-        first = beam_direction(beams[0])
-        self.radar._tx_settings.update(beams=beams, tx_azimuth=-first.azimuth_deg, tx_elevation=first.elevation_deg, tx_squint=first.squint)
+        first = beams[0]
+        u, v = first["u"], first["v"]
+        azimuth = np.degrees(np.arctan2(u, np.sqrt(max(0, 1 - u * u - v * v))))
+        elevation = np.degrees(np.arcsin(np.clip(v, -1, 1)))
+        self.radar._tx_settings.update(beams=beams, tx_azimuth=-azimuth, tx_elevation=elevation, tx_squint=first["squint"])
         return beams
 
     def _apply_steering(self, beams, retry=True):

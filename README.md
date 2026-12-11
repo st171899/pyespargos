@@ -12,12 +12,12 @@ You can power and control the array over Ethernet (PoE) or USB-C and combine mul
 
 With *pyespargos*, you can
 
-* **Measure Wi-Fi channels.** Extract phase-coherent channel state information (CSI) across antennas and arrays in real time from received 802.11g/n/ax packets. Supported training fields include L-LTF, HT-LTF (20 and 40 MHz), and HE-LTF.
-* **Receive Bluetooth LE packets.** Discover advertisers, record packet I/Q samples, and estimate the direction of arrival using the same packet received at multiple antennas. See [Bluetooth LE reception](docs/ble-reception.rst).
-* **Capture raw I/Q samples.** Record synchronized complex baseband samples from all antennas for non-Wi-Fi signals and radar measurements. See [ESP-SDR](https://espargos.net/espsdr/).
+* **Measure Wi-Fi channels.** Extract phase-coherent channel state information (CSI) across sensors and arrays in real time from received 802.11g/n/ax packets. Supported training fields include L-LTF, HT-LTF (20 and 40 MHz), and HE-LTF.
+* **Receive Bluetooth LE packets.** Discover advertisers, record packet I/Q samples, and estimate the direction of arrival using the same packet received at multiple sensors. See [Bluetooth LE reception](docs/ble-reception.rst).
+* **Capture raw I/Q samples.** Record synchronized complex baseband samples from all sensors for non-Wi-Fi signals and radar measurements. See [ESP-SDR](https://espargos.net/espsdr/).
 * **Transmit waveforms.** With transmit authorization, you can schedule Wi-Fi packets, replay stored I/Q waveforms, or stream live samples and digital symbols for beamforming. See [I/Q transmit streaming](docs/iq-transmit-streaming.rst).
 
-The library communicates with the controller, groups measurements across sensors and boards, and calibrates phase and timing. It also provides array-processing utilities for tasks such as angle-of-arrival estimation.
+The library communicates with the controller, groups measurements across sensors and boards, and calibrates phase and timing. The [direction-finding guide](docs/beamforming.rst) shows how to estimate a bearing from one Wi-Fi packet or integrate raw I/Q bursts to locate a weak source.
 The [documentation](https://espargos.net/docs/) includes runnable examples and the API reference.
 
 <p align="center"><a href="https://espargos.net/espargos-one/"><img src="img/espargos-one-banner.svg" width="900" alt="ESPARGOS One: Digital Phased Array for 2.4 GHz"></a></p>

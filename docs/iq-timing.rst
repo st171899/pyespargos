@@ -1,151 +1,202 @@
 .. _calibration-range-zero:
 
-IQ timing and range zero
-========================
+TX–RX delay and range zero
+==========================
 
-RX calibration aligns receivers with one another. TX calibration does the
-same for transmitters. Neither determines the remaining hardware delay
-between TX and RX. Measuring it separately lets us distinguish hardware delay
-from the signal's travel time along the measured path.
-:meth:`pool.calibrate_tx_rx_delay() <espargos.pool.Pool.calibrate_tx_rx_delay>` sends its own probes through
-the selected path, then restores the application waveforms and settings.
-The default is the reference network. Antenna paths are also supported.
+A radar measures distance from the time a signal needs to travel to a
+target and back. The measured time also contains the delay of the
+transmit and receive hardware. Unless that part is known, every distance
+is off by the same unknown amount, and zero on the range axis is not at
+the antenna.
+
+RX calibration aligns the receivers with one another, and TX calibration
+does the same for the transmitters. Neither tells how late a transmitter
+is relative to the receivers. A **TX–RX link** measurement does. The
+transmitting sensors send probes over a path of known length, and the
+known travel time is subtracted from the measured one. It exists for IQ
+sensors as :class:`IQTxRxLink <espargos.iq.calibration_procedures.IQTxRxLink>` and
+for WiFi sensors as :class:`WiFiTxRxLink <espargos.wifi.calibration_procedures.WiFiTxRxLink>`.
+Both restore all settings and waveforms afterwards.
+
+:meth:`pool.calibrate() <espargos.pool.SensorSelection.calibrate>` runs
+the link after it has calibrated the receivers and the transmitters. The
+pool then knows the delay from every transmitter to every receiver, which
+is calibration level ``"F-delay"``, see :ref:`calibration-levels`.
 
 .. code-block:: python
 
-   pool.calibrate(tx_method="monitor")       # or "reciprocity"
-   timing = pool.calibrate_tx_rx_delay()
+   pool.calibrate()
+   pool.require_calibration("FR+FT+F-delay")
 
-   hardware_delay_s = timing.delays_s[transmitter]
+   hardware_delay_s = pool.calibrations.tx_rx_delay(transmitter, receivers)
    propagation_delay_s = measured_delay_s - hardware_delay_s
 
-Select one RX calibration group and one TX calibration group. Both must
-belong to the same :doc:`clock group <clock-groups>` and use the same frequency.
-Prepare the TX buffers and :doc:`calibrate the antennas <calibration>` first. Sensors within
-each group share a phase reference. Timing probes temporarily use 80 MSa/s
-reception, then restore the selected RX rate and application waveforms.
-The TX replay length stays unchanged. For buffers longer than 1024 samples,
-the probe repeats every 1024 samples. The reference path must be shorter than
-this probe period to avoid ambiguous delays. Changing the TX replay length
-invalidates the old calibration.
-``transmitter`` is an :class:`Antenna <espargos.calibration.Antenna>` from the TX selection.
+``transmitter`` is a :class:`Sensor <espargos.calibration.Sensor>` and
+``receivers`` a selection of the receiving sensors.
+:meth:`tx_rx_delay() <espargos.calibration.CalibrationStore.tx_rx_delay>`
+returns the delay that remains from that transmitter to the receivers once
+their receive corrections are applied. It raises
+:class:`CalibrationError <espargos.calibration.CalibrationError>` when no
+measurement relates the two sides.
 
-Use :meth:`pool.select(antennas=...).calibrate_tx_rx_delay() <espargos.pool.AntennaSelection.calibrate_tx_rx_delay>` to measure a subset,
-including both TX and RX sensors. Below 80 MSa/s, include all active RX sensors
-on each affected board because the RX rate is shared. Independent groups need
-separate timing records.
+The pool stores the measurement as relations in ``pool.calibrations``, see
+:ref:`calibration-relations`. They stay valid for as long as the sensors
+they name keep their hardware state. The carrier phase between TX and RX
+is not measured.
 
-The reference path must provide coupling between sensor ports. We subtract
-the modeled delays of board traces and configured cables. Any splitter or
-cable delay missing from that model remains a range error.
+The path
+--------
 
-For an antenna path, supply its propagation delay explicitly::
+By default, the probes travel through the reference network from one
+sensor to another. The SDK subtracts the delays of the board traces and of
+the reference cables from the layout file. A splitter or cable that is
+missing from that model remains as a range error.
 
-   timing = pool.calibrate_tx_rx_delay(
+For a path over the antennas, supply the travel time of each link
+yourself. Use the one-way distance between the two antennas::
+
+   from espargos import IQTxRxLink
+
+   link = IQTxRxLink(
        path="antenna_r",
-       reference_delays_s={(tx, rx): path_delay_s for tx in tx_antennas
-                           for rx in rx_antennas},
+       known_delays_s={(tx, rx): distance_m[tx, rx] / 299_792_458
+                       for tx in tx_sensors for rx in rx_sensors},
    )
+   pool.calibrate(link)
 
-Timing between already calibrated groups
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+With ``method="per_tx"``, the default, each transmitter gets its own delay.
+``method="group"`` assigns one common delay to all transmitters. Use it
+when the transmitters are already aligned with one another and only some
+links have a known length.
 
-Suppose 32 transmitters already share a calibrated replay time origin and 32
-receivers share a calibrated capture time origin. The remaining quantity for
-range zero is the delay between these origins. A pilot measures that delay
-plus its propagation time. On an antenna path, use the **one-way** distance
-between the TX and RX antennas, even when the eventual application is radar.
+A link procedure can follow the procedures that calibrate the sensors in
+the same call, for example
+``pool.calibrate(IQReciprocity(), IQTxRxLink(method="group"))``.
 
-For example, given TX and RX selections from the same pool and known antenna
-positions in metres in a common coordinate system::
+IQ sensors
+----------
 
-   import math
+Calibrate the receivers and the transmitters first and prepare the TX
+buffers. The selected receivers need one calibration reference, and so do
+the selected transmitters, in the same :doc:`clock group <clock-groups>`
+and at the same frequency::
 
-   link = pool.select(antennas=[*tx_group.antennas, *rx_group.antennas])
-   flight_times = {
-       (tx, rx): math.dist(position_m[tx], position_m[rx]) / 299_792_458
-       for tx in tx_group.antennas for rx in rx_group.antennas
-   }
-   timing = link.calibrate_tx_rx_delay(
-       path="antenna_r", reference_delays_s=flight_times, method="group",
-   )
+   import numpy as np
+   from espargos import IQMonitor, IQTxRxLink
 
-The default method (``"per_tx"``) probes each TX in turn with all selected
-receivers listening and returns an individual correction for each TX. Use it
-to check for residual timing differences between transmitters.
+   pool.calibrate(IQMonitor(), IQTxRxLink())   # or IQReciprocity()
+   delay_s = pool.calibrations.tx_rx_delay(transmitter, receivers)
+   channel *= np.exp(2j * np.pi * (frequencies_hz - center_hz) * delay_s)
 
-With ``method="interleaved"``, a dense timing anchor and one set of
-orthogonal pilots per transmit board usually recover all individual TX
-delays. The selected transmitters need matching replays of 256 to 1,024
-samples at 80 MSa/s. Set ``rx_gain`` to select the gain during the probe
-capture. The routine restores the original receiver settings afterward.
+The last line removes the hardware delay from a channel spectrum at
+absolute RF frequencies, without shifting the carrier phase. Apply the RX
+correction first. The sensors already apply their TX correction.
 
-With ``method="group"``, the within-group timing corrections must already be
-accurate enough for the intended measurement. The routine tries transmitters
-in random order without replacement. It checks two batches of captures for each
-path, subtracts the known flight times, and looks for agreement first among
-receivers and then among distinct transmitters. Each TX gets one vote. A
-strong reflection on a single link therefore cannot dominate by signal power.
+During the measurement, reception runs at 80 MSa/s. Below 80 MSa/s, select
+all active RX sensors of each affected board, because the boards share the
+RX rate. Changing the TX replay length invalidates the result.
 
-The measurement stops when three distinct transmitters (or all TXs for a
-group smaller than three) agree to within a quarter of an 80 MSa/s sample,
-about 3.1 ns. They must form a strict majority of the usable TX estimates.
-The same agreement window is used across usable receivers in each turn.
-Only paths listed in ``reference_delays_s`` are probed in group mode, so
-a sparse table of measured line-of-sight distances is sufficient.
-Missing captures, clipped links and isolated outliers can be skipped. If the
-remaining transmitters cannot supply enough matching observations, the
-measurement stops early with an error. The accepted delay applies to
-every selected transmitter, including those that were never probed. Over the
-air, choose paths where the direct signal is detectable. A reflection common
-to most measured paths can still bias the result. The measured delay is
-ambiguous modulo the repeating probe period. Group mode uses a common
-period that fits every candidate TX replay buffer.
+Two options trade speed against accuracy. ``simultaneous`` is the number
+of transmitters that share a capture, 8 by default. They can be on
+different boards. Each of them then sends its own comb of every eighth
+subcarrier. On one board this agrees with measuring one transmitter at a
+time to a few hundredths of a nanosecond and takes about half as long.
+With eight transmitters spread over several boards it takes less than half
+as long. A comb only resolves the delay within an eighth of the probe
+period, which is 0.4 µs for a 256-sample waveform and less than the
+hardware delay. The first transmitter is therefore measured alone on all
+subcarriers, and the others are placed on the repetition nearest to it.
+With ``simultaneous=1`` every transmitter is measured alone on all
+subcarriers. In both cases the delay must be shorter than the whole probe
+period, which is the waveform length up to 1024 samples. A shared
+capture that fails is repeated once. If it fails again, the procedure
+falls back to one transmitter at a time. ``captures`` is the number of
+captures averaged per measurement, 16 by default.
 
-We can also remove the hardware delay directly from a channel spectrum::
+A replay occasionally starts one tick of the 80 MHz sample clock away from
+the start time its sensor reports. That transmitter is then 12.5 ns off
+the others, which no transmit calibration can see on its own. The link
+measurement can: after a transmit calibration all transmitters should show
+the same remaining delay. With ``repair=True``, the default, a transmitter
+that differs from the largest agreeing group by a whole number of ticks
+gets its transmit correction moved by that amount, on the sensor and in
+the store. This needs ``method="per_tx"`` and at least three transmitters,
+and it is skipped when the delays disagree in any other way.
+``result.diagnostics["repaired_s"]`` lists the moved transmitters. A mode
+switch restarts the replay and can introduce such a tick again, so repeat
+``calibrate(IQTxRxLink())`` after switching transmitters when 12.5 ns
+matter.
 
-   channel *= timing.response(transmitter, frequencies_hz)
+In group mode, the procedure probes transmitters in random order until three
+of them agree to within a quarter of a sample, about 3.1 ns. Each
+transmitter has one vote, so a strong reflection on one link cannot
+dominate. Only the links listed in ``known_delays_s`` are probed.
 
-``frequencies_hz`` contains absolute RF frequencies, as for RX corrections.
-Apply the RX correction first. The sensor already applies its TX correction.
-The timing correction then places the delay origin at the antenna feeds.
-It corrects delay, but does not measure the remaining common carrier-phase
-offset between TX and RX.
+To store a delay that you measured with another instrument, turn it into
+relations and add them to the store. ``delays`` maps the
+:class:`CalibrationState <espargos.calibration.CalibrationState>` of each
+transmitter to the delay that remained after the pool's corrections, and
+``receiver_states`` are the states of the corrected receivers::
 
-If a separate instrument or application has measured a known path, use
-:meth:`TxRxDelayCalibration.from_reference(calibration, measured_delay_s=..., reference_delay_s=...) <espargos.iq_tx_rx_delay.TxRxDelayCalibration.from_reference>` to store its result. Select one coherent RX group
-and TX group from :attr:`pool.calibrations <espargos.pool.Pool.calibrations>`. Independent groups or different
-frequencies need separate timing records.
+   relations = pool.calibrations.tx_rx_relations(delays, receiver_states)
+   pool.calibrations.add_relations(relations)
 
-Reusing TX–RX delay calibration after mode changes
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+WiFi sensors
+------------
 
-:attr:`pool.calibrations <espargos.pool.Pool.calibrations>` retains RX and TX corrections independently. At a fixed
-frequency, IQ RX/TX switches preserve RF phase but restart the sample engine.
-:meth:`pool.configure() <espargos.pool.Pool.configure>` adjusts the retained corrections to the reported sample
-start time automatically. Both directions must have been calibrated beforehand.
-Retuning, changing sample rate or TX replay length, entering WiFi, or rebooting
-requires recalibration.
+In WiFi mode every sensor can transmit and receive, so there is no
+separate TX calibration. Calibrate the sensors, then measure the delay.
+Each selected sensor sends a few scheduled packets in turn while the
+others receive them, which takes a few seconds::
+
+   from espargos import WiFiReference, WiFiTxRxLink
+
+   pool.configure(mode="wifi", channel=6)
+   pool.calibrate(WiFiReference(), WiFiTxRxLink())
+
+   def receive(packet):
+       csi = pool.wifi.apply_calibration(packet, "lltf")
+       csi = pool.wifi.apply_tx_timing(packet, csi)
+
+   pool.wifi.measurements.subscribe(
+       receive, accept_when=lambda p: p.is_scheduled_tx and p.has_tx_report and p.has_lltf)
+
+``pool.calibrate()`` without arguments includes the link for the sensors
+whose transmit schedule is running, so a pool that only receives stays
+silent. ``WiFiTxRxLink(transmitters=...)`` limits which of the selected
+sensors transmit, and ``packets`` sets how many packets are timed per
+sensor.
+
+``apply_tx_timing()`` is for packets that a sensor of the pool sent, see
+:doc:`wifi-transmission`. It removes the transmit timestamp of the packet
+and the measured delay of the transmitter. The delay that remains in the
+CSI is the travel time from the transmitting to the receiving antenna.
+Measuring the receivers again on the same channel keeps the link. A
+channel change ends it.
+
+Keeping the IQ delay across mode changes
+----------------------------------------
+
+At a fixed frequency, a switch between IQ RX and IQ TX keeps the RF phase
+but restarts the sample engine.
+:meth:`pool.configure() <espargos.pool.Pool.configure>` adjusts the kept
+corrections and the TX–RX relations to the new sample start time. Both
+directions must have been calibrated before. Retuning, changing the sample
+rate or the TX replay length, entering WiFi mode or rebooting requires a
+new calibration.
 
 For example, after measuring both directions for the selected transmitters::
 
    transmitters.stop_transmission()
    transmitters.configure(mode="iq_rx")
-   # These antennas can now receive using their retained RX corrections.
+   # These sensors receive using their retained RX corrections.
    transmitters.configure(mode="iq_tx")
-   calibration = pool.calibrations
-   timing = timing.for_calibration(calibration)
+   pool.require_calibration("FR+FT+F-delay")
    transmitters.start_transmission()
 
-:meth:`timing.for_calibration() <espargos.iq_tx_rx_delay.TxRxDelayCalibration.for_calibration>` checks that the original measurement groups still
-cover these sensors. Use the updated RX corrections for subsequent captures.
-The sensors already apply the updated TX corrections.
-
-:meth:`pool.refresh_calibration() <espargos.pool.Pool.refresh_calibration>` explicitly checks when each sensor started sampling or playing its waveform, briefly
-changing and restoring the capture trigger. Call it outside capture callbacks.
-The pool must be the sole configuration owner. After changes through another
-application or direct board API calls, recalibrate. Mode changes are blocking
-control operations and do not provide sample-timed TX/RX switching.
-
+``configure()`` reads the new sample start times when it switches the
+mode. It briefly changes and restores the capture trigger, so call it
+outside capture callbacks. If another application changed settings in the
+meantime, recalibrate.
 
 For a radar measurement that uses this correction, see :doc:`iq-radar`.

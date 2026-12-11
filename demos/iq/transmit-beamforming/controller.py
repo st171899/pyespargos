@@ -8,9 +8,32 @@ from PyQt6.QtCore import QObject, QTimer, QUrl, pyqtProperty, pyqtSignal, pyqtSl
 
 from waveform import waveform, load_iq, default_beam_settings, synthesized_waveform
 from demos.iq.common.application import ESPARGOSIQApplication
-from espargos.steering import Beamspace
-from espargos.waveforms import IQSamples
+import espargos
+from espargos.algorithms.beamforming import array_pattern, beamspace_axis, focus_vector
+from espargos.steering import MVDR, Bartlett, Beamspace, Point
+from espargos.iq.tx.waveforms import IQSamples
 from pathlib import Path
+
+
+def _sphere(u, v, distance):
+    """Points at one distance from the aperture centre in the directions (u, v), kept in front of the array."""
+    w = np.sqrt(np.maximum(1 - np.square(u) - np.square(v), 0.05**2))
+    return distance * np.stack(np.broadcast_arrays(u, v, w), axis=-1)
+
+
+def beam_target(beam):
+    """A direction, or with focus enabled the point at the chosen distance in that direction."""
+    if beam["focus"]:
+        return Point.in_aperture(*_sphere(beam["u"], beam["v"], beam["distance_m"]))
+    return Beamspace.from_coordinates(beam["u"], beam["v"])
+
+
+def beam_steering(beam):
+    """The beamformer that a beam's editor settings describe."""
+    target = beam_target(beam)
+    if beam["beamformer"] == "mvdr":
+        return MVDR(target, nulls="other_beams" if beam["null_others"] else ())
+    return Bartlett(target, taper=None if beam["taper"] == "none" else beam["taper"], sidelobe_db=beam["sidelobe_db"])
 
 
 class IQTxController(QObject):
@@ -97,7 +120,7 @@ class IQTxController(QObject):
             if self.session is None:
                 if self.session_factory is None:
                     self.pool.open()
-                    self.session = self.pool.tx
+                    self.session = self.pool.iq_tx
                 else:
                     self.session = self.session_factory(self.pool)
             elif not self.data["connected"]:
@@ -110,7 +133,7 @@ class IQTxController(QObject):
             states = self.session.read()
             if self.all_tx and all(self.session.authorization):
                 modes = [["iq_tx"] * 8 for _ in self.pool.hosts]
-                if any(s["modes"] != m for s, m in zip(states, modes)):
+                if any(list(current) != m for current, m in zip(self.session.sensor_modes, modes)):
                     states = self.session.modes(modes)
             return states, self.session.authorization
 
@@ -134,7 +157,7 @@ class IQTxController(QObject):
             bandwidth=first["bandwidth_mhz"],
             output="antenna_r" if self.all_tx else first["output"],
             samples=first["samples"] or 1024,
-            modes=[s["modes"][:] for s in states],
+            modes=[list(modes) for modes in self.session.sensor_modes],
         )
         self._status(states)
         self._queue("monitor")
@@ -262,11 +285,46 @@ class IQTxController(QObject):
                 return
         if key == "amplitude":
             value = min(1.0 if self.data["unlocked"] else 0.4, max(0.0, value))
+        if key == "sidelobe_db":
+            value = min(60.0, max(10.0, value))
+        if key == "beamformer" and value not in ("bartlett", "mvdr") or key == "taper" and value not in ("none", "chebyshev", "hamming"):
+            return
+        if key in ("null_others", "focus"):
+            value = bool(value)
+        if key == "distance_m":
+            value = min(100.0, max(0.05, value))
         if key == "file":
             value = QUrl(value).toLocalFile() if str(value).startswith("file:") else value
         beam[key] = value
         self._queue("waveform")
         self.changed.emit()
+
+    @pyqtSlot(int, int, result="QVariantList")
+    def pattern(self, index, resolution):
+        """Predicted relative power of one beam on a square beamspace grid, in dB, row by row from v = 1 down.
+
+        A focused beam is evaluated at its focus distance, other beams far away.
+        """
+        session = self.session
+        if session is None or session.positions is None or not 0 <= index < self.data["count"]:
+            return []
+        positions = np.array([session.positions[b, a] for b, modes in enumerate(self.data["modes"]) for a, mode in enumerate(modes) if mode == "iq_tx"])
+        if not len(positions) or not np.isfinite(positions).all():
+            return []
+        beams = self.data["beams"][: self.data["count"]]
+        others = [beam_target(b) for i, b in enumerate(beams) if i != index]
+        frequency = self.data["frequency"] * 1e6
+        try:
+            weights = beam_steering(beams[index]).weights(positions, frequency, other_targets=others)
+        except ValueError:
+            return []
+        axis = beamspace_axis(resolution)
+        if beams[index]["focus"]:
+            field = np.tensordot(weights, focus_vector(positions, frequency, _sphere(axis[None, :], -axis[:, None], beams[index]["distance_m"])).conj(), axes=(0, 0))
+            power = np.abs(field / len(weights)) ** 2
+        else:
+            power = array_pattern(weights, positions, frequency, axis[None, :], -axis[:, None])
+        return (10 * np.log10(np.maximum(power, 1e-9))).ravel().tolist()
 
     @pyqtSlot(int, float, float)
     def steer(self, index, u, v):
@@ -323,10 +381,7 @@ class IQTxController(QObject):
                 source = cached[1]
             else:
                 source = synthesized_waveform(beam)
-            u, v = beam["u"], beam["v"]
-            az = np.degrees(np.arctan2(u, np.sqrt(max(0, 1 - u * u - v * v))))
-            el = np.degrees(np.arcsin(np.clip(v, -1, 1)))
-            sources.append(dict(waveform=source, amplitude=beam["amplitude"] / len(beams), steering=Beamspace(azimuth_deg=az, elevation_deg=el)))
+            sources.append(dict(waveform=source, amplitude=beam["amplitude"] / len(beams), steering=beam_steering(beam)))
         with self.session.update(samples=samples):
             while len(self.session.signals) > len(sources):
                 self.session.signals[-1].remove()
@@ -366,14 +421,22 @@ class IQTxController(QObject):
             try:
                 if "calibrate" in kinds:
                     self.session.mute(True)
-                if "modes" in kinds or any(s["modes"] != m for s, m in zip(self.session.states, modes)):
+                if "modes" in kinds or any(list(current) != m for current, m in zip(self.session.sensor_modes, modes)):
                     self.session.modes(modes)
                 if kinds & {"rf", "modes", "start", "calibrate"}:
                     self.session.settings(rf)
                 elif not self.steering_cleared:
                     self.session.settings({"steering": rf["steering"]})
+                signals_pending = False
                 if prepare_waveform:
-                    self._apply_signals(snapshot)
+                    try:
+                        self._apply_signals(snapshot)
+                    except (KeyError, espargos.CalibrationError):
+                        # Steered signals need the calibration that a frequency or mode change ended.
+                        # They are applied once a calibration has measured the new settings.
+                        if "start" in kinds and "calibrate" not in kinds:
+                            raise ValueError("Calibrate before starting the transmission.") from None
+                        signals_pending = True
                 previews = {}
                 for index, beam in enumerate(snapshot[0] if prepare_waveform else []):
                     if beam["type"] == "file":
@@ -385,7 +448,10 @@ class IQTxController(QObject):
                             i, q = words & 1023, (words >> 10) & 1023
                             previews[index] = (key, (np.where(i >= 512, i - 1024, i) + 1j * np.where(q >= 512, q - 1024, q)) / 511)
                 self.steering_cleared = True
-                result = self.pool.calibrate(tx_method=method, path=path) if "calibrate" in kinds else None
+                procedure = espargos.IQMonitor() if method == "monitor" else espargos.IQReciprocity(path=path)
+                result = self.pool.calibrate(procedure) if "calibrate" in kinds else None
+                if signals_pending and "calibrate" in kinds:
+                    self._apply_signals(snapshot)
                 if "start" in kinds and not self.closing:
                     if not any("iq_tx" in m for m in modes):
                         raise ValueError("Select at least one IQ TX sensor.")
@@ -455,7 +521,7 @@ class IQTxController(QObject):
             self.monitor = monitor
             self.data["monitor"] = monitor is not None
 
-        self._run(lambda: self.pool.configure_monitor(config), finished)
+        self._run(lambda: self.pool.reference.configure_monitor(config), finished)
 
     def _monitor_frame(self):
         if self.monitor and self.monitor.latest is not None:

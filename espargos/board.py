@@ -14,12 +14,11 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from . import revisions
-from . import sensor
-from . import uart
+from .hardware import sensor
+from .hardware import uart
 
 __all__ = [
     "Board",
-    "BoardCapability",
     "BoardControl",
     "EspargosAPIVersionError",
     "EspargosHTTPStatusError",
@@ -146,132 +145,20 @@ class BoardControl:
         return response
 
 
-class BoardCapability:
-    """Base class for a lazily instantiated Board capability.
-
-    Extensions normally subclass this class, put controller operations on that
-    subclass, and register it with :meth:`Board.register_capability`.  The
-    protected subscription helper decodes feature-specific sensor messages and
-    ensures that :meth:`close` can detach them as a group.
-    """
-
-    def __init__(self, board: Board):
-        self._board = board
-        self._subscriptions: list[SensorMessageSubscription] = []
-        self._subscriptions_lock = threading.Lock()
-
-    def _subscribe_decoded_sensor_messages(
-        self,
-        type_header: int | tuple[int, ...],
-        decoder: Callable[[bytes], Any],
-        callback: Callable[[sensor.SensorMessage[Any]], None],
-    ) -> SensorMessageSubscription:
-        """Subscribe to and decode one sensor-message type for this capability."""
-
-        def decode_and_dispatch(message: sensor.SensorMessage[bytes]):
-            try:
-                decoded_message = sensor.decode_sensor_message(message, decoder)
-            except (AssertionError, ValueError) as exc:
-                self._board._logger.debug(f"Ignoring malformed sensor message: {exc}")
-                return
-            callback(decoded_message)
-
-        subscription = self._board.subscribe_sensor_messages(
-            type_header,
-            decode_and_dispatch,
-        )
-        with self._subscriptions_lock:
-            self._subscriptions.append(subscription)
-        return subscription
-
-    def close(self):
-        """Remove every sensor-message subscription owned by this capability."""
-
-        with self._subscriptions_lock:
-            subscriptions = self._subscriptions
-            self._subscriptions = []
-        for subscription in subscriptions:
-            self._board.unsubscribe_sensor_messages(subscription)
-
-    def unsubscribe(self, subscription: SensorMessageSubscription) -> bool:
-        """Remove one subscription previously returned by this capability."""
-
-        with self._subscriptions_lock:
-            try:
-                self._subscriptions.remove(subscription)
-            except ValueError:
-                return False
-        return self._board.unsubscribe_sensor_messages(subscription)
-
-
 class Board(object):
+    """Connection to one ESPARGOS board, with its controller API and sensor stream."""
+
     _udp_control_paths = UDP_STREAM_CONTROL_PATHS
     _websocket_paths = WEBSOCKET_STREAM_PATHS
     _stream_timeout = 5
-    _capability_factories: dict[str, Callable[[Board], BoardCapability]] = {}
-    _capability_factories_lock = threading.Lock()
-
-    @classmethod
-    def register_capability(
-        cls,
-        name: str,
-        factory: Callable[[Board], BoardCapability],
-    ):
-        """Register a capability factory used by existing and future boards.
-
-        The factory receives the board instance and is called at most once per
-        board, when ``board.<name>`` or :meth:`get_capability` first requests
-        it. Registering a different factory under an existing name is rejected.
-        """
-
-        if not isinstance(name, str) or not name.isidentifier() or name.startswith("_"):
-            raise ValueError("capability name must be a public Python identifier")
-        if not callable(factory):
-            raise TypeError("capability factory must be callable")
-        with cls._capability_factories_lock:
-            existing = cls._capability_factories.get(name)
-            if existing is not None and existing is not factory:
-                raise ValueError(f"Board capability {name!r} is already registered")
-            cls._capability_factories[name] = factory
-
-    @classmethod
-    def registered_capabilities(cls) -> tuple[str, ...]:
-        """Return the names of all registered Board capabilities."""
-
-        with cls._capability_factories_lock:
-            return tuple(sorted(cls._capability_factories))
-
-    def has_capability(self, name: str) -> bool:
-        """Return whether a capability with this name is registered."""
-
-        return name in type(self).registered_capabilities()
-
-    def get_capability(self, name: str) -> BoardCapability:
-        """Return one cached capability, creating it on first access."""
-
-        with self._capabilities_lock:
-            capability = self._capabilities.get(name)
-            if capability is not None:
-                return capability
-            with type(self)._capability_factories_lock:
-                factory = type(self)._capability_factories.get(name)
-            if factory is None:
-                raise AttributeError(f"Board has no registered capability {name!r}")
-            capability = factory(self)
-            self._capabilities[name] = capability
-            return capability
-
-    def __getattr__(self, name: str):
-        if self.has_capability(name):
-            return self.get_capability(name)
-        raise AttributeError(f"{type(self).__name__!s} has no attribute {name!r}")
 
     def __init__(self, host: str):
         """
         Connect to an ESPARGOS controller and identify its hardware and API.
 
-        Feature-specific configuration and message decoding are provided by
-        registered Board capabilities.
+        The board itself knows no sensor mode. :attr:`api` reaches the
+        controller's settings, :meth:`subscribe` delivers what the sensors
+        send, and the packages of the sensor modes build on both.
 
         :param host: The IP address or hostname of the ESPARGOS controller
 
@@ -282,8 +169,6 @@ class Board(object):
 
         self.host = host
         self.control = BoardControl(self)
-        self._capabilities: dict[str, BoardCapability] = {}
-        self._capabilities_lock = threading.RLock()
         self._uart_client = None
         self._http_lock = threading.Lock()
         self._http_connection = None
@@ -333,8 +218,7 @@ class Board(object):
         api_major = api_info["api-major"]
         api_minor = api_info.get("api-minor", 0)
 
-        # api_info also serves clients that only understand the old command names.
-        # The advertised resource root identifies the newer API in the same trip.
+        # A controller can advertise its command API version and its resource API version separately.
         if api_info.get("control_api") == "/api/v6":
             api_major, api_minor = 6, int(api_info.get("control_api_minor", api_minor if api_major == 6 else 0))
         if not SUPPORTED_API_MAJOR_MIN <= api_major <= SUPPORTED_API_MAJOR_MAX:
@@ -348,13 +232,13 @@ class Board(object):
         if self.api_version >= (6, 1):
             self._udp_control_paths = ("api/v6/stream/udp",)
             self._websocket_paths = ("api/v6/stream",)
-        from .control_api import ControllerResources
-        from .control_legacy import LegacyControllerResources
+        from .hardware.control_api import ControllerResources
+        from .hardware.control_legacy import LegacyControllerResources
 
         if api_major == 6:
-            self._resources = ControllerResources(self.control, minor=api_minor)
+            self.api = ControllerResources(self.control, minor=api_minor)
         else:
-            self._resources = LegacyControllerResources(self.control, api_major=api_major)
+            self.api = LegacyControllerResources(self.control, api_major=api_major)
 
         self.revision = None
         device = api_info.get("device", "")
@@ -367,8 +251,8 @@ class Board(object):
         if self.revision is None:
             raise EspargosUnexpectedResponseError(f"Unknown ESPARGOS revision: device={device!r}, revision={revision_name!r}")
 
-        self.netconf = self._resources.network()
-        self.ip_info = self._resources.network_status()
+        self.netconf = self.api.network()
+        self.ip_info = self.api.network_status()
 
         self._logger.info(f"Identified ESPARGOS at {self.ip_info['ip']} as {self.name}")
 
@@ -381,18 +265,66 @@ class Board(object):
         """
         return self.netconf["hostname"]
 
+    def sensor_modes(self) -> tuple[str, ...]:
+        """The mode of each of the eight sensors, by sensor index.
+
+        This is what the controller requests. :meth:`applied_sensor_modes`
+        tells what the sensors run.
+        """
+        if self.api_version[0] < 4:
+            return ("wifi",) * 8
+        return self.api.sensor_modes()
+
+    def applied_sensor_modes(self) -> tuple[str | None, ...]:
+        """The mode each sensor reports to run, by sensor index. None for a sensor that does not answer."""
+        if self.api_version[0] < 4:
+            return ("wifi",) * 8
+        return self.api.applied_sensor_modes()
+
+    def set_sensor_modes(self, modes, *, timeout: float | None = 10.0):
+        """Switch sensors to a mode: one name for all sensors or ``{sensor_index: name}``.
+
+        Only the given sensors change. The call returns once they run the new
+        mode and raises :class:`TimeoutError` after ``timeout`` seconds. Pass
+        ``timeout=None`` to return without waiting. The settings of the new
+        mode are not touched. ``pool.configure(mode=...)`` sets both.
+        """
+        if isinstance(modes, str):
+            modes = dict.fromkeys(range(8), modes)
+        modes = {int(a): str(mode) for a, mode in dict(modes).items()}
+        if any(not 0 <= a < 8 for a in modes):
+            raise ValueError("Sensor indices range from 0 to 7")
+        if self.api_version[0] < 4:
+            if any(mode != "wifi" for mode in modes.values()):
+                raise EspargosAPIVersionError("This controller firmware only supports WiFi mode")
+            return
+        if not modes:
+            return
+        self.api.set_sensor_modes(modes)
+        if timeout is None:
+            return
+        deadline = time.monotonic() + timeout
+        while True:
+            applied = self.applied_sensor_modes()
+            if all(applied[a] == mode for a, mode in modes.items()):
+                return
+            if time.monotonic() >= deadline:
+                waiting = sorted(a for a, mode in modes.items() if applied[a] != mode)
+                raise TimeoutError(f"{self.host}: sensors {waiting} did not switch their mode")
+            time.sleep(0.03)
+
     def get_controller_mode(self) -> str:
         """Read the mode of the controller radio that supplies the reference."""
-        return self._resources.read("roles/controller")["mode"]
+        return self.api.read("roles/controller")["mode"]
 
     def set_controller_mode(self, mode: str):
         """Select the controller radio independently of the eight sensor roles."""
-        self._resources.post("roles/controller", {"mode": mode})
+        self.api.post("roles/controller", {"mode": mode})
 
     @property
     def transmit_authorized(self) -> bool:
         """Whether the controller currently permits transmission."""
-        return self._resources.read("config/transmit-authorization")["authorized"]
+        return self.api.read("config/transmit-authorization")["authorized"]
 
     @property
     def is_stream_connected(self) -> bool:
@@ -412,9 +344,9 @@ class Board(object):
         Each board has exactly one sensor stream, shared by all consumers:
         calling :meth:`start` on an already running stream is a no-op, while
         :meth:`stop` tears the stream down for everyone and is reserved for
-        the board's lifecycle owner (other consumers detach via their
-        subscriptions, e.g. :meth:`.WiFiTransceiver.close`). If the stream died on its
-        own (``stream_connected`` became False), calling :meth:`start` again
+        the board's lifecycle owner (other consumers detach by closing their
+        subscriptions). If the stream died on its
+        own (``is_stream_connected`` became False), calling :meth:`start` again
         reconnects cleanly.
 
         Supported transports:
@@ -494,6 +426,11 @@ class Board(object):
             return f"Host {self.host!r} is not a UART host"
 
         self._logger.info(f"Trying UART sensor stream for {self.name}")
+        try:
+            # Opens the link again after it was lost. A live link is left alone.
+            self._uart_client.connect()
+        except Exception as e:
+            return f"Could not connect to UART: {e}"
 
         def _callback(payload: bytes):
             if payload:  # An empty UART data frame is a keepalive.
@@ -532,11 +469,20 @@ class Board(object):
             return f"Could not create UDP socket: {e}"
         try:
             udp_sock.bind(("::" if udp_family == socket.AF_INET6 else "", 0))
-            udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024 * 1024)
             local_port = udp_sock.getsockname()[1]
         except OSError as e:
             udp_sock.close()
             return f"Could not configure UDP socket: {e}"
+
+        # A large receive buffer rides out pauses of the reader. Some systems
+        # refuse sizes above their limit instead of clamping them.
+        size = 16 * 1024 * 1024
+        while size >= 256 * 1024:
+            try:
+                udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size)
+                break
+            except OSError:
+                size //= 2
 
         # Send an empty packet to the controller's source port to punch a hole
         # in the Windows firewall so that incoming UDP packets are allowed through
@@ -576,7 +522,7 @@ class Board(object):
         self._udp_remote_addr = udp_remote_addr
         self._stream_transport = "udp"
         self._stream_connected = True
-        self._stream_thread = threading.Thread(target=self._stream_loop_udp)
+        self._stream_thread = threading.Thread(target=self._stream_loop_udp, daemon=True)
         self._stream_thread.start()
 
         # Start keepalive thread that periodically sends empty packets to punch through the firewall
@@ -629,7 +575,7 @@ class Board(object):
         self._stream_websocket = websocket
         self._stream_transport = "websocket"
         self._stream_connected = True
-        self._stream_thread = threading.Thread(target=self._stream_loop_websocket, args=(websocket,))
+        self._stream_thread = threading.Thread(target=self._stream_loop_websocket, args=(websocket,), daemon=True)
         self._stream_thread.start()
 
         self._logger.info(f"Started WebSocket sensor stream for {self.name} via /{path}")
@@ -668,7 +614,7 @@ class Board(object):
         self._stream_dispatch_thread.start()
 
     def _enqueue_stream_message(self, message) -> bool:
-        """Queue one transport frame, failing the stream rather than dropping."""
+        """Queue a frame while the stream is active, allowing network readers to wait."""
 
         dispatch_queue = getattr(self, "_stream_dispatch_queue", None)
         if dispatch_queue is None or not self._stream_connected:
@@ -677,9 +623,19 @@ class Board(object):
             dispatch_queue.put_nowait(message)
             return True
         except queue.Full:
-            self._logger.error("Sensor stream dispatch queue full, disconnecting instead of " "silently dropping transport frames")
-            self._stream_connected = False
-            return False
+            # The UART reader also delivers RPC replies. Waiting for a
+            # subscriber that needs such a reply would deadlock it.
+            if self._stream_transport == "uart":
+                self._logger.error("UART stream dispatch queue full, disconnecting")
+                self._stream_connected = False
+                return False
+        while self._stream_connected:
+            try:
+                dispatch_queue.put(message, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
 
     def _stream_dispatch_loop(self, dispatch_queue, sentinel):
         while True:
@@ -797,18 +753,16 @@ class Board(object):
 
     def close(self):
         """
-        Close capabilities and transport resources associated with this board.
+        End every subscription and close the transport of this board.
 
         For UART-backed boards, this releases the serial port lock. Calling this on
         network-backed boards is harmless.
         """
         if self._defer_stream_change(self.close):
             return
-        with self._capabilities_lock:
-            capabilities = list(self._capabilities.values())
-            self._capabilities = {}
-        for capability in capabilities:
-            capability.close()
+        with self._sensor_message_subscriptions_lock:
+            self._sensor_message_subscriptions.clear()
+            self._controller_message_subscriptions.clear()
         self.stop()
         with self._http_lock:
             if self._http_connection is not None:
@@ -827,7 +781,36 @@ class Board(object):
         :raises EspargosUnexpectedResponseError: If the server at the given host
             is not an ESPARGOS controller or the request was invalid
         """
-        self._resources.command("device/reboot", {})
+        self.api.command("device/reboot", {})
+
+    def subscribe(self, packet_type, callback: Callable[[sensor.SensorMessage[Any]], None]) -> SensorMessageSubscription:
+        """Deliver the sensor messages of one packet class, decoded.
+
+        ``packet_type`` is a packet class such as
+        :class:`CSIPacket <espargos.wifi.native.packet.CSIPacket>`. It names
+        its message type in ``TYPE_HEADER`` and decodes a payload when called
+        with its bytes. The callback receives a
+        :class:`SensorMessage <espargos.hardware.sensor.SensorMessage>` whose
+        payload is the decoded packet. Malformed messages are dropped.
+        Callbacks run on the board's dispatch thread and should return
+        promptly. End the subscription with :meth:`unsubscribe`.
+        """
+        if not callable(callback):
+            raise TypeError("callback must be callable")
+
+        def decode_and_dispatch(message: sensor.SensorMessage[bytes]):
+            try:
+                decoded = sensor.decode_sensor_message(message, packet_type)
+            except (AssertionError, ValueError) as exc:
+                self._logger.debug(f"Ignoring malformed sensor message: {exc}")
+                return
+            callback(decoded)
+
+        return self.subscribe_sensor_messages(packet_type.TYPE_HEADER, decode_and_dispatch)
+
+    def unsubscribe(self, subscription: SensorMessageSubscription) -> bool:
+        """End a subscription made with :meth:`subscribe`. Returns whether it was active."""
+        return self.unsubscribe_sensor_messages(subscription)
 
     def subscribe_sensor_messages(
         self,

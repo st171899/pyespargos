@@ -1,4 +1,4 @@
-IQ Transmit Streaming
+IQ transmit streaming
 =====================
 
 .. warning::
@@ -14,7 +14,7 @@ Use IQ transmit streaming for changing content, such as live audio or a
 digital data stream. The host sends samples, symbols or packets to the
 controller, which forwards them to the sensors ahead of playback.
 
-When streaming to several boards, choose antennas in one :ref:`clock group <pool-clock-groups>`.
+When streaming to several boards, choose sensors in one :ref:`clock group <pool-clock-groups>`.
 The sensors use a shared playback sample index to start the stream together.
 
 .. figure:: _static/iq-buffer-vs-stream.svg
@@ -32,8 +32,9 @@ Each sensor can mix one live stream with up to four cyclic beams. Use
 with ``tx.signals.add()``. To remove the live input and keep the cyclic beams,
 close the writer and call ``tx.configure_stream(None)``.
 Choose an initial direction with the ``steering`` argument to
-``configure_stream()``, or change ``beam.steering`` before opening the writer.
-Single Carrier and GFSK keep that direction for the whole session. Raw I/Q
+``configure_stream()``, or set ``steering`` on the beam it returns before
+opening the writer.
+Single Carrier and GFSK keep that direction for the whole session. Raw IQ
 also lets you change direction at a particular sample.
 
 Input formats
@@ -70,7 +71,7 @@ network for the same message, so you can transmit data at much higher rates.
 
 Raw IQ accepts 8, 16, 32, 40 or 50 kSa/s. Set the input rate to match the
 file or producer, since a CS8 file stores only the samples. Use 8 kSa/s
-when the same antennas also play a nonzero stored waveform. The sensors
+when the same sensors also play a nonzero stored waveform. The sensors
 interpolate the input to 500 kSa/s before 16 MSa/s playback. That
 reconstruction can leave weaker copies of the signal spaced 500 kHz apart.
 
@@ -94,21 +95,21 @@ This example writes a two-second tone for a stream configured at 8 kSa/s:
 The file contains 16,000 samples. Each row is written as an I byte followed
 by a Q byte.
 
-For single-sideband audio, use ``SSBEncoder`` to convert your audio to
-complex samples at the Raw IQ input rate. Send the ``flush()`` output at
-the end so the last part of the audio can play.
+For single-sideband audio, use ``SSBEncoder`` from ``espargos.iq.tx.sources``
+to convert your audio to complex samples at the Raw IQ input rate. Send the
+``flush()`` output at the end so the last part of the audio can play.
 
 Stream a file from the command line
 -----------------------------------
 
-On **IQ Transmission**, turn on **TX Streaming**. This adds a separate beam
-and selects 16 MSa/s playback automatically. Set its amplitude and initial
-direction there. For beamforming, calibrate the transmitting antennas if
-they are not already aligned.
+On the **IQ Transmission** page of the controller's web interface, turn on
+**TX Streaming**. This adds a separate beam and selects 16 MSa/s playback
+automatically. Set its amplitude and initial direction there. For beamforming,
+calibrate the transmitting sensors if they are not already aligned.
 On **TX Streaming**, select **Raw IQ** and **8 kSa/s** for the test file above.
 Run the client on the host computer::
 
-   python -m espargos.tx_stream 192.168.1.2 --file samples.cs8
+   python -m espargos.iq.tx 192.168.1.2 --file samples.cs8
 
 The client uses the prepared beam and current modulation settings. It reads
 standard input if you omit ``--file``. UDP is the default transport. For a
@@ -119,21 +120,21 @@ Stream a file from Python
 
 This example sends the 8 kSa/s file above through the cabled reference
 output. The controller requires transmit authorization to start playback.
-For an over-the-air test, select an antenna output as described in
+For an over-the-air test, select an antenna feed as described in
 :doc:`iq-transmission`.
 
 .. code-block:: python
 
-   from espargos import Pool
-   from espargos.stream_sources import Stream
+   from espargos import IQMonitor, Pool
+   from espargos.iq.tx.sources import Stream
 
    with Pool("192.168.1.2").open(transports=["udp"]) as pool:
        pool.configure(mode="iq_tx", frequency_hz=2_402_000_000,
-                      sample_rate_hz=16_000_000, output="reference",
+                      sample_rate_hz=16_000_000, feed="reference",
                       rf_gain={"a": 0, "b": 0})
-       tx = pool.tx
+       tx = pool.iq_tx
        beam = tx.configure_stream(Stream(sample_rate_hz=8000), amplitude=0.1)
-       pool.calibrate(tx_method="monitor")
+       pool.calibrate(IQMonitor())
 
        with open("samples.cs8", "rb") as source, beam.open_stream() as stream:
            stream.write(source.read(2048))  # Prefill with 1,024 complex samples.
@@ -149,7 +150,7 @@ For an over-the-air test, select an antenna output as described in
 
 Streaming supports cyclic buffer lengths of 256, 512, 1024 or 2048
 samples. Keep the buffer length and RF settings fixed until the stream
-closes. The source sets the input format. The beam sets amplitude, antenna
+closes. The source sets the input format. The beam sets amplitude, sensor
 selection and steering, just as it does for a repeating waveform. Closing a
 writer leaves the beam prepared for the next connection. See :doc:`iq-transmission` for more on
 preparing waveforms and monitor calibration.
@@ -159,7 +160,7 @@ normalized complex samples to ``write()``. Prefill at least 1,024 raw
 samples or four Single Carrier indices before ``start()``. For GFSK, the
 prefilled packet bits and gaps must cover at least four symbol ticks.
 For a finite stream, mark the end with ``finish()`` and call ``wait()`` to
-let the remaining data play. See :class:`espargos.iq_tx_stream.IQTxStream` for
+let the remaining data play. See :class:`espargos.iq.tx.stream.IQTxStream` for
 the stream methods.
 
 .. _iq-stream-beam-direction:
@@ -171,50 +172,56 @@ Here the first 500 complex samples go to −20° and the next 400 go to +30°.
 Use a pool configured for 16 MSa/s IQ transmission and a NumPy array
 ``iq`` containing at least 900 complex samples::
 
-   from espargos.stream_sources import Stream
-   from espargos.steering import Beamspace
+   from espargos import IQMonitor
+   from espargos.iq.tx.sources import Stream
+   from espargos.steering import Bartlett, Beamspace
 
-   tx = pool.tx
+   tx = pool.iq_tx
    beam = tx.configure_stream(Stream(sample_rate_hz=8_000), amplitude=0.05)
 
-   pool.calibrate(tx_method="monitor", path="reference")
+   pool.calibrate(IQMonitor())
    pool.start_transmission()
    try:
        with beam.open_stream() as stream:
-           stream.write(iq[:500], steering=Beamspace(azimuth_deg=-20))
-           stream.write(iq[500:900], steering=Beamspace(azimuth_deg=30))
+           stream.write(iq[:500], steering=Bartlett(Beamspace.from_angles(azimuth_deg=-20)))
+           stream.write(iq[500:900], steering=Bartlett(Beamspace.from_angles(azimuth_deg=30)))
            stream.play()
    finally:
        pool.stop_transmission()
 
-A new writer starts in the beam’s configured direction. You can supply a new
+A writer starts in the beam's configured direction. You can supply a
 direction on any write. Samples already queued keep their original direction.
 For interleaved CS8 bytes, each sample occupies two bytes. The same slices
 are ``data[:1000]`` and ``data[1000:1800]``.
-Subsequent writes retain the last direction when you omit ``steering``.
-Use ``Weights({antenna: complex_gain, ...})`` for individual antenna
+Subsequent writes retain the last steering when you omit ``steering``.
+Use ``Weights({sensor: complex_gain, ...})`` for individual sensor
 coefficients of magnitude at most one. The signal amplitude and sensor
-calibration still apply. Each datagram carries its own antenna coefficients
+calibration still apply. Each datagram carries its own sensor coefficients
 and a shared block of I/Q. Each sensor weights its input before interpolation,
 including at packet boundaries. Missing data is counted and filled with
 silence. Later samples retain their indices and intended direction.
 
 When attaching to a controller's saved waveform configuration with ``tx.open_configured_stream()``,
-the strongest saved antenna weight sets the amplitude for new directions.
+the strongest saved sensor weight sets the amplitude for later directions.
 With ``beam.open_stream()``, the beam's configured amplitude sets it directly.
 
 ``play()`` marks the end of the input and waits for the buffered samples to finish playing. For
 continuous transmission, prefill, call ``start()``, then keep writing
 blocks with their directions. The writer controls only the live beam. You can independently
 :doc:`steer cyclic beams or run a prepared scan <iq-beam-steering>` on the
-same antennas. For a scan during streaming, start the stream first and stop
+same sensors. For a scan during streaming, start the stream first and stop
 the scan before closing the writer. Use multiples of 32 DAC samples (2 µs)
 for timed cyclic updates, scan start times and dwell times.
+
+One stream carries at most 2\ :sup:`31` samples or symbols, which is about
+18 minutes at 2 MSa/s. A write beyond that raises ``ValueError``. Open a new
+stream to continue.
 
 Single Carrier
 --------------
 
-Give the array a constellation table and a pulse shape. For each symbol,
+In single carrier mode, the array holds a constellation table and a pulse
+shape that you supply. For each symbol, you
 send the index of the point you want to transmit. The sensor scales a copy
 of the pulse by that point and adds it to any pulses still playing.
 
@@ -235,22 +242,22 @@ both endpoints. A pulse can span 1 to 8 symbols at a table resolution of
 16, 32, 64 or 128 samples per symbol. That resolution describes the shape
 of the pulse. Each coefficient must have magnitude at most one, and
 overlapping pulse magnitudes must sum to at most 1.899 at each table phase.
-``symbol_rate_hz`` sets how often a new pulse starts.
+``symbol_rate_hz`` sets how often a pulse starts.
 
 A short pulse and a small constellation allow the highest rates, up to
 1.6 Mbaud. Each BPSK symbol costs one bit before transport framing, while a
 64-QAM symbol costs six. Above 1 Mbaud, or above 1.6 Mbit/s of packed
-symbols, keep any stored waveforms silent on the streaming antennas.
+symbols, keep any stored waveforms silent on the streaming sensors.
 
 For text at 31.25 baud, use the PSK31 preset. It sets the two constellation
 points, pulse shape and symbol rate. On the computer, ``psk31_symbols()``
 turns your text into the point indices to send. Run the example while
-the Raw IQ example’s calibrated pool is open and its writer is closed.
-Assign the new source to the same beam.
+the Raw IQ example's calibrated pool is open and its writer is closed.
+Assign the Single Carrier source to the same beam.
 
 .. code-block:: python
 
-   from espargos.stream_sources import Stream, SingleCarrier, psk31_symbols
+   from espargos.iq.tx.sources import Stream, SingleCarrier, psk31_symbols
 
    beam.waveform = Stream(mode="single_carrier", modulation=SingleCarrier.psk31())
    with beam.open_stream() as stream:
@@ -296,7 +303,7 @@ channel. It adds the preamble, access address and CRC, and applies the
 channel's whitening sequence.
 
 For a first test, tune the array to 2402 MHz, which is BLE advertising
-channel 37. Use the preparation above with ``output="antenna_r"`` and
+channel 37. Use the preparation above with ``feed="antenna_r"`` and
 set a scanner to listen on channel 37. The example sends one legacy,
 non-connectable advertisement with the local name ``Lab``. Repeat the
 burst if you use a scanner that cycles through channels. Run the code
@@ -304,7 +311,7 @@ while the prepared pool is open.
 
 .. code-block:: python
 
-   from espargos.stream_sources import Stream, GFSK, ble_le1m_packet
+   from espargos.iq.tx.sources import Stream, GFSK, ble_le1m_packet
 
    address = bytes.fromhex("01 00 00 00 00 C2")  # Static random address, LSB first
    flags = bytes([2, 0x01, 0x04])  # BR/EDR Not Supported
@@ -341,7 +348,7 @@ the last byte is only partly used.
 A packet can contain up to 1,020 bytes. Its bits and the following pause
 must fit within 65,536 symbol intervals. At 2 Mbaud, the packet length
 and gap determine how much data the host must deliver.
-Keep stored waveforms silent on the antennas carrying the 2 Mbaud stream.
+Keep stored waveforms silent on the sensors carrying the 2 Mbaud stream.
 
 If you are matching a radio other than Bluetooth LE, start with its symbol
 rate and frequency deviation. The modulation index is twice the deviation
@@ -370,7 +377,7 @@ gaps and ``clipped`` for samples outside the output range.
 
 UDP uses packet offsets to keep later data aligned. Missing data becomes
 silence and the client does not retransmit it. If the buffer runs dry, the
-sensors stop that stream's contribution. New writes can fill a fresh session
+sensors stop that stream's contribution. Further writes can fill a fresh session
 and start together on the original symbol grid. Check ``stream.resumptions``
 for the number of recoveries. A hardware refill fault or a sensor restart
 requires you to prepare and calibrate again before resuming coherent TX.
@@ -378,15 +385,15 @@ requires you to prepare and calibrate again before resuming coherent TX.
 Multiple arrays
 ---------------
 
-When several boards form one antenna array, their sensors have to play
+When several boards form one array, their sensors have to play
 the same source samples at the same time. Connect them to the same clock,
-then calibrate them together at the transmit frequency and rate. The shared
+then calibrate them in one call at the transmit frequency and rate. The shared
 clock keeps their sample rates in step.
-``pool.calibrate(tx_method="monitor")`` measures the timing and RF phase
+``pool.calibrate(espargos.IQMonitor())`` measures the timing and RF phase
 differences across the selected boards. The master monitor needs an RF
 path back from every participating transmitter. The amplifier-splitter supplied
 with aperture kits passes REF in one direction and blocks that return path.
-The SDK currently supports reciprocal TX calibration at 80 MSa/s. For 16 MSa/s
+The SDK supports reciprocal TX calibration at 80 MSa/s only. For 16 MSa/s
 streaming across boards, use a bidirectional REF network for monitor calibration.
 
 Use a single pool and stream for the whole array. Each controller needs
