@@ -62,6 +62,19 @@ def write_iq_config(board, config):
         board.set_sensor_modes(enumerate(config["modes"]))
 
 
+@contextmanager
+def steady_radar_capture(pool):
+    """Use sparse Interval for role changes and calibration, then restore the trigger."""
+    configs = _map(iq_control.get_config, pool.boards)
+    saved = [(board, config["trigger"]) for board, config in zip(pool.boards, configs) if config.get("trigger", {}).get("mode") in ("batched_accumulate", "radar", "signal")]
+    interval = {"mode": "interval", "interval_chunks": 16384, "burst_chunks": 1}
+    try:
+        _map(lambda pair: iq_control.set_config(pair[0], {"trigger": interval}), saved)
+        yield
+    finally:
+        _map(lambda pair: iq_control.set_config(pair[0], {"trigger": pair[1]}), saved)
+
+
 def air_path_delays(transmitters, receivers):
     """Establish range zero from direct coupling, neglecting propagation time."""
     return {(tx, rx): 0.0 for tx in transmitters for rx in receivers}
@@ -100,51 +113,78 @@ def reset_radar_boards(pool, timeout=10):
 
     def reset(board):
         errors = []
-        subscription = None
         saved_trigger = None
-        try:
+
+        def attempt(operation, label):
+            try:
+                operation()
+                return True
+            except Exception as error:
+                error.add_note(f"{board.host}: {label}")
+                errors.append(error)
+                return False
+
+        def mute():
             _rpc(board, "iq/tx", {"muted": True})
-            iq_control.set_reference(board)
-            saved_trigger = read_iq_config(board)["trigger"]
-            generation = None
-            seen, ready = set(), threading.Event()
+            _wait(board, lambda state: all(not s["enabled"] or s["applied_amplitude"] == 0 for s in state["sensors"]), timeout)
 
-            def receive(message):
-                if message.payload.config_generation == generation:
-                    seen.add(message.sensor_index)
-                    if seen.issuperset(range(8)):
-                        ready.set()
+        def wifi():
+            board.set_sensor_modes("wifi", timeout=timeout)
+            _wait(board, lambda state: all(s["applied_mode"] == "wifi" and not s["enabled"] for s in state["sensors"]), timeout)
 
-            subscription = board.subscribe(IQChunkPacket, receive)
-            write_iq_config(board, {"modes": ["iq_rx"] * 8, "trigger": dict(mode="interval", interval_chunks=8192, burst_chunks=1)})
-            generation = iq_control.get_rx_status(board)["config_generation"]
-            if not ready.wait(timeout):
-                missing = ", ".join(format_sensor(board, a) for a in sorted(set(range(8)) - seen))
-                raise TimeoutError(f"Sensors {missing} did not become ready for shutdown replay reset")
-            prepare_silent_replay(board, range(8), timeout)
+        muted = attempt(mute, "could not confirm TX mute")
+        attempt(lambda: iq_control.set_reference(board), "could not disable this controller's IQ reference")
+        try:
+            if muted and any(mode != "wifi" for mode in board.applied_sensor_modes()):
+                saved_trigger = iq_control.get_config(board)["trigger"]
+                # Use Interval before bringing TX lanes back into RX. A quiet
+                # Signal trigger can otherwise block the replay transition.
+                generation = None
+                seen, ready = set(), threading.Event()
+
+                def receive(message):
+                    if message.payload.config_generation == generation:
+                        seen.add(message.sensor_index)
+                        if len(seen) == 8:
+                            ready.set()
+
+                subscription = board.subscribe(IQChunkPacket, receive)
+                try:
+                    write_iq_config(board, {"modes": ["iq_rx"] * 8, "trigger": dict(mode="interval", interval_chunks=8192, burst_chunks=1)})
+                    generation = iq_control.get_rx_status(board)["config_generation"]
+                    if not ready.wait(timeout):
+                        missing = ", ".join(format_sensor(board, a) for a in sorted(set(range(8)) - seen))
+                        raise TimeoutError(f"Sensors {missing} did not become ready for shutdown replay reset")
+                    prepare_silent_replay(board, range(8), timeout)
+                finally:
+                    board.unsubscribe(subscription)
         except Exception as error:
             error.add_note(f"{board.host}: shutdown replay reset failed")
             errors.append(error)
         finally:
-            # Each cleanup is independent: one unreachable board or failed
-            # unsubscribe must not prevent the others from returning to WiFi.
-            if subscription is not None:
-                try:
-                    board.unsubscribe(subscription)
-                except Exception as error:
-                    errors.append(error)
-            try:
-                config = {"modes": ["wifi"] * 8}
-                if saved_trigger is not None:
-                    config["trigger"] = saved_trigger
-                write_iq_config(board, config)
-                _wait(board, lambda state: all(s["applied_mode"] == "wifi" and not s["enabled"] for s in state["sensors"]), timeout)
-            except Exception as error:
-                error.add_note(f"{board.host}: could not confirm WiFi shutdown")
-                errors.append(error)
+            # Also attempt the controller transition if a sensor missed its
+            # first role request, then give the sensor transition one retry.
+            wifi_error = len(errors)
+            wifi_ready = attempt(wifi, "could not confirm WiFi shutdown")
+            attempt(lambda: board.set_controller_mode("wifi"), "could not restore the WiFi controller profile")
+            if not wifi_ready:
+                wifi_ready = attempt(wifi, "WiFi shutdown retry failed")
+                if wifi_ready:
+                    del errors[wifi_error]
+            if saved_trigger is not None and wifi_ready:
+                attempt(lambda: iq_control.set_config(board, {"trigger": saved_trigger}), "could not restore the saved RX trigger")
         return errors
 
-    errors = [error for result in _map(reset, pool.boards) for error in result]
+    def disable_reference(group):
+        try:
+            iq_control.set_reference(pool.master_for(group))
+        except Exception as error:
+            error.add_note(f"{group.master_host}: could not disable the reference-only controller's IQ output")
+            return [error]
+        return []
+
+    actions = [(reset, board) for board in pool.boards] + [(disable_reference, group) for group in pool.clock_groups if group.reference_controller is not None]
+    errors = [error for result in _map(lambda action: action[0](action[1]), actions) for error in result]
     if errors:
         raise ExceptionGroup("Radar board shutdown incomplete", errors)
 

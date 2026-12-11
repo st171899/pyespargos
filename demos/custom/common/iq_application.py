@@ -65,7 +65,10 @@ class IQController(PyQt6.QtCore.QObject):
         self._reference_io_lock = threading.Lock()
         self._tone_pending = None
         self._tone_busy = False
+        self._tone_thread = None
+        self._reference_thread = None
         self._reference_busy = False
+        self._closing = False
         self._sync_needed = True
         self.capture_valid = None
         self.receiver.measurements.subscribe(self._observe_capture)
@@ -98,7 +101,7 @@ class IQController(PyQt6.QtCore.QObject):
             self._correction_reference = None
 
     def _begin_reference(self):
-        if self._reference_busy:
+        if self._reference_busy or self._closing:
             return False
         self._reference_busy = True
         self._set_sync_needed(True)
@@ -119,15 +122,16 @@ class IQController(PyQt6.QtCore.QObject):
 
     @PyQt6.QtCore.pyqtSlot(str)
     def apply_config_json(self, config_json):
-        if self._reference_busy:
+        if self._reference_busy or self._closing:
             return
         try:
             config = demo_iq_config(json.loads(config_json))
-            if self._config_operation is not None:
-                self._config_operation(config)
-            else:
-                for board in self.receiver.boards:
-                    set_iq_config(board, config)
+            with self._reference_io_lock:
+                if self._config_operation is not None:
+                    self._config_operation(config)
+                else:
+                    for board in self.receiver.boards:
+                        set_iq_config(board, config)
             self._check_calibration_config(config)
             self._correction_reference = None
             self.configChanged.emit(config)
@@ -212,16 +216,15 @@ class IQController(PyQt6.QtCore.QObject):
     @PyQt6.QtCore.pyqtSlot(str, float, float)
     def reference_apply(self, mode, freq_mhz, atten_db):
         """Queue the latest Off/CW/noise request without blocking the GUI."""
-        if mode not in ("off", "cw", "iq"):
-            raise ValueError("Unknown reference mode")
-        if self._reference_busy:
+        if self._reference_busy or self._closing or mode not in ("off", "tone", "noise") or not np.isfinite([freq_mhz, atten_db]).all():
             return
         with self._tone_state_lock:
             self._tone_pending = (mode, float(freq_mhz), float(atten_db))
             if self._tone_busy:
                 return  # in-flight worker will pick up the latest
             self._tone_busy = True
-        threading.Thread(target=self._tone_drain, daemon=True).start()
+        self._tone_thread = threading.Thread(target=self._tone_drain, daemon=True)
+        self._tone_thread.start()
 
     def _tone_drain(self):
         while True:
@@ -235,15 +238,14 @@ class IQController(PyQt6.QtCore.QObject):
                 # Finish an in-flight tone write before reference acquisition;
                 # discard queued edits once Sync or Calibrate has been clicked.
                 with self._reference_io_lock:
-                    if not self._reference_busy:
+                    if not self._reference_busy and not self._closing:
                         self._apply_tone_request(*request)
             except Exception as e:
                 self.logger.error(f"reference control failed: {e}")
             finally:
                 self.toneChanged.emit()
 
-    def _apply_tone_request(self, mode, freq_mhz, atten_db):
-        signal = {"off": "off", "cw": "tone", "iq": "noise"}[mode]
+    def _apply_tone_request(self, signal, freq_mhz, atten_db):
         if signal == "off":
             self.pool.reference.configure(signal)
         else:
@@ -252,10 +254,18 @@ class IQController(PyQt6.QtCore.QObject):
     @PyQt6.QtCore.pyqtSlot(result=str)
     def tone_get_json(self):
         try:
-            return json.dumps(iq_control.get_reference(self.pool.reference.board))
+            return json.dumps(self.pool.reference.configuration())
         except Exception as e:
             self.logger.error(f"get_reference failed: {e}")
             return "{}"
+
+    def close(self):
+        self._closing = True
+        with self._tone_state_lock:
+            self._tone_pending = None
+        for worker in (self._tone_thread, self._reference_thread):
+            if worker is not None:
+                worker.join()
 
 
 class ESPARGOSIQApplication(ESPARGOSApplication):
@@ -308,9 +318,8 @@ class ESPARGOSIQApplication(ESPARGOSApplication):
     def onAboutToQuit(self):
         if hasattr(self, "pool"):
             controller = getattr(self, "iqcontrol", None)
-            worker = getattr(controller, "_reference_thread", None)
-            if worker is not None:
-                worker.join()
+            if controller is not None:
+                controller.close()
             # No callback may outlive the Qt objects it updates. The common
             # application teardown stops the transport, but IQ applications
             # also own a separate cluster-processing worker.
@@ -318,9 +327,12 @@ class ESPARGOSIQApplication(ESPARGOSApplication):
             # Hand the array back to WiFi/CSI mode on exit (the firmware
             # force-disables a running reference tone on that transition).
             try:
-                from demos.wifi.common.application import ESPARGOSWiFiApplication
-
-                ESPARGOSWiFiApplication.request_mode(self.pool)
+                self._restore_wifi_mode()
             except Exception as error:
                 self.logger.warning("Could not restore WiFi mode: %s", error)
         super().onAboutToQuit()
+
+    def _restore_wifi_mode(self):
+        from demos.wifi.common.application import ESPARGOSWiFiApplication
+
+        ESPARGOSWiFiApplication.request_mode(self.pool)

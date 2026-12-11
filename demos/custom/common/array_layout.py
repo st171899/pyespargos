@@ -1,8 +1,41 @@
 """Adapt the custom demos' saved antenna grids to the SDK layout."""
 
+from copy import deepcopy
+
 import numpy as np
 
 from espargos.constants import ANTENNAS_PER_ROW, ROWS_PER_BOARD
+
+
+def radar_layout(config, hosts=None):
+    """Keep a named clock master without an aperture as reference-only."""
+    if not config or "array" in config or "groups" in config:
+        return config, hosts
+    layout = {key: config[key] for key in ("boards", "clock_groups", "apertures", "installation_residual") if key in config}
+    boards = layout["boards"]
+    apertures = layout.get("apertures")
+    if not apertures:
+        return layout, hosts
+    placed = {board for aperture in apertures.values() for board in aperture["boards"]}
+    reference_only = boards.keys() - placed
+    if not reference_only:
+        return layout, hosts
+
+    if hosts is not None and len(hosts) != len(boards):
+        raise ValueError("Provide one distinct address per board in inventory order")
+    layout = deepcopy(layout)
+    addresses = dict(zip(boards, hosts)) if hosts is not None else {name: board["host"] for name, board in boards.items()}
+    for group in layout.get("clock_groups", []):
+        master = group.get("master")
+        if master not in reference_only or master not in group["boards"] or "reference_controller" in group:
+            continue
+        del group["master"]
+        group["reference_controller"] = addresses[master]
+        group["boards"].remove(master)
+        group.get("reference_cables", {}).pop(master, None)
+        layout["boards"].pop(master)
+        layout.get("installation_residual", {}).pop(master, None)
+    return layout, [addresses[name] for name in layout["boards"]] if hosts is not None else None
 
 
 def _placements(grid):

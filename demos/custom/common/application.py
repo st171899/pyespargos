@@ -401,7 +401,8 @@ class ESPARGOSApplication(PyQt6.QtWidgets.QApplication):
                 self.ready = True
                 self.initComplete.emit()
 
-            threading.Thread(target=_init_worker, daemon=True).start()
+            self._init_thread = threading.Thread(target=_init_worker, daemon=True)
+            self._init_thread.start()
 
         # If the modality provides a drawer backend, wait for its initial
         # configuration to be applied before starting the pool.

@@ -3,11 +3,13 @@
 
 import argparse
 import copy
+from contextlib import ExitStack
 from fractions import Fraction
 from functools import cached_property
 from math import gcd
 import os
 import pathlib
+import signal
 import sys
 import threading
 import time
@@ -35,8 +37,9 @@ from espargos.iq.calibration.reciprocity_fit import DisconnectedLinks
 from espargos import CalibrationError, IQCalibrationError
 from espargos.iq.tx.control import _replay_preparation_failed
 from demos.custom.common.iq_application import ESPARGOSIQApplication
+from demos.custom.common.array_layout import radar_layout
 from demos.custom.common.iq_waterfall import WaterfallImageProvider, power_db_row
-from radar_tx import format_sensor, RadarTransmitter, configure_receivers, calibrate_radar_timing, reset_radar_boards
+from radar_tx import format_sensor, RadarTransmitter, configure_receivers, calibrate_radar_timing, reset_radar_boards, steady_radar_capture
 from radar_transport import install_radar_transport
 from beamforming import AZIMUTH_DEG, ELEVATION_DEG, planar_power, horizontal_power, horizontal_mean_power, range_angle_power
 from clutter import RollingClutter, replay_sections
@@ -286,12 +289,6 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         self._tx_status = "Select transmit sensors, then apply and start."
         if self.args.calibration_path is None:
             self.args.calibration_path = "reference" if self.args.tx_calibration == "monitor" else self._reciprocity_antenna_path(self.args.tx_output)
-        if self.args.timing_path is None:
-            array = self.get_initial_config("combined-array") or {}
-            master = array.get("boards", {}).get(array.get("reference-master"), {})
-            external_ref = master.get("reference-only") or array.get("reference_controller") or self.get_initial_config("pool", "reference_controller")
-            external_ref = external_ref or any(group.get("reference_controller") for group in self.get_initial_config("clock_groups", default=[]))
-            self.args.timing_path = self._reciprocity_antenna_path(self.args.tx_output) if external_ref else "reference"
         self._tx_settings = {key: getattr(self.args, key) for key in ("frequency_mhz", "tx_gain_a", "tx_gain_b", "tx_bandwidth", "tx_output", "tx_azimuth", "tx_elevation", "tx_squint", "tx_calibration", "calibration_path", "timing_path")}
         self._tx_settings.update({key: self.get_initial_config("app", key) for key in self.PING_TX_DEFAULTS})
         configured_bandwidth = self.get_explicit_initial_config("app", "bandwidth_hz")
@@ -412,18 +409,31 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         self.appConfigChanged.connect(self._on_app_config_changed)
         self.remove_los = bool(self.appconfig.get("remove_los"))
 
+    def _make_pool(self, *, layout=None, hosts=None):
+        layout, hosts = radar_layout(layout, hosts)
+        return super()._make_pool(layout=layout, hosts=hosts)
+
     def _prepare_pool_init(self, additional_calibrate_args):
         additional_calibrate_args = super()._prepare_pool_init(additional_calibrate_args)
+        if self.args.timing_path is None:
+            external_reference = any(group.reference_controller is not None for group in self.pool.clock_groups)
+            self.args.timing_path = self._reciprocity_antenna_path(self.args.tx_output) if external_reference else "reference"
+            self._tx_settings["timing_path"] = self.args.timing_path
         install_radar_transport(self.pool)
         return additional_calibrate_args
 
     def _create_receiver(self, owner):
-        self.request_mode(owner)
-        self.radar_tx = RadarTransmitter(owner, self.args)
-        self.radar_tx.configure()
-        receiver = owner.iq_rx
-        install_radar_maintenance(receiver, self._local_capture_mode)
-        return receiver
+        try:
+            self.request_mode(owner)
+            self.radar_tx = RadarTransmitter(owner, self.args)
+            with steady_radar_capture(owner):
+                self.radar_tx.configure()
+            receiver = owner.iq_rx
+            install_radar_maintenance(receiver, self._local_capture_mode)
+            return receiver
+        except Exception:
+            self._restore_wifi_mode()
+            raise
 
     def _array_groups(self):
         pool = getattr(self, "pool", None)
@@ -1371,7 +1381,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         self._start_tx()
 
     def _start_tx(self, live=False, *, steering_only=False):
-        if self._tx_busy or not self.ready:
+        if self._shutting_down or self._tx_busy or not self.ready:
             return
         if self.iqcontrol is None or self.iqcontrol.referenceBusy:
             self._tx_status = "Wait for IQ synchronization to finish."
@@ -1419,19 +1429,20 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
 
     @PyQt6.QtCore.pyqtSlot()
     def stopTx(self):
-        if not self.txBusy:
+        if self.iqcontrol is not None and not self._shutting_down and not self.txBusy:
             self._live_tx_pending = False
             self._live_tx_timer.stop()
             self._run_tx_operation(self._stop_ping_tx, "Stopping TX…")
 
-    def _run_tx_operation(self, operation, status):
+    def _run_tx_operation(self, operation, status, *, failure=None):
         self._tx_busy = True
         self._tx_status = status
         self.txStateChanged.emit()
 
         def run():
             try:
-                result = operation()
+                with self.iqcontrol._reference_io_lock:
+                    result = operation()
             except Exception as error:
                 self.logger.exception("Radar TX operation failed")
                 try:
@@ -1440,40 +1451,42 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                     error = RuntimeError(f"{error}; could not confirm TX stop: {stop_error}")
                 self.txOperationDone.emit((None, str(error)))
             else:
-                self.txOperationDone.emit((result, None))
+                self.txOperationDone.emit((result, failure))
 
         self._tx_worker = threading.Thread(target=run, name="radar-tx")
         self._tx_worker.start()
 
     def _finish_tx_operation(self, outcome):
         result, error = outcome
-        if error is None:
-            self._ensure_receive_board()
-        for name in ("_clutter_history", "_sample_radar", "_radar_capture_meta"):
-            history = getattr(self, name, None)
-            if history is not None:
-                history.clear()
-        self._doppler_dirty = True
-        self.block_acc.clear()
-        self.block_time.clear()
-        self.last_display_block = -1
-        with self._pending_lock:
-            self._pending_clusters.clear()
-        if self.iqcontrol is not None:
+        try:
+            if result is not None:
+                self._ensure_receive_board()
+            for name in ("_clutter_history", "_sample_radar", "_radar_capture_meta"):
+                getattr(self, name).clear()
+            self._doppler_dirty = True
+            self.block_acc.clear()
+            self.block_time.clear()
+            self.last_display_block = -1
+            with self._pending_lock:
+                self._pending_clusters.clear()
+            if result is not None:
+                self._show_radar_replay(*result[:2])
+                if self.remove_los:
+                    self._reset_clutter()
+        except Exception as display_error:
+            self.logger.exception("Could not apply the TX result to the radar display")
+            error = str(display_error)
+        finally:
             if self._tx_calibrating:
-                valid = error is None and result is not None and result[2]
-                self._tx_calibration_valid = valid
-                if not valid:
+                self._tx_calibrating = False
+                self._tx_calibration_valid = error is None and result is not None and result[2]
+                if not self._tx_calibration_valid:
                     self._radar_timing = None
                 self.iqcontrol._end_reference(bool(self.pool.calibrations.select(mode="iq_rx").groups) and self.iqcontrol.capture_valid is not False)
-            else:
-                self.iqcontrol._correction_cache.clear()
-        self._tx_calibrating = False
-        if result is not None:
-            self._tx_waveform, self._active_ping_config = result[:2]
-            self.appconfig.set(self._active_ping_config)
-            if self.remove_los:
-                self._reset_clutter()
+        if error is not None and result is not None:
+            self._live_tx_pending = False
+            self._run_tx_operation(self._stop_ping_tx, "Stopping TX after a display error…", failure=error)
+            return
         calibrated = self.iqcontrol is not None and not self.iqcontrol.syncNeeded and self._tx_calibration_valid and self._radar_timing is not None
         self._tx_status = (
             f"TX failed: {error}" if error else (("ESPARGOS TX running · TX/RX phase and timing calibrated." if calibrated else "ESPARGOS TX running · Use Sync + Calibration to calibrate TX and RX.") if result is not None else "TX stopped.")
@@ -1484,6 +1497,10 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             self._live_tx_pending = False
         self.angleChanged.emit()
         self.txStateChanged.emit()
+
+    def _show_radar_replay(self, reference, config):
+        self._tx_waveform, self._active_ping_config = reference, config
+        self.appconfig.set(config)
 
     def _stop_ping_tx(self):
         """Synchronous mute for the worker and application shutdown."""
@@ -2666,6 +2683,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         reference = None
         errors = []
         stage = "configuring radar"
+        capture_settings = ExitStack()
         try:
             reference_only = any(g.reference_controller is not None for g in self.pool.clock_groups)
             if reference_only and settings["tx_calibration"] == "monitor":
@@ -2675,6 +2693,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             setup = candidate.calibration_setup
             if resume:
                 self._stop_ping_tx()
+            capture_settings.enter_context(steady_radar_capture(self.pool))
             self.radar_tx = candidate
             candidate.configure()
             self.pool._read_clocks()
@@ -2724,7 +2743,9 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                         self.logger.info("%s calibrated in %.2f s", label, time.monotonic() - before)
                         return True
                     except Exception as error:
-                        transient = isinstance(error, (IQCalibrationError, DisconnectedLinks, CalibrationError)) or str(error) == "A transmitter restarted during calibration"
+                        transient = isinstance(error, (IQCalibrationError, DisconnectedLinks, CalibrationError))
+                        if isinstance(error, RuntimeError):
+                            transient |= str(error).startswith(("Reciprocal calibration did not validate:", "A transmitter restarted during calibration", "A transmitter restarted while applying calibration"))
                         transient |= retry is not None and _replay_preparation_failed(error)
                         if attempt == 0 and transient:
                             self.logger.info("%s retry after %.2f s: %s", label, time.monotonic() - before, error)
@@ -2793,6 +2814,8 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                         # the live states before reporting which fits survived.
                         tx_valid = candidate.calibration_valid()
                         rx_valid = candidate.rx_calibration_valid()
+            stage = "restoring capture settings"
+            capture_settings.close()
             self._tx_calibration_valid = tx_valid
             if self.iqcontrol is not None:
                 self.iqcontrol.capture_valid = rx_valid
@@ -2818,17 +2841,28 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 self._stop_ping_tx()
             except Exception as stop_error:
                 error.add_note(f"Could not confirm TX was muted: {stop_error}")
+            try:
+                capture_settings.close()
+            except Exception as restore_error:
+                error.add_note(f"Could not restore the RX triggers: {restore_error}")
             self._calibration_status = f"Calibration failed while {stage}: {error}"
             self.radarCalibrationDone.emit((None, None, False, str(error)))
             raise
 
     def _finish_radar_calibration(self, outcome):
         reference, cfg, resume, error = outcome
-        if error is None:
-            self._ensure_receive_board()
-        if resume and reference is not None:
-            self._tx_waveform, self._active_ping_config = reference, cfg
-            self.appconfig.set(cfg)
+        try:
+            if error is None:
+                self._ensure_receive_board()
+            if resume and reference is not None:
+                self._show_radar_replay(reference, cfg)
+        except Exception as display_error:
+            self.logger.exception("Could not apply calibration to the radar display")
+            self._calibration_status = f"Could not apply calibration: {display_error}"
+            if resume:
+                self._run_tx_operation(self._stop_ping_tx, "Stopping TX after a display error…", failure=str(display_error))
+                self.radarConfigChanged.emit()
+                return
         self._tx_status = self._calibration_status
         self.txStateChanged.emit()
         self.radarConfigChanged.emit()
@@ -2836,6 +2870,8 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
     def _start_iq_gui(self):
         """After the framework pool is up: expose the pool's QML adapter,
         subscribe the display to delivered clusters, and synchronize/calibrate IQ."""
+        if self._shutting_down:
+            return
         hosts = ", ".join(b.host for b in self.receiver.boards)
         self.logger.info(f"IQ capture starting ({len(self.receiver.boards)} board(s): {hosts})")
         self.iqcontrol = self.create_iq_controller(sync_operation=self._synchronize_radar, config_operation=lambda config: configure_receivers(self.pool, config))
@@ -2884,39 +2920,30 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         self.txcontrol.poll.stop()
         self.txcontrol.executor.shutdown(wait=True)
         self.render_running = False
+        init_worker = getattr(self, "_init_thread", None)
+        if init_worker is not None:
+            init_worker.join()
         if self._tx_worker is not None:
             self._tx_worker.join()
-        # Calibration restores saved waveforms and roles in its finally blocks.
-        # It must finish before the last hardware cleanup, not in the base
-        # shutdown after replay buffers have already been reset.
-        controller = getattr(self, "iqcontrol", None)
-        worker = getattr(controller, "_reference_thread", None)
-        if worker is not None:
-            worker.join()
-        if controller is not None:
-            # Drain a reference-tone write already in flight and discard queued
-            # edits. A late tone worker must not re-enable REF after cleanup.
-            with controller._reference_io_lock:
-                controller._reference_busy = True
-                with controller._tone_state_lock:
-                    controller._tone_pending = None
         worker = getattr(self, "_render_worker", None)
         if worker is not None:
             worker.join()
         if hasattr(self, "_sample_radar"):
             self._sample_radar.close()
         try:
-            try:
-                self._stop_ping_tx()
-            except Exception:
-                self.logger.exception("Could not confirm radar TX mute; continuing board cleanup")
-            if hasattr(self, "pool"):
-                try:
-                    reset_radar_boards(self.pool)
-                except Exception:
-                    self.logger.exception("Radar board cleanup incomplete; next startup may require recovery")
-        finally:
-            super().onAboutToQuit()  # ESPARGOSIQApplication restores WiFi mode
+            super().onAboutToQuit()
+        except Exception:
+            self.logger.exception("Radar connection cleanup failed")
+
+    def _restore_wifi_mode(self):
+        if getattr(self, "_radar_boards_restored", False):
+            return
+        try:
+            reset_radar_boards(self.pool)
+        except Exception:
+            self.logger.exception("Radar board cleanup incomplete; next startup may require recovery")
+        else:
+            self._radar_boards_restored = True
 
     # ---- entry point ----
 
@@ -2944,14 +2971,26 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         return super().exec()
 
 
-if __name__ == "__main__":
+def main():
     app = EspargosPulseRadarAnalyzer(sys.argv)
+    shutdown_signal = None
+
+    def request_shutdown(signum, _frame):
+        nonlocal shutdown_signal
+        if shutdown_signal is None:
+            shutdown_signal = signum
+            PyQt6.QtCore.QTimer.singleShot(0, app.quit)
+
+    signal.signal(signal.SIGINT, request_shutdown)
+    signal.signal(signal.SIGTERM, request_shutdown)
     try:
-        sys.exit(app.exec())
-    except KeyboardInterrupt:
-        print("Interrupted by user; shutting down cleanly.", file=sys.stderr)
-        sys.exit(130)
+        exit_code = app.exec()
     finally:
         # Qt emits aboutToQuit only when its event loop has started. Also
         # clean up failed startup paths that return before entering that loop.
         app.onAboutToQuit()
+    return 128 + shutdown_signal if shutdown_signal is not None else exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

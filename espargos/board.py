@@ -311,8 +311,8 @@ class Board(object):
             if all(applied[a] == mode for a, mode in modes.items()):
                 return
             if time.monotonic() >= deadline:
-                waiting = sorted(a for a, mode in modes.items() if applied[a] != mode)
-                raise TimeoutError(f"{self.host}: sensors {waiting} did not switch their mode")
+                waiting = ", ".join(f"{self.host}/[{a}] (requested {mode}, reported {applied[a] or 'unavailable'})" for a, mode in sorted(modes.items()) if applied[a] != mode)
+                raise TimeoutError(f"Sensors did not switch their mode: {waiting}")
             time.sleep(0.03)
 
     def get_controller_mode(self) -> str:
