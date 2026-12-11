@@ -435,6 +435,8 @@ def fit(clusters, ref_flat, mask=None):
 
     def label(flat):
         cluster = clusters[0]
+        if not getattr(cluster, "_hosts", None):
+            return str(flat)
         board, position = divmod(flat, 8)
         location = divmod(position, 4)
         revision = cluster.board_revisions[board]

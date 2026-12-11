@@ -18,9 +18,7 @@ repository_root = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(repository_root))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-# These small beam matrices are faster with one BLAS worker; leave CPU time
-# for packet ingestion. An explicit user setting still takes precedence.
-os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+from demos.custom.common.application import CombinedArrayMixin
 
 import numpy as np
 from scipy import fft
@@ -31,7 +29,6 @@ import PyQt6.QtCore
 import PyQt6.QtCharts
 
 import espargos
-from demos.custom.common.application import CombinedArrayMixin
 
 from espargos import CHUNK_SAMPLES, DECIM_TO_FS, IQAccumCluster, SENSOR_COUNT
 from espargos.iq.calibration.reciprocity_fit import DisconnectedLinks
