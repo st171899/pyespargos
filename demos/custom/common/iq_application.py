@@ -58,7 +58,7 @@ class IQController(PyQt6.QtCore.QObject):
         self.logger = logger if logger is not None else logging.getLogger("pyespargos.iq_application")
         # GUI toggle: apply the fine calibration to displayed data
         self.apply_calibration = False
-        self._correction_capture = None
+        self._correction_reference = None
         # reference-tone control: coalescing worker so the controller RPC never
         # blocks the GUI thread and rapid slider/field edits collapse to the last
         self._tone_state_lock = threading.Lock()
@@ -85,9 +85,9 @@ class IQController(PyQt6.QtCore.QObject):
 
     def _observe_capture(self, capture):
         if not self._reference_busy:
-            valid = self.receiver.reference_id(capture) is not None
-            if valid:
-                self._correction_capture = capture
+            match = self.receiver._reference_for(capture)
+            self._correction_reference = None if match is None else match[0]
+            valid = match is not None
             self.capture_valid = valid
             self._set_sync_needed(not valid)
 
@@ -95,7 +95,7 @@ class IQController(PyQt6.QtCore.QObject):
         corrections = self.pool.calibrations.select(mode="iq_rx").groups
         if not corrections or "rf_freq_hz" in config or "adc_decimation" in config:
             self.capture_valid = None
-            self._correction_capture = None
+            self._correction_reference = None
 
     def _begin_reference(self):
         if self._reference_busy:
@@ -108,7 +108,7 @@ class IQController(PyQt6.QtCore.QObject):
         return True
 
     def _end_reference(self, succeeded):
-        self._correction_capture = None
+        self._correction_reference = None
         self._set_sync_needed(not succeeded)
         self._reference_busy = False
         self.calibrationChanged.emit()
@@ -129,7 +129,7 @@ class IQController(PyQt6.QtCore.QObject):
                 for board in self.receiver.boards:
                     set_iq_config(board, config)
             self._check_calibration_config(config)
-            self._correction_capture = None
+            self._correction_reference = None
             self.configChanged.emit(config)
         except Exception as e:
             self.logger.error(f"set_iq_control failed: {e}")
@@ -191,14 +191,14 @@ class IQController(PyQt6.QtCore.QObject):
         """Per-fftshifted-bin correction for (board, firmware antenna id) at
         FFT size n, from the pool's stored calibration; None if not
         calibrated."""
-        capture = self._correction_capture
-        if self._sync_needed or capture is None:
+        reference = self._correction_reference
+        if self._sync_needed or reference is None:
             return None
         row, col = self.receiver.boards[board_index].revision.sensor_index_to_row_col(antenna_id)
-        correction = self.receiver._weights(capture, n)
-        if correction is None or not np.isfinite(correction[board_index, row, col, 0]):
-            return None
-        return correction[board_index, row, col]
+        # Signal captures are board-local. The group's correction grid still
+        # uses physical board indices, like the analyzer's channel selections.
+        correction = reference.weights(n)[board_index, row, col]
+        return correction if np.isfinite(correction[0]) else None
 
     def display_correction(self, board_index, antenna_id, n=CHUNK_SAMPLES):
         """:meth:`cal_correction` gated by the apply-calibration GUI toggle —

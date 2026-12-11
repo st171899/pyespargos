@@ -1707,12 +1707,11 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
 
     @PyQt6.QtCore.pyqtProperty(float, notify=radarConfigChanged)
     def radarZeroSample(self):
-        timing = self._radar_timing
-        if timing is None or not self._tx_calibration_valid or (self.iqcontrol is not None and self.iqcontrol.syncNeeded):
+        delays = self._radar_timing
+        if delays is None or not self._tx_calibration_valid or (self.iqcontrol is not None and self.iqcontrol.syncNeeded):
             return float("nan")
-        # TX probes bypass TX delay correction. Include the correction applied
-        # to the restored waveform, then average circularly across replay wrap.
-        delays = timing
+        # The link procedure reports delay with TX and RX corrections applied.
+        # Average circularly across the replay wrap.
         tx = getattr(self, "radar_tx", None)
         args = getattr(tx, "args", None)
         samples = getattr(args, "samples", CHUNK_SAMPLES)

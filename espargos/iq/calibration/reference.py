@@ -304,7 +304,7 @@ def _acquire_grid(pool, center, timeout=3.0, scope=None, *, threshold=REFERENCE_
                     pool._logger.debug("REF timeout: generations=%s, ready=%s, captured=%s", generations, ready, captured)
                     if not missing:
                         missing = [(bi, a) for bi, a in scope.pairs if len(snapshots.get(((bi, a), generations.get(bi)), {})) != 4]
-                    sensors = ", ".join(f"{pool.boards[bi].host}/{a}" for bi, a in missing)
+                    sensors = ", ".join(f"{pool.boards[bi].host}/[{a}]" for bi, a in missing)
                     raise RuntimeError(f"Broadband sync timed out waiting for {detail}: {sensors}")
                 changed.wait(left)
 
@@ -334,7 +334,7 @@ def _acquire_grid(pool, center, timeout=3.0, scope=None, *, threshold=REFERENCE_
                 try:
                     lag, score = relative_lag(samples, reference, packets[0].producer_wake_write_ptr - ref_edge)
                 except RuntimeError as error:
-                    raise _ReferenceOnsetMismatch(f"{pool.boards[bi].host} antenna {a} at {center / 1e6:g} MHz: {error}") from error
+                    raise _ReferenceOnsetMismatch(f"{pool.boards[bi].host}/[{a}] at {center / 1e6:g} MHz: {error}") from error
                 values[a] = packets[0].fire_time_ns + round(lag * 1e9 / 80e6)
                 scores.append(score)
             anchors.append(values)

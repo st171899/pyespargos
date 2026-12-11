@@ -202,6 +202,7 @@ class IQTxRxLink(CalibrationProcedure):
         check(context.pool, sensors, self.path, self.known_delays_s, self.method)
 
     def run(self, context, sensors):
+        from .calibration.capture import MissingCalibrationCaptures
         from .calibration.delay import TimingProbeClipped, measure
         from .tx.control import _rpc
 
@@ -224,7 +225,7 @@ class IQTxRxLink(CalibrationProcedure):
                     raise
                 gain = max(0, gain - 6)
                 logging.getLogger(__name__).info("%s. Retrying at %d dB with %d TX per capture", error, gain, simultaneous)
-            except ValueError as error:
+            except (ValueError, MissingCalibrationCaptures) as error:
                 attempts.pop(0)
                 if not attempts:
                     raise

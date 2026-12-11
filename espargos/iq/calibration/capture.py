@@ -7,11 +7,16 @@ from espargos.iq.tx.control import TXStatus
 from espargos.iq.rx.packet import IQChunkPacket, IQ_CHUNK_TYPE_HEADER, IQ_CHUNK_FLAG_REFERENCE, IQ_CHUNK_FLAG_REFERENCE_READY
 
 
+class MissingCalibrationCaptures(RuntimeError):
+    """The selected sensors did not all deliver complete probe frames."""
+
+
 class _Captures(TXStatus):
     """Collect consecutive chunks from selected sensors."""
 
     def __init__(self, boards):
         super().__init__(boards)
+        self.hosts = tuple(board.host for board in boards)
         self.ids = set()
         self.pending = {}
         self.frames = {}
@@ -74,8 +79,8 @@ class _Captures(TXStatus):
                     if left <= 0:
                         if allow_missing:
                             break
-                        missing = [i for i, v in self.frames.items() if len(v) < count]
-                        raise RuntimeError(f"Missing calibration captures from sensors {missing}")
+                        missing = ", ".join(f"{self.hosts[i // 8]}/[{i % 8}]" for i, frames in self.frames.items() if len(frames) < count)
+                        raise MissingCalibrationCaptures(f"Missing calibration captures from sensors {missing}")
                     self.changed.wait(left)
                 return {i: list(v) for i, v in self.frames.items() if len(v) == count}
             finally:
