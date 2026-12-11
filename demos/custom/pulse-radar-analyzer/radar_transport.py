@@ -2,8 +2,8 @@
 
 import multiprocessing
 import queue
+import select
 import signal
-import socket
 import time
 from types import MethodType
 
@@ -11,31 +11,34 @@ from types import MethodType
 def _capture(sock, output, stop, counters):
     # Batching avoids one multiprocessing message per tiny controller datagram.
     # Queue and batch sizes bound storage; overload is explicit, never silent.
+    from espargos.board import STREAM_UDP_BATCH_PACKETS
     from espargos.hardware.sensor import SENSOR_PACKET_TYPE_HEADER, SensorPacket, SensorMessageReassembler
 
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     reassembler = SensorMessageReassembler()
     magic = SENSOR_PACKET_TYPE_HEADER.to_bytes(4, "little")
-    sock.settimeout(0.005)
+    sock.setblocking(False)
     batch = []
     deadline = time.monotonic() + 0.005
     try:
         while not stop.is_set():
-            try:
-                data, _ = sock.recvfrom(65535)
-                counters[0] += 1
-                counters[1] += len(data)
-                if data:
+            readable, _, _ = select.select((sock,), (), (), 0.005)
+            if readable:
+                for _ in range(STREAM_UDP_BATCH_PACKETS):
+                    try:
+                        data = sock.recv(65535)
+                    except BlockingIOError:
+                        break
+                    counters[0] += 1
+                    counters[1] += len(data)
                     if data.startswith(magic):
                         try:
                             batch.extend(reassembler.push(SensorPacket.from_bytes(data)))
                         except ValueError:
                             # Let the existing dispatcher report malformed packets.
                             batch.append(data)
-                    else:
+                    elif data:
                         batch.append(data)
-            except socket.timeout:
-                pass
             if batch and (len(batch) >= 64 or time.monotonic() >= deadline):
                 try:
                     output.put(batch, timeout=0.2)
@@ -106,14 +109,6 @@ def _dispatch_message(board, message):
             board._logger.exception("Sensor-message callback failed for type 0x%08x", kind)
 
 
-def _dispatch(board, messages):
-    if isinstance(messages, list):
-        for message in messages:
-            _dispatch_message(board, message)
-    else:
-        _dispatch_message(board, messages)
-
-
 def install_radar_transport(pool):
     """Install before Pool.open(); no shared Board code or RF settings change."""
     from espargos.board import Board
@@ -129,5 +124,5 @@ def install_radar_transport(pool):
             raise RuntimeError("Install radar transport before opening the pool")
         if not hasattr(board, "_radar_original_stream_handler"):
             board._radar_original_stream_handler = board._stream_handle_message
-            board._stream_handle_message = MethodType(_dispatch, board)
+            board._stream_handle_message = MethodType(_dispatch_message, board)
         board._stream_loop_udp = MethodType(_buffered_udp_loop, board)

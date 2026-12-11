@@ -422,7 +422,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         self.radar_tx = RadarTransmitter(owner, self.args)
         self.radar_tx.configure()
         receiver = owner.iq_rx
-        install_radar_maintenance(receiver)
+        install_radar_maintenance(receiver, self._local_capture_mode)
         return receiver
 
     def _array_groups(self):
@@ -1971,12 +1971,16 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         points = [PyQt6.QtCore.QPointF(float(angle), float(value)) for angle, value in zip(angles, spectrum)]
         series.replace(points)
 
+    def _local_capture_mode(self):
+        if not self.txBusy and self.display_mode not in ("angle", "radar", "doppler"):
+            return self._display_config.get("trigger", {}).get("mode")
+        return None
+
     def _receive_cluster_ready(self, cluster):
         boards = EspargosPulseRadarAnalyzer._receive_boards(self)
-        # Radar pulses must reach the selected aperture before the one-shot
-        # library callback fires. A fixed display delay cannot ensure this.
-        radar = getattr(self, "_display_config", {}).get("trigger", {}).get("mode") == "radar"
-        if len(boards) == 1 and not radar:
+        # The first delivered snapshot is detached. Wait for the selected RX
+        # lanes or for expiry before accepting it for Interval or Accumulate.
+        if len(boards) == 1 and (cluster.settled or cluster.trigger_mode == "signal"):
             return bool(cluster.completion[boards[0]].any())
         if cluster.settled:
             return True
@@ -1989,7 +1993,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             cells = [(b, *self.receiver.boards[b].revision.sensor_index_to_row_col(a)) for b, antennas in selection for a in antennas]
             self._completion_selection = tuple(np.asarray(v, dtype=int) for v in zip(*cells))
             self._completion_selection_key = selection_key
-        return bool(cluster.completion[self._completion_selection].all())
+        return len(self._completion_selection) > 0 and bool(cluster.completion[self._completion_selection].all())
 
     def _on_iq_cluster(self, cluster):
         """Pool cluster callback (runs on the pool's processing thread; keep
@@ -2005,10 +2009,11 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
     def _drain_sets(self):
         """Yield a separate group of display sets for each Radar observation."""
         with self._pending_lock:
-            # Radar callbacks already guarantee complete or settled packets.
-            # A second fixed wait only adds latency and merges ready batches.
+            # Radar and local Interval/Accumulate callbacks already deliver
+            # complete or settled sets. Keep the existing wait for Signal.
             radar = self._display_config.get("trigger", {}).get("mode") == "radar"
-            cutoff = time.monotonic() - (0 if radar else DISPLAY_SETTLE_SECONDS)
+            settled = radar or self._local_capture_mode() in ("interval", "accumulate")
+            cutoff = time.monotonic() - (0 if settled else DISPLAY_SETTLE_SECONDS)
             count = 0
             while count < len(self._pending_clusters) and self._pending_clusters[count][0] <= cutoff:
                 count += 1
@@ -2842,8 +2847,8 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         self.iqcontrol.set_apply_calibration(bool(self.appconfig.get("apply_calibration")))
         self.engine.rootContext().setContextProperty("iqcontrol", self.iqcontrol)
         self.iqcontrol.get_config_json()
-        # Radar callbacks wait for the selected RX aperture or settled partial
-        # data. The local waterfall starts settling from its selected board.
+        # Only accept a snapshot after the selected receivers have reported
+        # or the acquisition has settled.
         for source in (self.receiver.measurements["interval"], self.receiver.measurements["accumulate"], self.receiver.measurements["signal"].chunks):
             source.subscribe(on_first=self._on_iq_cluster, accept_when=self._receive_cluster_ready)
         self.receiver.measurements["batched_accumulate"].subscribe(self._on_iq_cluster, accept_when=self._receive_cluster_ready)
