@@ -7,15 +7,17 @@ from contextlib import contextmanager
 
 import numpy as np
 
-from demos.custom.common.iq_calibration import ensure_replay_sample_rate
+from demos.custom.common.iq_calibration import DAC_RATE_HZ, ensure_replay_sample_rate
 from demos.custom.common.radar_trigger import set_iq_config
 from demos.custom.common.iq_tx_controller import beam_delays, beam_direction
 
 from espargos import CalibrationError, CalibrationState, EspargosHTTPStatusError, IQChunkPacket, IQMonitor, IQReciprocity, IQReference, IQTxRxLink, Sensor
 from espargos.iq import control as iq_control
 from espargos.iq.calibration.reference import _map
-from espargos.iq.tx.control import _replay_preparation_failed, _rpc, _wait, _waveform
+from espargos.iq.tx.control import _replay_preparation_failed, _rpc, _wait, _waveform, estimated_playback_sample
 from espargos.iq.tx.waveforms import IQSamples
+from espargos.iq.rx.packet import IQ_SYNC_INFO_SEQ_MASK
+from radar_scan import ScanGridMismatch, scan_direction
 
 
 @contextmanager
@@ -465,6 +467,31 @@ class RadarTransmitter:
         self.session.mute(False)
         return reference
 
+    def scan_step(self, boundary, point):
+        """Schedule beam 1 on a validated capture boundary and confirm playback."""
+        if self._beam_squint[0]:
+            raise ValueError("Turn off beam-squint correction for beam 1 to scan")
+        if boundary.gap_chunks == 0:
+            return None
+
+        def generation_matches(entry):
+            board, expected = entry
+            return iq_control.get_rx_status(self.pool.boards[board])["config_generation"] == expected
+
+        if not all(_map(generation_matches, boundary.generations)):
+            return None
+        states = self.session.read()
+        sensors = [states[b]["sensors"][a] for b, a in self.selected]
+        if not all(s["enabled"] and s["sync_seq"] & IQ_SYNC_INFO_SEQ_MASK == boundary.sync and s["applied_sample_rate_hz"] == DAC_RATE_HZ for s in sensors):
+            raise ScanGridMismatch("TX and RX do not share the scan sample grid")
+        sample = boundary.target(max(map(estimated_playback_sample, sensors)))
+        if sample is None:
+            return None
+        direction = beam_direction(scan_direction(point))
+        self.session.steer(dict.fromkeys(self._beam_signals[0], direction), at_sample=sample).wait(timeout=0.8)
+        self._beam_directions = (direction, *self._beam_directions[1:])
+        return sample
+
     def prepare_calibration_helpers(self, timeout=10):
         """Give RX-only pilot helpers a known silent source before calibration.
 
@@ -600,6 +627,13 @@ class RadarTransmitter:
         configs = _map(read_iq_config, scope.boards)
         sequences = {configs[bi].get("sync_seq") for bi in scope.active}
         return scope.has_grid(configs) and len(sequences) == 1
+
+    def scan_grid_valid(self):
+        configs = _map(iq_control.get_config, self.pool.boards)
+        states = self.session.read()
+        sequences = {c.get("sync_seq", 0) for b, c in enumerate(configs) if self.receivers(b)}
+        sequences.update(states[b]["sensors"][a]["sync_seq"] for b, a in self.selected)
+        return len(sequences) == 1 and bool(next(iter(sequences)))
 
     def calibrate_rx(self):
         """Measure receive phase without replacing TX calibration."""

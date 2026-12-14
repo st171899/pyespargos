@@ -10,6 +10,17 @@ ColumnLayout {
     Material.theme: Material.Dark
     clip: true
     spacing: 12
+    readonly property var scanState: backend.txController.state
+
+    component ScanBound: SpinBox {
+        required property int bound
+        objectName: "radarScanBound" + bound
+        from: -90
+        to: 90
+        editable: true
+        value: panel.scanState.scan_bounds[bound]
+        onValueModified: backend.txController.setScanBound(bound, value)
+    }
 
     Label { text: "Transmission setup"; font.pixelSize: 22; font.bold: true }
     Label {
@@ -124,6 +135,33 @@ ColumnLayout {
         onClicked: backend.txController.setSetting("unlocked", checked)
     }
     Label { text: "Beam 1 supplies the matched-filter reference."; Layout.fillWidth: true }
+    CheckBox {
+        objectName: "radarSlowScan"
+        text: "Slow scan (beam 1)"
+        checked: panel.scanState.scan_enabled
+        onClicked: backend.txController.setScanEnabled(checked)
+    }
+    GridLayout {
+        visible: panel.scanState.scan_enabled
+        Layout.fillWidth: true
+        columns: 3
+        Label { text: "Angle" }
+        Label { text: "Min (°)" }
+        Label { text: "Max (°)" }
+        Label { text: "Azimuth" }
+        ScanBound { bound: 0 }
+        ScanBound { bound: 1 }
+        Label { text: "Elevation" }
+        ScanBound { bound: 2 }
+        ScanBound { bound: 3 }
+        Label {
+            visible: panel.scanState.scan_message.length > 0
+            Layout.columnSpan: 3
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            text: panel.scanState.scan_message
+        }
+    }
     RadarBeamEditor {
         id: beamEditor
         controller: backend.txController
@@ -209,6 +247,7 @@ ColumnLayout {
                 Layout.columnSpan: 2
                 Label { text: numberRow.modelData.label; Layout.preferredWidth: 270 }
                 SpinBox {
+                    enabled: !panel.scanState.scan_enabled || (numberRow.modelData.key !== "tx_azimuth" && numberRow.modelData.key !== "tx_elevation")
                     property real scale: numberRow.modelData.scale || 1
                     property real unit: numberRow.modelData.unit || 1
                     from: numberRow.modelData.min * scale

@@ -278,6 +278,22 @@ The sidebar provides waveform previews and the extended power range switch.
 The reference monitor section has been removed. Preview and transmission use
 the same quantized source in both pulse and IQ waveform modes.
 
+**Slow scan (beam 1)** starts off. Set the azimuth and elevation limits to
+sweep across the top row, step down, sweep back across the next row, then
+retrace the path upward. A rectangle has at least five elevation rows, and
+points are at most 5° apart. Equal limits hold that axis fixed, and setting
+both pairs equal holds one direction. The selected
+direction moves in the TX sphere, and the small green tick on the receive
+heatmap shows the TX beam's horizontal pointing direction.
+
+Scan steering uses phase-only weights. Turn off beam-squint correction for
+beam 1 to use it. The analyzer runs a shared TX/RX calibration if the two
+apertures currently use separate sample grids. In Accumulate, moves
+fit after the last summed samples and before the next accumulation. In
+Radar, the analyzer waits for the last profile to arrive from the selected
+receivers and schedules a move in the remaining readout gap. The beam holds
+its direction when the configured timing leaves no usable gap.
+
 **Chirp bandwidth / TX rate** selects both the source rate and the chirp sweep
 width. It offers 80, 40 (default), 20, 10, 5, and 2.5 MHz/MSa/s. Use
 `-o app.fs_hz=20000000` for a scripted launch at 20 MHz. **Pulse length** and

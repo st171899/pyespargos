@@ -975,6 +975,27 @@ Common.ESPARGOSApplication {
 							}
 						}
 
+							Rectangle {
+								id: scanMarker
+								objectName: "radarScanDirection"
+								readonly property var state: backend.txController.state
+								readonly property var point: state.scan_point
+								readonly property real bearing: Math.asin(-(point.u || 0))
+								visible: backend.txActive && state.scan_enabled && point.azimuth !== undefined
+								width: 3
+								height: 14
+								radius: 1.5
+								color: "#70cf8e"
+								opacity: 0.8
+								z: 11
+								x: gridOverlayCanvas.origin_x + Math.sin(bearing) * gridOverlayCanvas.plotRadius - width / 2
+								y: gridOverlayCanvas.origin_y - Math.cos(bearing) * gridOverlayCanvas.plotRadius - height / 2
+								rotation: bearing * 180 / Math.PI
+								HoverHandler { id: scanMarkerHover }
+								ToolTip.visible: scanMarkerHover.hovered
+								ToolTip.text: "TX beam 1 · " + (point.azimuth || 0).toFixed(1) + "° azimuth · " + (point.elevation || 0).toFixed(1) + "° elevation"
+							}
+
 						// Polar Vector Ring Overlay Grid (Layered correctly on top)
 						Canvas {
 							id: gridOverlayCanvas

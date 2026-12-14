@@ -58,6 +58,7 @@ ColumnLayout {
         MouseArea {
             anchors.fill: parent
             objectName: root.objectPrefix + "BeamDrag"
+            enabled: !root.controller.state.scan_enabled
             preventStealing: true
             property int draggedBeam: -1
             function steer(x,y) {

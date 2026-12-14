@@ -2710,6 +2710,11 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             measure_tx = bool(candidate.antennas and group != "rx" and not tx_valid)
             measure_rx = group != "tx" and not rx_valid
             mixed = bool(candidate.mixed_boards)
+            joint_scan = group is None and self.txcontrol.data["scan_enabled"] and candidate.antennas and not (tx_valid and rx_valid and candidate.scan_grid_valid())
+            if joint_scan:
+                # The two apertures need one anchor for DAC-scheduled steering.
+                measure_tx = True
+                measure_rx = False
             if measure_rx and not measure_tx and mixed and not candidate.rx_grid_valid():
                 # A mixed board can acquire a new grid only with all lanes
                 # temporarily receiving. That procedure also measures TX.
@@ -2769,6 +2774,9 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 def retry_tx(error):
                     nonlocal borrowed_rx
                     restore_tx_roles()
+                    if joint_scan:
+                        candidate.calibrate_joint()
+                        return
                     if (
                         not mixed
                         and settings["tx_calibration"] == "reciprocity"
@@ -2783,13 +2791,13 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                     else:
                         candidate.calibrate_tx()
 
-                tx_valid = measure("TX phase", candidate.calibrate_tx, retry=retry_tx)
+                tx_valid = measure("Shared TX/RX grid" if joint_scan else "TX phase", candidate.calibrate_joint if joint_scan else candidate.calibrate_tx, retry=retry_tx)
                 if not tx_valid:
                     measure("Restore muted TX roles", candidate.configure)
                 self._calibrated_tx_setup = setup if tx_valid else None
-                if mixed or borrowed_rx:
+                if joint_scan or mixed or borrowed_rx:
                     rx_valid = rx_measured = tx_valid and candidate.rx_calibration_valid(capture_valid=True)
-                    measure_rx = group != "tx" and not rx_valid
+                    measure_rx = not joint_scan and group != "tx" and not rx_valid
             elif tx_valid:
                 self.logger.info("Reusing TX phase calibration")
             if measure_rx:
@@ -2888,6 +2896,8 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         for source in (self.receiver.measurements["interval"], self.receiver.measurements["accumulate"], self.receiver.measurements["signal"].chunks):
             source.subscribe(on_first=self._on_iq_cluster, accept_when=self._receive_cluster_ready)
         self.receiver.measurements["batched_accumulate"].subscribe(self._on_iq_cluster, accept_when=self._receive_cluster_ready)
+        for mode in ("accumulate", "batched_accumulate"):
+            self.receiver.measurements[mode].subscribe(self.txcontrol.observe_scan_capture)
         self.receiver.measurements["signal"].subscribe(lambda capture: None)
 
         self._tx_settings["tx_sensors"] = [f"{self.pool.names[b]}.{a}" for b, a in sorted(self.radar_tx.selected)]
@@ -2917,6 +2927,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         self._shutting_down = True
         self._live_tx_timer.stop()
         self.txcontrol.timer.stop()
+        self.txcontrol.scan_timer.stop()
         self.txcontrol.poll.stop()
         self.txcontrol.executor.shutdown(wait=True)
         self.render_running = False
