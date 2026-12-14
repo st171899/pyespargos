@@ -27,7 +27,6 @@ from espargos.calibration import Calibration, CalibrationError
 from .measurements import IQMeasurements
 from espargos.iq.calibration import reference as iq_reference
 from espargos.hardware.control_legacy import check_iq_rx_settings
-from espargos.iq.calibration import tone as iq_tone
 from .accum_cluster import IQAccumCluster
 from .stream import IQ_RX_STREAM_RATES, IQStreamCluster, IQStreamPacket, receive_sample_rate
 from .cluster import CHUNK_SAMPLES, IQCluster
@@ -126,7 +125,7 @@ class _BoardSignalTransport:
         with self._signal_recovery_lock:
             self._signal_epoch_mismatch_streak = 0
 
-    def _signal_capture_rejected(self, reason):
+    def _signal_capture_rejected(self, reason, generation):
         """Recover fail-closed Signal state without accepting bad data.
 
         One mismatch can be a transient bank-boundary race and is safely
@@ -160,19 +159,9 @@ class _BoardSignalTransport:
 
         def recover():
             try:
-                if epoch_mismatch:
-                    self._logger.warning(
-                        "Signal source banks diverged for %d consecutive " "events; resetting the array-wide capture barrier",
-                        _SIGNAL_EPOCH_MISMATCH_RECOVERY_THRESHOLD,
-                    )
-                else:
-                    self._logger.warning("Signal event had an incomplete sensor set; resetting " "the array-wide capture barrier")
-                # Event validation stays on this host. Ask the controller only
-                # to perform the physical all-sensor boundary: hold BOOT low,
-                # broadcast a fresh generation, then release the shared net.
-                self._signal_try_rearm("dropped-event recovery")
-            except Exception as error:
-                self._logger.warning("automatic Signal recovery failed: %s", error)
+                context = "repeated source bank mismatches" if epoch_mismatch else "incomplete sensor set"
+                if self._signal_try_rearm(context, generation):
+                    self._logger.warning("Reset the Signal capture barrier after %s", context)
             finally:
                 with self._signal_recovery_lock:
                     self._signal_epoch_mismatch_streak = 0
@@ -184,24 +173,18 @@ class _BoardSignalTransport:
             daemon=True,
         ).start()
 
-    def _signal_try_rearm(self, context) -> bool:
-        """Config-checked, retried barrier rearm. True when the rearm was sent.
-
-        ``set_iq_control {"rearm_signal": true}`` is only valid while the
-        stored configuration is Signal mode. A mode change racing the recovery
-        thread must be a silent skip, not a one-shot failure that leaves a
-        genuinely wedged barrier stalled forever.
-        """
+    def _signal_try_rearm(self, context, generation, *, silent_since=None) -> bool:
+        """A delayed rejection or watchdog retry must not reset a new capture session."""
 
         for attempt in range(3):
             try:
                 config = iq_control.get_config(self.board)
                 trigger = config.get("trigger", {})
                 if trigger.get("mode") != "signal" or not trigger.get("antennas"):
-                    self._logger.info(
-                        "Signal rearm (%s) skipped: array no longer in Signal mode",
-                        context,
-                    )
+                    return False
+                if generation is not None and config.get("config_generation", generation) != generation:
+                    return False
+                if silent_since is not None and (self.last_chunk_at != silent_since or config.get("boot_line_high") or not config.get("boot_released")):
                     return False
                 iq_control.rearm_signal_capture(self.board)
                 return True
@@ -245,16 +228,19 @@ class _BoardSignalTransport:
                 # temporarily unreachable controller) more than every 2 s.
                 self._signal_recovery_not_before = time.monotonic() + 2.0
             try:
-                self._signal_watchdog_check(quiet)
+                self._signal_watchdog_check(stamp)
             finally:
                 with self._signal_recovery_lock:
                     self._signal_recovery_running = False
 
-    def _signal_watchdog_check(self, quiet):
+    def _signal_watchdog_check(self, stamp):
         try:
             config = iq_control.get_config(self.board)
         except Exception:
             return
+        if self.last_chunk_at != stamp:
+            return
+        quiet = time.monotonic() - stamp
         trigger = config.get("trigger", {})
         if trigger.get("mode") != "signal" or not trigger.get("antennas"):
             # No longer in Signal mode: disarm until Signal traffic returns.
@@ -272,18 +258,15 @@ class _BoardSignalTransport:
         # Signal mode, holdoff long expired, zero chunk traffic, and a sensor
         # holds the shared BOOT net low: the fail-closed barrier is wedged
         # (e.g. an ACK lost in transit, or a local capture fault). Reset it.
-        self._logger.warning(
-            "Signal capture pipeline silent for %.1f s with the BOOT net held " "low; resetting the array-wide capture barrier",
-            quiet,
-        )
-        self._signal_try_rearm("liveness watchdog")
-        self.last_chunk_at = time.monotonic()
+        if self._signal_try_rearm("liveness watchdog", config.get("config_generation"), silent_since=stamp):
+            self._logger.warning("Reset the Signal capture barrier after %.1f s with BOOT held low", quiet)
+            self.last_chunk_at = time.monotonic()
 
     def _signal_event_rejected(self, generation, capture_id, reason):
         """Internal assembler rejection hook: transport hygiene + recovery."""
         self.acknowledge(generation, capture_id, f"rejection ({reason})")
         if self.auto_maintenance:
-            self._signal_capture_rejected(reason)
+            self._signal_capture_rejected(reason, generation)
 
     def feed(self, cluster, receivers=None):
         """Validate one board-local chunk and retire completed captures."""
@@ -364,6 +347,7 @@ class IQReceiver(ClusterAssembler):
         self._capture_calibration = None
         self._fits = {group: _ReceiveCalibration() for group in owner.clock_groups}
         self._calibrating = False
+        self._reference_chunks = {}
         self._reference_lock = threading.Lock()
         self._reference_sequence = time.monotonic_ns() & 0xFFFFFFFF
 
@@ -506,6 +490,10 @@ class IQReceiver(ClusterAssembler):
             return None
         if cache_name == _CACHE_CHUNKS:
             payload = sensor_message.payload
+            # Reference samples can still be in transport when calibration
+            # returns. Identify them by both configuration and ADC start.
+            if self._reference_chunks.get((board_index, sensor_message.sensor_index)) == (payload.config_generation, payload.fire_time_ns):
+                return None
             # A local engine restart can reuse an index while old chunks are
             # still in flight. Only a synchronized grid names the same sample
             # across boards, whose configuration counters are independent.
@@ -621,27 +609,6 @@ class IQReceiver(ClusterAssembler):
             bi = self._owner.hosts.index(antenna.host)
             row, col = self.boards[bi].revision.sensor_index_to_row_col(antenna.index)
             model.phase_offsets[bi, row, col] = np.nan
-
-    def _fanout(self, fn, only=None):
-        """Run fn(board) on all (or selected) boards concurrently and return the
-        per-board exceptions (None where fn succeeded)."""
-        indices = range(len(self.boards)) if only is None else [i for i, selected in enumerate(only) if selected]
-        errors = [None] * len(self.boards)
-
-        def run(i):
-            try:
-                fn(self.boards[i])
-            except Exception as e:
-                errors[i] = e
-
-        threads = [threading.Thread(target=run, args=(i,)) for i in indices]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        return errors
-
-    # ---- master board / reference tone ----
 
     def _fit(self, clock_group=None):
         group = clock_group or self._owner._operation_clock()
@@ -806,6 +773,14 @@ class IQReceiver(ClusterAssembler):
                 timing = iq_reference.transfer_delay(timing, training[0].grid_origin_ns, target.grid_origin_ns, ref)
                 epoch = np.where(scope.mask, target.fire_time_ns, 0).astype(np.uint64).tobytes()
                 grid_origin = target.grid_origin_ns.copy()
+            if not bluetooth:
+                last = validation[0] if fs == 80e6 else target
+                for bi, antenna in scope.pairs:
+                    # An intentional REF measurement may retain the same configuration.
+                    if np.all(np.asarray(configs[bi].get("rf_switch")) == 1):
+                        continue
+                    pos = (bi, *self.board_revisions[bi].sensor_index_to_row_col(antenna))
+                    self._reference_chunks[bi, antenna] = int(last.config_generation[pos]), int(last.fire_time_ns[pos])
             shape = (len(self.boards), constants.ROWS_PER_BOARD, constants.ANTENNAS_PER_ROW)
             calibration = SensorCalibration(
                 sensor_shape=shape,

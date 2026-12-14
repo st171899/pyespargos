@@ -5,6 +5,7 @@ import sys
 import numpy as np
 
 from espargos import BufferPolicy
+from espargos.wifi.processing import get_csi_sto_correction_frequencies
 from demos.wifi.common.application import CSIApplication
 from .receiver import WiFiIQControls
 
@@ -13,7 +14,7 @@ class ESPARGOSWiFiIQApplication(CSIApplication):
     """Configure a WiFi IQ receiver and expose its controls to the RX drawer."""
 
     CSI_FORMATS = ("lltf", "dsss")
-    CSI_DEFAULT_CONFIG = {**CSIApplication.CSI_DEFAULT_CONFIG, "space_time_stream": 0}
+    CSI_DEFAULT_CONFIG = {**CSIApplication.CSI_DEFAULT_CONFIG, "space_time_stream": "auto"}
 
     CONTROLLER_MODE = SENSOR_MODE = "wifi_iq"
 
@@ -22,24 +23,28 @@ class ESPARGOSWiFiIQApplication(CSIApplication):
         # DSSS amplitudes are fitted in ADC counts. OFDM coefficients use
         # the unnormalized transform for the displayed subcarrier grid.
         bins = csi.shape[-1]
-        fft_size = 1 if bins == 35 else 256 if bins == 245 else 64
+        fft_size = {35: 1, 53: 64, 57: 64, 117: 128, 245: 256}[bins]
         return csi / (512 * fft_size)
 
-    def _select_channel(self, stream):
+    def _select_channel(self):
+        stream = self.csiconfig.get("space_time_stream")
         fields = self.backlog.fields
         previous = getattr(self, "_stream_filter", None)
         if previous is not None:
             self.backlog.remove_filter(previous)
         self._stream_filter = None
-        if stream:
+        automatic = stream == "auto"
+        if not automatic and stream:
 
             def has_stream(cluster):
                 measurement = cluster.spatial_csi
                 return measurement is not None and measurement.coefficients.shape[-2] >= stream
 
             self._stream_filter = has_stream
+            self.backlog.add_filter(has_stream)
+        needs_spatial = self.controls.settings.get("secondary_channel") if automatic else stream
+        if needs_spatial:
             fields.add("spatial_csi")
-            self.backlog.add_filter(self._stream_filter)
         else:
             fields.discard("spatial_csi")
         if fields != self.backlog.fields:
@@ -48,28 +53,41 @@ class ESPARGOSWiFiIQApplication(CSIApplication):
 
     def _on_csi_config_updated(self, settings):
         if "space_time_stream" in settings and hasattr(self, "backlog"):
-            self._select_channel(settings["space_time_stream"])
+            self._select_channel()
             if hasattr(self, "_clear_measurements"):
                 self._clear_measurements()
         super()._on_csi_config_updated(settings)
 
     def _read_channel_fields(self, additional_keys, allow_incomplete):
         stream = self.csiconfig.get("space_time_stream")
-        if not stream:
+        if not stream or (stream == "auto" and "spatial_csi" not in self.backlog.fields):
             return super()._read_channel_fields(additional_keys, allow_incomplete)
         keys = [key for key in additional_keys if key != "rx_gain"]
         measurements, *extra = self.backlog.get_multiple(["spatial_csi", *keys])
-        selected = [(i, m) for i, m in enumerate(measurements) if m is not None and m.coefficients.shape[-2] >= stream]
+        if stream == "auto":
+            # Use a single frequency grid across the whole integration window.
+            # An occasional beacon or missed HT-SIG must not resize the plots.
+            selected = [(i, m) for i, m in enumerate(measurements) if m is not None and m.phy == "HT40"]
+            if len(selected) * 2 <= len(measurements):
+                return super()._read_channel_fields(additional_keys, allow_incomplete)
+            stream = 1
+        else:
+            selected = [(i, m) for i, m in enumerate(measurements) if m is not None and m.coefficients.shape[-2] >= stream]
         if not selected:
             return None
         phy = selected[-1][1].phy
         selected = [(i, m) for i, m in selected if m.phy == phy]
         # Both demos expect a regularly spaced frequency axis. Interpolate
         # between measured tones for display while leaving the SDK data intact.
-        radius, spacing = (28, 312500) if phy == "HT20" else (122, 78125)
-        frequencies = np.arange(-radius, radius + 1) * spacing
+        frequencies, occupied = get_csi_sto_correction_frequencies(phy.lower())
+        tones = frequencies[occupied]
         channels = np.full((len(selected), *self.receiver.shape, frequencies.size), np.nan, np.complex64)
         for j, (_, measurement) in enumerate(selected):
+            if np.array_equal(measurement.frequencies_hz, tones):
+                # Native CSI uses this same grid. Leave its nulls for the
+                # shared gap interpolation step so they cannot bias the delay.
+                channels[j][..., occupied] = measurement.coefficients[..., stream - 1, :]
+                continue
             for pos in np.ndindex(self.receiver.shape):
                 values = measurement.coefficients[pos][stream - 1]
                 valid = np.isfinite(values)
@@ -84,14 +102,14 @@ class ESPARGOSWiFiIQApplication(CSIApplication):
 
     def _extend_default_config(self, config):
         super()._extend_default_config(config)
-        config["wifi_iq"] = {"channel": None, "rx_gain": None, "gain_mode": None, "boot_sync": None, "estimator": "headers"}
+        config["wifi_iq"] = {"channel": None, "secondary_channel": None, "rx_gain": None, "gain_mode": None, "boot_sync": None, "estimator": "headers"}
 
     def _process_args(self):
         super()._process_args()
         stream = self.initial_config["csi"]["space_time_stream"]
-        if type(stream) is not int or not 0 <= stream <= 8:
-            raise ValueError("csi.space_time_stream must be 0 (common preamble) or 1 through 8")
-        self.initial_config["backlog"]["fields"]["spatial_csi"] = bool(stream)
+        if stream != "auto" and (type(stream) is not int or not 0 <= stream <= 8):
+            raise ValueError("csi.space_time_stream must be auto, 0 (common preamble) or 1 through 8")
+        self.initial_config["backlog"]["fields"]["spatial_csi"] = stream != "auto" and bool(stream)
         settings = self.initial_config["wifi_iq"]
         from espargos.wifi.iq.estimator import MODES
 
@@ -101,7 +119,7 @@ class ESPARGOSWiFiIQApplication(CSIApplication):
             raise ValueError("wifi_iq.boot_sync must be a boolean")
         if settings["gain_mode"] not in (None, "auto", "manual"):
             raise ValueError("wifi_iq.gain_mode must be auto or manual")
-        for key, choices in (("channel", range(1, 15)), ("rx_gain", range(77))):
+        for key, choices in (("channel", range(1, 15)), ("secondary_channel", range(-1, 2)), ("rx_gain", range(77))):
             if settings[key] is None:
                 continue
             if type(settings[key]) is not int or settings[key] not in choices:
@@ -122,7 +140,8 @@ class ESPARGOSWiFiIQApplication(CSIApplication):
 
             def attach():
                 self.controls.attach_backlog(self.backlog)
-                self._select_channel(self.csiconfig.get("space_time_stream"))
+                self.controls.settingsChanged.connect(self._select_channel)
+                self._select_channel()
 
             self.initComplete.connect(attach)
         return receiver

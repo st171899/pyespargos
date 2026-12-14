@@ -74,7 +74,7 @@ GridLayout {
 		{ name: "Signal", mode: "signal", fields: [
 			{k: "threshold", l: "Threshold", v: "64"},
 			{k: "antennas", l: "Trigger antennas", v: "0,1,2,3,4,5,6,7"},
-			{k: "holdoff_ms", l: "Holdoff ms", v: "10"},
+			{k: "holdoff_ms", l: "Holdoff ms", v: "1"},
 			{k: "capture_chunks", l: "Capture chunks (56–112)", v: "56"},
 			{k: "quiet_threshold", l: "Quiet threshold", v: "0"}
 		]}
@@ -130,8 +130,8 @@ GridLayout {
 		try {
 			const cfg = JSON.parse(snapshot)
 			const downsampling = cfg.trigger?.mode === "downsample"
-			if (cfg.frequency_hz && !freqField.edited)
-				freqField.text = String(cfg.frequency_hz / 1e6)
+			if (cfg.frequency_hz && !freqField.editing)
+				freqField.value = cfg.frequency_hz / 1e6
 			capturePath.currentIndex = cfg.capture_path === "bluetooth" ? 1 : 0
 			// The snapshot describes the active capture path. Controls of the other path keep their values.
 			if (cfg.capture_path === "bluetooth") {
@@ -219,17 +219,17 @@ GridLayout {
 	}
 
 	Label { text: "Frequency (MHz)"; color: "#ffffff"; Layout.alignment: Qt.AlignRight; Layout.fillWidth: true }
-	TextField {
+	Common.NumberButton {
 		id: freqField
-		property bool edited: false
-		onTextEdited: edited = true
-		text: "2437"
+		objectName: "iqFrequency"
+		value: 2437
+		title: "Frequency"
+		unit: "MHz"
+		minimum: 2000
+		maximum: 7000
+		decimals: 3
 		implicitWidth: 210
-		validator: DoubleValidator { bottom: 2000; top: 7000 }
-		onEditingFinished: {
-			if (edited && acceptableInput) pushConfig({frequency_hz: Math.round(parseFloat(text) * 1e6)})
-			edited = false
-		}
+		onEdited: number => pushConfig({frequency_hz: Math.round(number * 1e6)})
 	}
 
 	Label { text: "RF input"; color: "#ffffff"; Layout.alignment: Qt.AlignRight; Layout.fillWidth: true }
@@ -299,7 +299,25 @@ GridLayout {
 				visible: (modelData.k !== "threshold" || !iqsettings.thresholdControl?.autoThreshold)
 				spacing: 0
 				Label { text: modelData.l; font.pixelSize: 10; color: "#9fb3c8" }
+				// Only the antenna list is text. Every other trigger field is a whole number.
+				Common.NumberButton {
+					visible: modelData.k !== "antennas"
+					title: modelData.l
+					value: Number(iqsettings.triggerValues[index] !== undefined ? iqsettings.triggerValues[index] : modelData.v)
+					assignOnEdit: false
+					minimum: 0
+					maximum: 16777215
+					decimals: modelData.k.endsWith("chunks") || modelData.k === "profiles_per_batch" ? 0 : 2
+					implicitWidth: 110
+					onEdited: number => {
+						const values = iqsettings.triggerValues.slice()
+						values[index] = String(number)
+						iqsettings.triggerValues = values
+						iqsettings.pushConfig({trigger: iqsettings.triggerConfig()})
+					}
+				}
 				TextField {
+					visible: modelData.k === "antennas"
 					text: iqsettings.triggerValues[index] !== undefined
 						? iqsettings.triggerValues[index] : modelData.v
 					implicitWidth: 74
@@ -388,9 +406,12 @@ GridLayout {
 				enabled: lpfSwitch.checked
 				onPressedChanged: if (!pressed) pushConfig({bandwidth_hz: value * 1e6})
 			}
-			Label {
+			Common.SliderReadout {
+				slider: lpfBwSlider
+				title: "Bandwidth"
+				unit: "MHz"
 				text: Math.round(lpfBwSlider.value) + " MHz"
-				color: lpfSwitch.checked ? "#ffffff" : "#808080"
+				onEdited: number => pushConfig({bandwidth_hz: number * 1e6})
 			}
 		}
 
@@ -400,6 +421,7 @@ GridLayout {
 			visible: iqsettings.bluetooth
 			enabled: !iqsettings.streaming
 			from: 0; to: iqsettings.bluetoothFilters.length - 1; stepSize: 1
+			keypad: false  // Positions of a filter list, not a number to type
 			valueText: (iqsettings.streaming ? 1.2 : iqsettings.bluetoothFilters[Math.round(value)] / 1000) + " MHz"
 			onEdited: iqsettings.pushConfig({bandwidth_hz: iqsettings.bluetoothFilters[Math.round(value)] * 1000})
 		}

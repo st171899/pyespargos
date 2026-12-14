@@ -9,7 +9,7 @@ import logging
 import select
 import socket
 import json
-import queue
+from collections import deque
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -37,6 +37,50 @@ UDP_STREAM_CONTROL_PATHS = ("stream_udp", "csi_udp")
 # without allowing an unbounded Python backlog.
 STREAM_DISPATCH_QUEUE_PACKETS = 4096
 STREAM_UDP_BATCH_PACKETS = 64
+
+
+class _StreamQueue:
+    """One reader and one dispatcher. The limit counts frames, including inside UDP batches."""
+
+    def __init__(self, capacity):
+        self._capacity = capacity
+        self._pending = 0
+        self._batches = deque()
+        self._closed = False
+        self._ready = threading.Condition(threading.Lock())
+
+    def put(self, frames, *, block):
+        if len(frames) > self._capacity:
+            raise ValueError("Stream batch exceeds queue capacity")
+        with self._ready:
+            while not self._closed and self._pending + len(frames) > self._capacity:
+                if not block:
+                    return False
+                self._ready.wait()
+            if self._closed:
+                return False
+            self._batches.append(frames)
+            self._pending += len(frames)
+            self._ready.notify()
+            return True
+
+    def take(self):
+        with self._ready:
+            while not self._batches:
+                if self._closed:
+                    return None
+                self._ready.wait()
+            frames = self._batches.popleft()
+            self._pending -= len(frames)
+            self._ready.notify()
+            return frames
+
+    def close(self):
+        # Release a blocked producer even if a callback requested shutdown.
+        # The dispatcher still drains all batches already accepted.
+        with self._ready:
+            self._closed = True
+            self._ready.notify_all()
 
 
 class EspargosHTTPStatusError(Exception):
@@ -178,8 +222,8 @@ class Board(object):
         self._stream_connected = False
         self._stream_lifecycle_lock = threading.RLock()
         self._sensor_message_reassembler = sensor.SensorMessageReassembler(logger=self._logger)
-        self._sensor_message_subscriptions: dict[int, list[SensorMessageSubscription]] = {}
-        self._controller_message_subscriptions: dict[int, list[ControllerMessageSubscription]] = {}
+        self._sensor_message_subscriptions: dict[int, tuple[SensorMessageSubscription, ...]] = {}
+        self._controller_message_subscriptions: dict[int, tuple[ControllerMessageSubscription, ...]] = {}
         self._sensor_message_subscriptions_lock = threading.Lock()
 
         try:
@@ -332,7 +376,7 @@ class Board(object):
     def is_stream_connected(self) -> bool:
         """Return whether a sensor-stream transport is currently connected."""
 
-        return self._stream_connected
+        return self._stream_connected and (self._stream_transport != "uart" or self._uart_client.connected)
 
     def start(self, transports=None):
         """
@@ -366,23 +410,24 @@ class Board(object):
             sensor-message transports can be established.
         """
         if self._transport_kind == "uart":
-            transports = ["uart"] if transports is None else transports
-        elif transports is None:
-            transports = ["udp", "websocket"]
+            available = {"uart": self._try_start_uart}
+        else:
+            available = {"udp": self._try_start_udp, "websocket": self._try_start_websocket}
 
         if threading.current_thread() is getattr(self, "_stream_dispatch_thread", None):
-            if not self._stream_connected:
+            if not self.is_stream_connected:
                 self._defer_stream_change(self.start, transports)
             return
 
         with self._stream_lifecycle_lock:
-            if self._stream_connected:
+            if self.is_stream_connected:
                 self._logger.debug(f"Sensor stream for {self.name} is already running, ignoring start()")
                 return
 
             # If a previous stream died on its own, its loop thread has exited
             # but its transport resources are still allocated; release them
             # before establishing the new stream.
+            self._stream_connected = False
             self._cleanup_stream_session()
 
             # Parsing, fragment reassembly and subscriber callbacks are common
@@ -392,36 +437,23 @@ class Board(object):
             self._start_stream_dispatch()
 
             failures = []
-            for transport in transports:
-                if transport == "uart":
-                    uart_error = self._try_start_uart()
-                    if uart_error is None:
+            try:
+                for transport in (available if transports is None else transports):
+                    if transport not in available:
+                        failures.append(f"unsupported transport {transport!r}")
+                        continue
+                    error = available[transport]()
+                    if error is None:
                         return
+                    failures.append(f"{transport}: {error}")
+                    self._logger.warning("%s sensor stream failed for %s: %s", transport, self.name, error)
 
-                    failures.append(f"UART: {uart_error}")
-                    self._logger.warning(f"UART sensor stream failed for {self.name}: {uart_error}")
-                elif transport == "udp":
-                    udp_error = self._try_start_udp()
-                    if udp_error is None:
-                        return
-
-                    failures.append(f"UDP: {udp_error}")
-                    self._logger.warning(f"UDP sensor stream failed for {self.name}: {udp_error}")
-                elif transport == "websocket":
-                    ws_error = self._try_start_websocket()
-                    if ws_error is None:
-                        return
-
-                    failures.append(f"WebSocket: {ws_error}")
-                    self._logger.warning(f"WebSocket sensor stream failed for {self.name}: {ws_error}")
-                else:
-                    failures.append(f"unknown transport {transport!r}")
-                    self._logger.error(f"Unknown transport {transport} specified for {self.name}, skipping")
-
-            self._cleanup_stream_session()
-
-        detail = "; ".join(failures) or "no transports enabled"
-        raise EspargosStreamConnectionError(f"Could not establish sensor stream to {self.host}: {detail}")
+                detail = "; ".join(failures) or "no transports enabled"
+                raise EspargosStreamConnectionError(f"Could not establish sensor stream to {self.host}: {detail}")
+            except BaseException:
+                self._stream_connected = False
+                self._cleanup_stream_session()
+                raise
 
     def _try_start_uart(self) -> str | None:
         if self._uart_client is None:
@@ -604,12 +636,11 @@ class Board(object):
     def _start_stream_dispatch(self):
         """Start one transport-independent message dispatcher."""
 
-        self._stream_dispatch_queue = queue.Queue(maxsize=STREAM_DISPATCH_QUEUE_PACKETS)
-        self._stream_dispatch_sentinel = object()
+        self._stream_dispatch_queue = _StreamQueue(STREAM_DISPATCH_QUEUE_PACKETS)
         self._deferred_stream_change = None
         self._stream_dispatch_thread = threading.Thread(
             target=self._stream_dispatch_loop,
-            args=(self._stream_dispatch_queue, self._stream_dispatch_sentinel),
+            args=(self._stream_dispatch_queue,),
             name=f"espargos-stream-dispatch-{self.host}",
             daemon=True,
         )
@@ -621,34 +652,21 @@ class Board(object):
         dispatch_queue = getattr(self, "_stream_dispatch_queue", None)
         if dispatch_queue is None or not self._stream_connected:
             return False
-        try:
-            dispatch_queue.put_nowait(message)
+        # The UART reader also delivers RPC replies. Waiting for a
+        # subscriber that needs such a reply would deadlock it.
+        uart_reader = self._stream_transport == "uart"
+        frames = message if isinstance(message, list) else (message,)
+        if dispatch_queue.put(frames, block=not uart_reader):
             return True
-        except queue.Full:
-            # The UART reader also delivers RPC replies. Waiting for a
-            # subscriber that needs such a reply would deadlock it.
-            if self._stream_transport == "uart":
-                self._logger.error("UART stream dispatch queue full, disconnecting")
-                self._stream_connected = False
-                return False
-        while self._stream_connected:
-            try:
-                dispatch_queue.put(message, timeout=0.1)
-                return True
-            except queue.Full:
-                continue
+        if uart_reader and self._stream_connected:
+            self._logger.error("UART stream dispatch queue full, disconnecting")
+            self._stream_connected = False
         return False
 
-    def _stream_dispatch_loop(self, dispatch_queue, sentinel):
-        while True:
-            message = dispatch_queue.get()
-            if message is sentinel:
-                return
-            if type(message) is list:  # The datagrams of one UDP read
-                for datagram in message:
-                    self._stream_handle_message(datagram)
-            else:
-                self._stream_handle_message(message)
+    def _stream_dispatch_loop(self, dispatch_queue):
+        while (frames := dispatch_queue.take()) is not None:
+            for frame in frames:
+                self._stream_handle_message(frame)
 
     def _defer_stream_change(self, action, *args):
         """A subscriber cannot wait for its own dispatch queue to drain."""
@@ -681,21 +699,6 @@ class Board(object):
             threading.Thread(target=finish, name=f"espargos-stream-close-{self.host}", daemon=True).start()
         return True
 
-    def _stop_stream_dispatch(self):
-        """Drain accepted frames and stop the current session's dispatcher."""
-
-        dispatch_queue = getattr(self, "_stream_dispatch_queue", None)
-        dispatch_thread = getattr(self, "_stream_dispatch_thread", None)
-        sentinel = getattr(self, "_stream_dispatch_sentinel", None)
-        if dispatch_queue is None or dispatch_thread is None:
-            return
-        dispatch_queue.put(sentinel)
-        if dispatch_thread is not threading.current_thread():
-            dispatch_thread.join()
-        self._stream_dispatch_queue = None
-        self._stream_dispatch_thread = None
-        self._stream_dispatch_sentinel = None
-
     def _teardown_stream_transport(self) -> bool:
         """Release the transport resources of a previous sensor stream, if any.
 
@@ -720,8 +723,12 @@ class Board(object):
         elif transport == "uart":
             if hasattr(self, "_uart_stream_callback"):
                 self._uart_client.remove_stream_callback(self._uart_stream_callback)
-            if self._uart_client is not None:
-                self._uart_client.disable_sensor_stream()
+            if self._uart_client is not None and self._uart_client.connected:
+                try:
+                    self._uart_client.disable_sensor_stream()
+                except (OSError, uart.UARTProtocolError) as error:
+                    # An unplug during shutdown must not prevent a later reconnect.
+                    self._logger.warning("Could not stop UART sensor stream: %s", error)
         # The WebSocket loop closes its connection itself when it exits.
 
         self._stream_transport = None
@@ -730,9 +737,15 @@ class Board(object):
     def _cleanup_stream_session(self) -> bool:
         """Stop a transport producer, then drain its shared dispatcher."""
 
+        if (dispatch_queue := getattr(self, "_stream_dispatch_queue", None)) is not None:
+            dispatch_queue.close()
         self._join_stream_thread()
         had_transport = self._teardown_stream_transport()
-        self._stop_stream_dispatch()
+        dispatcher = getattr(self, "_stream_dispatch_thread", None)
+        if dispatcher is not None and dispatcher is not threading.current_thread():
+            dispatcher.join()
+        self._stream_dispatch_queue = None
+        self._stream_dispatch_thread = None
         self._sensor_message_reassembler.clear()
         return had_transport
 
@@ -840,18 +853,8 @@ class Board(object):
         :raises ValueError: If the type header is invalid.
         :raises TypeError: If ``callback`` is not callable.
         """
-        headers = type_header if isinstance(type_header, tuple) else (type_header,)
-        if not headers or any(not isinstance(h, int) or not 0 <= h <= 0xFFFFFFFF for h in headers):
-            raise ValueError("type_header must be a 32-bit unsigned integer")
-        if not callable(callback):
-            raise TypeError("callback must be callable")
-        subscription = SensorMessageSubscription(
-            type_header=type_header,
-            callback=callback,
-        )
-        with self._sensor_message_subscriptions_lock:
-            for header in set(headers):
-                self._sensor_message_subscriptions.setdefault(header, []).append(subscription)
+        subscription = SensorMessageSubscription(type_header, callback)
+        self._subscribe(self._sensor_message_subscriptions, subscription)
         return subscription
 
     def unsubscribe_sensor_messages(self, subscription: SensorMessageSubscription) -> bool:
@@ -866,17 +869,7 @@ class Board(object):
         """
         if not isinstance(subscription, SensorMessageSubscription):
             return False
-        with self._sensor_message_subscriptions_lock:
-            headers = subscription.type_header
-            headers = headers if isinstance(headers, tuple) else (headers,)
-            if subscription not in self._sensor_message_subscriptions.get(headers[0], ()):
-                return False
-            for header in set(headers):
-                entries = self._sensor_message_subscriptions[header]
-                entries.remove(subscription)
-                if not entries:
-                    del self._sensor_message_subscriptions[header]
-            return True
+        return self._unsubscribe(self._sensor_message_subscriptions, subscription)
 
     def subscribe_controller_messages(self, type_header: int, callback: Callable[[bytes], None]) -> ControllerMessageSubscription:
         """Receive raw controller frames on this board's existing stream.
@@ -885,33 +878,49 @@ class Board(object):
         fragmentation envelope. Callbacks run on the shared dispatch thread
         and must return promptly. The subscriber does not own the stream.
         """
-        if not isinstance(type_header, int) or not 0 <= type_header <= 0xFFFFFFFF:
+        if not isinstance(type_header, int):
             raise ValueError("type_header must be a 32-bit unsigned integer")
-        if not callable(callback):
-            raise TypeError("callback must be callable")
         subscription = ControllerMessageSubscription(type_header, callback)
-        with self._sensor_message_subscriptions_lock:
-            self._controller_message_subscriptions.setdefault(type_header, []).append(subscription)
+        self._subscribe(self._controller_message_subscriptions, subscription)
         return subscription
 
     def unsubscribe_controller_messages(self, subscription: ControllerMessageSubscription) -> bool:
         """Detach a controller-frame callback without stopping the stream."""
         if not isinstance(subscription, ControllerMessageSubscription):
             return False
+        return self._unsubscribe(self._controller_message_subscriptions, subscription)
+
+    def _subscribe(self, registry, subscription):
+        header = subscription.type_header
+        headers = header if isinstance(header, tuple) else (header,)
+        if not headers or any(not isinstance(h, int) or not 0 <= h <= 0xFFFFFFFF for h in headers):
+            raise ValueError("type_header must be a 32-bit unsigned integer")
+        if not callable(subscription.callback):
+            raise TypeError("callback must be callable")
+        # Replace the callback tuple on changes. The dispatcher can keep its
+        # snapshot even if a callback unsubscribes while handling a message.
         with self._sensor_message_subscriptions_lock:
-            subscriptions = self._controller_message_subscriptions.get(subscription.type_header, [])
-            if subscription not in subscriptions:
+            for h in set(headers):
+                registry[h] = registry.get(h, ()) + (subscription,)
+
+    def _unsubscribe(self, registry, subscription):
+        header = subscription.type_header
+        headers = header if isinstance(header, tuple) else (header,)
+        with self._sensor_message_subscriptions_lock:
+            if subscription not in registry.get(headers[0], ()):
                 return False
-            subscriptions.remove(subscription)
-            if not subscriptions:
-                del self._controller_message_subscriptions[subscription.type_header]
-        return True
+            for h in set(headers):
+                remaining = tuple(s for s in registry[h] if s is not subscription)
+                if remaining:
+                    registry[h] = remaining
+                else:
+                    del registry[h]
+            return True
 
     def _stream_handle_message(self, message):
-        if isinstance(message, bytes) and len(message) >= 4:
+        if self._controller_message_subscriptions and isinstance(message, bytes) and len(message) >= 4:
             type_header = int.from_bytes(message[:4], "little")
-            with self._sensor_message_subscriptions_lock:
-                subscriptions = tuple(self._controller_message_subscriptions.get(type_header, ()))
+            subscriptions = self._controller_message_subscriptions.get(type_header, ())
             if subscriptions:
                 for subscription in subscriptions:
                     try:
@@ -934,8 +943,7 @@ class Board(object):
                 self._logger.debug("Ignoring sensor message without a logical type header")
                 continue
 
-            with self._sensor_message_subscriptions_lock:
-                subscriptions = tuple(self._sensor_message_subscriptions.get(type_header, ()))
+            subscriptions = self._sensor_message_subscriptions.get(type_header, ())
             if not subscriptions:
                 continue
 
@@ -959,6 +967,7 @@ class Board(object):
         # boards that stream IQ data.
         udp_sock = self._udp_sock
         udp_sock.setblocking(False)
+        batch_size = min(STREAM_UDP_BATCH_PACKETS, STREAM_DISPATCH_QUEUE_PACKETS)
         timeout_total = 0
         while self._stream_connected:
             try:
@@ -967,7 +976,7 @@ class Board(object):
                 if readable:
                     timeout_total = 0
                     try:
-                        while len(messages) < STREAM_UDP_BATCH_PACKETS:
+                        for _ in range(batch_size):
                             data = udp_sock.recv(65535)
                             if data:  # An empty datagram is a transport keepalive
                                 messages.append(data)

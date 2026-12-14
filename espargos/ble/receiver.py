@@ -104,9 +104,12 @@ class BLEReceiver(ClusterAssembler):
             while len(cache) > self.max_clusters:
                 key = next(iter(cache))
                 evicted.append((key, cache.pop(key)))
-            self.dropped += len(evicted)
         for key, cluster in evicted:
-            self._on_cluster_expired("packets", key, cluster)
+            # Complete events stay in the cache to disambiguate repetitions.
+            # Only an early eviction of an incomplete event costs us reports.
+            if not cluster.settled:
+                self.dropped += 1
+                self._on_cluster_expired("packets", key, cluster)
         super()._expire_cluster_caches()
 
     def _add_sensor_message(self, board_index, message):
@@ -124,12 +127,13 @@ class BLEReceiver(ClusterAssembler):
                     self._board_clocks.forget(board_index)
                     self._invalidate_board(board_index)
                     self._generations.pop(board_index, None)
-                    self._epochs = {k: v for k, v in self._epochs.items() if k[0] != board_index}
+                    self._reset_reports(board_index)
             generation = self._generations.get(board_index)
             if generation is not None and p.generation != generation:
                 if not 0 < (p.generation - generation) & 0xFFFFFFFF < 0x80000000:
                     return None
                 self._invalidate_board(board_index)
+                self._reset_reports(board_index)
             self._generations[board_index] = p.generation
             key = board_index, message.sensor_index
             current = p.clock_epoch, p.receiver_epoch, p.generation, p.settings
@@ -162,7 +166,8 @@ class BLEReceiver(ClusterAssembler):
             return updated
 
     def _on_cluster_updated(self, cache_name, cluster_key, cluster):
-        self._try_callbacks(cluster, final=self._complete(cluster))
+        cluster.settled = self._complete(cluster)
+        self._try_callbacks(cluster, final=cluster.settled)
         # Retain even delivered events until expiry so late peer captures still
         # see all candidates and cannot contaminate a different repeated PDU.
         return False
@@ -171,8 +176,9 @@ class BLEReceiver(ClusterAssembler):
         return self.settle_timeout
 
     def _on_cluster_expired(self, cache_name, cluster_key, cluster):
-        cluster.settled = True
-        self._try_callbacks(cluster, final=True, expired=True)
+        if not cluster.settled:
+            cluster.settled = True
+            self._try_callbacks(cluster, final=True, expired=True)
         return False
 
     def _board_sensors(self, board_index):
@@ -182,10 +188,14 @@ class BLEReceiver(ClusterAssembler):
         """Caller holds state lock. Do not mix receiver epochs or retain calibration."""
         if self._calibrated_epochs.pop(board_index, None) is not None:
             self._owner.calibrations.forget(self._board_sensors(board_index), mode="ble")
-        with self._cluster_lock:
-            cache = self._cluster_caches.get("packets", {})
-            for key in [k for k, c in cache.items() if board_index in c._contexts]:
-                cache.pop(key)
+        self._drop_events(board_index)
+
+    def _reset_reports(self, board_index):
+        # A board-wide change starts all sensor sequences together. Leaving
+        # individual old epochs here would discard the new event once for
+        # every antenna reporting its first packet.
+        self._epochs = {k: v for k, v in self._epochs.items() if k[0] != board_index}
+        self._last_states = {k: v for k, v in self._last_states.items() if k[0] != board_index}
 
     def modes_changed(self, board_index, before, after):
         if any(old != new and "ble" in (old, new) for old, new in zip(before, after)):
@@ -198,6 +208,7 @@ class BLEReceiver(ClusterAssembler):
             for b, board in enumerate(self.boards):
                 if hosts is None or board.host in hosts:
                     self._invalidate_board(b)
+                    self._reset_reports(b)
 
     def _tracked_states(self):
         """Current state of each BLE sensor from its latest packet, without hardware I/O."""
@@ -220,10 +231,7 @@ class BLEReceiver(ClusterAssembler):
                     self._measured_states[b] = states
 
     def _drop_events(self, board_index):
-        with self._cluster_lock:
-            cache = self._cluster_caches.get("packets", {})
-            for key in [k for k, c in cache.items() if board_index in c._contexts]:
-                cache.pop(key)
+        self._clear_cluster_cache("packets", matching=lambda cluster: board_index in cluster._contexts)
 
     def _apply_settings(self, config, board_indices):
         """Write board-wide live BLE settings, keeping the reference where the change allows it.
@@ -264,14 +272,17 @@ class BLEReceiver(ClusterAssembler):
                     else:
                         self._invalidate_board(b)
                     self._generations[b] = state["generation"]
-                    self._epochs = {k: v for k, v in self._epochs.items() if k[0] != b}
-                    self._last_states = {k: v for k, v in self._last_states.items() if k[0] != b}
+                    self._reset_reports(b)
 
     def packet_iq(self, cluster):
         """Time-align this packet across receivers and return its uncalibrated IQ."""
         from .iq import align_packet_iq
 
-        return align_packet_iq(cluster)
+        try:
+            _, model = self._model(cluster, None)
+        except BLECalibrationError:
+            return align_packet_iq(cluster)
+        return align_packet_iq(cluster, model.clock_offsets)
 
     def _model(self, cluster, calibration):
         from .calibration import DenseResponse
@@ -300,7 +311,10 @@ class BLEReceiver(ClusterAssembler):
         if (cluster.packet.settings >> 24) & 0xFF == 1:
             if any(not p.gain_reported for p in cluster._packets[cluster.completion]):
                 raise BLECalibrationError("BLE AGC phase requires packet gain metadata. Update sensor firmware")
-        return self.packet_iq(cluster).corrected(self._model(cluster, calibration)[1])
+        from .iq import align_packet_iq
+
+        model = self._model(cluster, calibration)[1]
+        return align_packet_iq(cluster, model.clock_offsets).corrected(model)
 
     def reference_id(self, cluster, *, calibration=None):
         """The phase reference of this packet's correction, or None without a matching calibration.

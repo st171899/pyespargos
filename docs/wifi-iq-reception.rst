@@ -8,7 +8,7 @@ WiFi IQ reception
 
 The WiFi modem can report a channel estimate for a packet it decodes.
 Sometimes the measurement you need is missing from that report. WiFi IQ
-records the received waveform at each sensor at 20 MSa/s, so you can work
+records the received waveform at each sensor at 20 or 40 MSa/s, so you can work
 with the training signal itself. Three cases are particularly useful:
 
 * **802.11b.** These packets use a spread-spectrum preamble and have no OFDM
@@ -18,7 +18,7 @@ with the training signal itself. Three cases are particularly useful:
   estimate even on HT or HE packets carrying multiple spatial streams. To
   distinguish the transmit streams, you need the stream-specific training
   fields later in the packet. The SDK estimates each transmit-to-receive
-  channel from those fields on HT20 and HE SU20 packets.
+  channel from those fields on HT20, HT40 and HE SU20 packets.
 * **Weak packets.** A packet may reach one sensor clearly and be too weak
   to trigger another. Shared triggering is on by default. A detection on one
   sensor can trigger captures on its peers. Those samples are available for
@@ -26,9 +26,39 @@ with the training signal itself. Three cases are particularly useful:
   CSI backlog, a sensor contributes only when the receiver can associate
   its capture with the frame and validate the training.
 
-On HT40 packets, the transmitter repeats the legacy preamble and HT header
-in both 20 MHz halves. Tune to either half to measure its common channel.
-For CSI across the full 40 MHz, use :doc:`wifi-reception`.
+Choosing the bandwidth
+----------------------
+
+If the access point uses a 40 MHz channel, it can still send 20 MHz packets
+on its primary channel. Set the primary channel as usual and tell the
+receiver which side the secondary channel is on. For example, for primary
+channel 6 and secondary channel 10, use::
+
+   pool.configure(mode="wifi_iq", channel=6, secondary_channel=1,
+                  ofdm_words=4096, dsss_words=4096)
+
+Use ``-1`` for a secondary channel below the primary (channel 2 in this
+example) or ``0`` for 20 MHz reception. Channel bonding requires firmware
+API 6.4 or newer. The capture lengths count complex samples, so 4096 samples
+at 40 MSa/s cover the same 102.4 µs as 2048 samples at 20 MSa/s.
+On a bonded channel the sensors capture 4096 samples with shared triggering
+and at least 3072 samples (76.8 µs) with independent triggering. The extra
+time lets the receiver capture HE20 data after the training fields.
+
+The receiver extracts the primary channel for 802.11b, legacy OFDM, HT20
+and HE20 packets. It uses the full capture for HT40 spatial training and
+payload symbols. A valid PHY header can provide CSI even when the modem
+does not report a source MAC address. This is common for HE20 packets
+during 40 MHz reception. A source MAC filter excludes those measurements.
+
+Start with shared triggering when you need all eight antennas to capture
+the same transmission. On a busy channel, try independent triggering
+(``boot_sync=False``) for a higher packet rate. The first few measurements
+can contain just one antenna while the SDK aligns the sample counters.
+
+A capture may include the training fields but end before the payload starts.
+For example, the long 802.11b preamble and header take 192 µs. A 102.4 µs
+capture can give you a channel estimate even when it misses the payload.
 
 Capture packets
 ---------------
@@ -54,16 +84,16 @@ dispatch thread. Copy or queue the reports you want to process later::
            print(report.sensor_index, packet.source_mac, packet.samples.shape)
 
 ``samples`` contains complex ADC counts. A metadata-only report has no
-samples. To use :doc:`packet-decoders` directly, pass ``packet.raw``, which
-preserves the ADC words in the decoder's input format. A shared trigger
+samples. To use :doc:`packet-decoders` directly, pass
+``packet.primary.raw`` to the 20 MHz decoder. The original ADC words are in
+``packet.raw``. A shared trigger
 can produce separate waveform and modem reports for the same packet.
 The WiFi IQ settings are arguments of ``selection.configure()``, and
-``selection.configuration()`` returns them: ``channel``, ``frequency_hz``,
+``selection.configuration()`` returns them: ``channel``, ``secondary_channel``, ``frequency_hz``,
 ``rx_gain`` (0–76), ``gain_mode`` (``"manual"``, ``"auto"`` or ``"expert"``),
 ``feed``, ``boot_sync`` (the shared trigger) and the capture settings
 ``deadline_us``, ``ofdm_words``, ``dsss_words``, ``max_pps``, ``filter_bw_mhz``,
-``boot_trigger_mask`` and ``expert_gain_words``. The sample rate is fixed at
-20 MSa/s. All WiFi IQ receivers on a board share a channel and trigger, so
+``boot_trigger_mask`` and ``expert_gain_words``. The secondary channel determines the sample rate. All WiFi IQ receivers on a board share a channel and trigger, so
 select every WiFi IQ sensor of the board to change those. Gain and feed
 are set per sensor. For
 example, to set manual gain on sensors 1 and 3 while leaving the other six
@@ -113,8 +143,8 @@ Each sensor locates the training field independently. Moving the FFT window
 by one sample adds a phase slope equivalent to 50 ns of delay. The SDK uses
 the ADC ring positions reported by the sensors to put their FFT windows on
 a common timebase. This preserves differences in propagation delay between
-sensors. On devices that omit the sample positions, packet timestamps alone
-provide only microsecond resolution.
+sensors. The modem timestamp helps locate the training field but its jitter
+would introduce phase slopes if used alone to choose the FFT window.
 
 The pool groups the reports of one packet into one cluster across all its
 boards, by transmitter, frame identity and training time. The timestamp
@@ -124,14 +154,18 @@ identified it learns the offset between their counters, which then confirms
 later matches. A packet that one board could not identify stays in a cluster
 of its own.
 
-A spatially multiplexed frame can have a valid PHY header
-even when the MAC address is unknown. With the shared trigger, the sensors
-have a common timing edge. With independent triggers, the SDK uses previously
-CRC-verified WiFi packets, including 802.11b, to learn the offset between
-each pair of sample counters. Until then, it keeps observations with unknown
-MAC addresses separate.
-It can then distinguish two successive transmissions with identical PHY headers.
-A MAC filter excludes observations with an unknown address.
+Some antennas may decode only the PHY header while others recover the
+transmitter address as well. Two successive packets can have identical
+PHY headers, so the SDK checks when the training arrived before grouping
+these reports. With shared triggering it measures arrival time relative
+to the common trigger edge. With independent triggering it compares the
+sample counters. It learns their relative offsets from packets with
+verified MAC addresses or from repeated, consistent matches between
+CRC-checked PHY headers.
+
+Until the timing is known, the SDK keeps unidentified reports separate.
+Once a report joins an identified packet, its channel estimate is available
+even when you filter by the transmitter's MAC address.
 
 The default callback waits for all sensors assigned to WiFi IQ on that board.
 Pass a callback predicate to accept partial measurements.
@@ -166,8 +200,9 @@ subscribe to the WiFi IQ receiver::
        pool.start_processing()
        input("Press Enter to stop receiving\n")
 
-The frequency offsets are relative to the channel center. HT20 provides
-56 measured tones. For example, an 802.11n MCS 15 downlink gives a
+The frequency offsets are relative to the center of the packet. Add
+``measurement.center_offset_hz`` to express them relative to the primary
+channel. HT40 provides 114 measured tones and HT20 provides 56. For example, an 802.11n MCS 15 downlink gives a
 coefficient array of shape ``(1, 2, 4, 2, 56)`` when all eight sensors on
 one board receive it. The shared trigger gives the sensors the best chance
 of capturing the same packet. For HE SU20, the spacing depends on the training format.
@@ -207,7 +242,7 @@ their relative phase at a fixed gain, then restores each sensor's feed and gain.
 During reception, the SDK uses the gain recorded during each packet's training
 field to correct for gain-dependent phase shifts. A sensor whose gain changed
 during training is left out of the calibrated estimate. Use ``selection.configure()`` to change settings during reception.
-Recalibrate after changing the channel. Analog bandwidth changes preserve calibration. Each clock group has its own phase reference.
+Recalibrate after changing the primary or secondary channel. Analog bandwidth changes preserve calibration. Each clock group has its own phase reference.
 
 ``pool.wifi_iq.apply_calibration(cluster)`` returns the corrected common
 training field. Pass ``"spatial"`` as the second argument for the spatial
@@ -215,15 +250,58 @@ streams. ``pool.wifi_iq.reference_id(cluster)`` returns the phase reference
 of the packet, or ``None`` without a matching calibration. Packets received
 through the reference feed have no correction.
 
+.. _wifi-packet-arrival:
+
+Packet arrival times
+--------------------
+
+For time differences of arrival (TDoA), compare the times at which the
+**same packet** reached different antennas. Each sensor has its own counter,
+so subtract the clock offsets measured during reference calibration first.
+This callback works with either ``pool.wifi_iq`` or ``pool.wifi``::
+
+   import numpy as np
+   from espargos import Pool
+
+   def show_delays(packet):
+       offsets = packet.clock_offsets
+       if offsets is None:
+           return
+       times = packet.sensor_timestamps - offsets
+       if np.isfinite(times[0, 0, 0]) and np.isfinite(times).sum() >= 2:
+           print((times - times[0, 0, 0]) * 1e9)  # ns relative to the first antenna
+
+   with Pool("192.168.1.2") as pool:
+       pool.configure(mode="wifi_iq", channel=6)
+       pool.calibrate()
+       pool.wifi_iq.measurements.subscribe(show_delays)
+       pool.start_processing()
+       input("Press Enter to stop. ")
+
+The modem reports time in 12.5 ns steps. Its packet detector can vary by
+several steps even on a fixed path. Use the phase slope across subcarriers
+to resolve smaller differences. Only compare sensors calibrated together
+on a shared clock.
+
+A sensor can record a waveform without decoding the packet itself.
+Its CSI can still be useful, but its hardware timestamp is NaN. Older
+firmware without the timestamp field also gives NaN. For the approximate
+training time inferred from the IQ window, use ``packet.capture_timestamps``.
+The host's ``host_timestamp`` includes transport delay.
+
+In a CSI backlog, request ``timestamp`` for the local modem times or
+``calibrated_timestamp`` for times with the offsets already subtracted.
+Both fields are in seconds. Use ``delivery="updates"`` to include modem
+reports that arrive after the raw samples.
+
 Demos
 -----
 
-Two demos in the SDK checkout use this mode. Both have the same **RX** drawer. Choose the channel, antenna feed,
+The demos share an **RX** drawer. Choose the channel, antenna feed,
 gain mode and analog filter there. Select **Automatic** to let each sensor set its gain, or **Manual** to set
 a common **RX Gain**. Under **Packet capture**, select the
 capture duration, packet rate limit and which sensors can trigger a shared capture.
-Edits take effect immediately. **Waveform fields** selects the estimator for both
-demos and defaults to training plus header. After a channel change, **Trigger Calibration** turns red.
+Edits take effect immediately. **Waveform fields** selects the estimator and defaults to training plus header. After a channel change, **Trigger Calibration** turns red.
 Press it to measure a new reference. The demo calibrates automatically only at startup. The MAC
 filter selects a transmitter from the received packets and can be changed
 without recalibrating.
@@ -231,17 +309,25 @@ without recalibrating.
 Camera demo
 ~~~~~~~~~~~
 
-Both demos use the array's current WiFi IQ settings, including channel, gain, feed and shared trigger. To start with fixed gain instead, pass e.g. ``-o wifi_iq.rx_gain=30``. To select a channel at startup, pass it on the command line::
+The demos use the array's current WiFi IQ settings, including channel, gain, feed and shared trigger. To start with fixed gain instead, pass e.g. ``-o wifi_iq.rx_gain=30``. To select a channel at startup, pass it on the command line::
 
    python demos/wifi_iq/camera/main.py -s 192.168.1.2 -o wifi_iq.channel=6
 
 The camera calibrates one array, then overlays the directions of received
 802.11b and OFDM packets on the video. It uses the same beamformers and camera
-alignment controls as the native CSI camera. In either WiFi IQ demo, the
-**Spatial stream** selector switches between the common preamble and an
-individual space-time stream. To start on stream 2, add
-``-o csi.space_time_stream=2``. Add ``--no-camera`` to view the
-radio overlay alone. Both demos refer CSI amplitudes to RX gain index 20,
+alignment controls as the native CSI camera. Add ``--no-camera`` to view the
+radio overlay alone.
+
+The camera and instantaneous CSI demos default to **Spatial stream → Auto**.
+When most packets in the backlog are HT40, the demos use the first stream's
+HT training field across both channels. Otherwise they use the common
+preamble on the primary channel. Choose **Common preamble** to compare
+packets with different PHY formats, or **Stream 1** through **Stream 8**
+to keep only packets with that stream. On the command line, use
+``-o csi.space_time_stream=0`` for the common preamble or, for example,
+``-o csi.space_time_stream=2`` for the second stream.
+
+Both demos refer CSI amplitudes to RX gain index 20,
 using each sensor's gain during the selected training field. This also applies
 to manual gain. The camera's receiver power readout stays in dBFS so it still
 shows the level at the ADC. For the same amplitude correction in SDK code,
@@ -258,8 +344,13 @@ To inspect the channel on each sensor, run::
 
    python demos/wifi_iq/instantaneous-csi/main.py 192.168.1.2 -o wifi_iq.channel=6
 
-The frequency view uses the latest packet to select Barker or L-LTF and plots
-the magnitude and phase from backlog entries of that type. By default a packet
+For a 40 MHz transmitter on channel 5 with the secondary channel above, run::
+
+   python demos/wifi_iq/instantaneous-csi/main.py 192.168.1.2 -o wifi_iq.channel=5 -o wifi_iq.secondary_channel=1
+
+The HT40 plot spans subcarrier indices −58 to +58 around the bonded center
+frequency. The three central nulls are interpolated for display. The common
+OFDM preamble spans −26 to +26 around the primary channel instead. By default a packet
 can appear even if only one sensor has usable training. Increase **App → Packet backlog → Min. antennas**
 when you need the same packet on several sensors.
 Use the settings drawer to switch to the impulse response, MUSIC or MVDR delay
@@ -276,3 +367,14 @@ capture the symbol, and their channels must be sufficiently independent.
 The receiver can separate up to four HT20 streams or eight HE SU20 streams.
 A single sensor can still measure each stream's training channel. If the
 capture ends during training, try a longer window in the RX drawer.
+
+
+Time difference of arrival
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Compare the hardware timestamps with estimates from the channel response::
+
+   python demos/wifi_iq/tdoas-over-time/main.py 192.168.1.2 -o wifi_iq.channel=6
+
+Choose **Sensor Timestamp** to plot delays relative to the first antenna.
+A missing timestamp leaves that antenna out of the plot for this packet.

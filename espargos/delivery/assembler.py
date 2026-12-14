@@ -25,8 +25,8 @@ __all__ = ["ClusterAssembler"]
 
 _DEFAULT_RUN_TIMEOUT = 0.005
 _CLUSTER_COLLISION_WARNING_INTERVAL = 5.0
-# A set fills one sensor report at a time and every update snapshot copies the
-# whole set. Partial updates of one set are therefore at most this far apart.
+# Minimum time between partial updates of one cluster, to limit the computation
+# spent on them. The value is a compromise, not a hardware constraint.
 _PARTIAL_UPDATE_INTERVAL = 0.02
 
 
@@ -52,6 +52,7 @@ class ClusterAssembler(ABC):
         self._sensor_message_subscriptions: list[tuple[board.Board, board.SensorMessageSubscription]] = []
         self._cluster_collisions_since_warning = 0
         self._last_cluster_collision_warning: float | None = None
+        self._callback_error = None
         self._cluster_callbacks: list[Subscription] = []
         self._cluster_callbacks_lock = threading.Lock()
         self._deferred_updates: dict[int, SensorCluster] = {}
@@ -133,9 +134,10 @@ class ClusterAssembler(ABC):
         return self._expected
 
     def _try_callbacks(self, cluster, *, final=False, expired=False):
+        now = time.monotonic()
         if not expired:
             cluster.revision += 1
-        now = time.monotonic()
+            cluster._last_report_at = now
         if final:
             self._deferred_updates.pop(id(cluster), None)
         elif id(cluster) in self._deferred_updates:
@@ -149,6 +151,10 @@ class ClusterAssembler(ABC):
         with self._cluster_callbacks_lock:
             callbacks = tuple(self._cluster_callbacks)
         for callback in callbacks:
+            # A timeout can follow a mode switch by several seconds. Only
+            # subscribers present for a report should receive its expiry.
+            if expired and cluster._last_report_at < callback._subscribed_at:
+                continue
             callback._offer(cluster, final, snapshots)
 
     def _flush_deferred_updates(self):
@@ -156,15 +162,18 @@ class ClusterAssembler(ABC):
         if not self._deferred_updates:
             return
         due = time.monotonic() - _PARTIAL_UPDATE_INTERVAL
-        failure = None
         for key, cluster in tuple(self._deferred_updates.items()):
             if cluster._offered_at <= due and self._deferred_updates.pop(key, None) is not None:
-                try:
-                    self._try_callbacks(cluster, expired=True)
-                except Exception as error:
-                    failure = failure or error
-        if failure is not None:
-            raise failure
+                self._try_callbacks(cluster, expired=True)
+
+    def _invoke_callback(self, callback, snapshot):
+        """Keep user exceptions out of cluster completion and eviction decisions."""
+        try:
+            return callback(snapshot)
+        except Exception as error:
+            if self._callback_error is None:
+                self._callback_error = error
+            return None
 
     @property
     def shape(self) -> tuple[int, int, int]:
@@ -194,11 +203,6 @@ class ClusterAssembler(ABC):
 
         try:
             messages = self._input_queue.take(timeout)
-            if not messages:
-                self._expire_cluster_caches()
-                self._flush_deferred_updates()
-                return 0
-
             # A cluster commonly receives several sensor messages in one
             # batch. Coalesce those updates by object identity so the
             # subclass's completion checks run only once, without repeatedly
@@ -210,27 +214,21 @@ class ClusterAssembler(ABC):
                     cache_name, cluster_key, sensor_cluster = updated
                     updated_clusters[id(sensor_cluster)] = updated
 
-            # A callback that raises must not cost the other clusters of the
-            # batch their delivery. The first error is raised afterwards.
-            failure = None
             for cache_name, cluster_key, sensor_cluster in updated_clusters.values():
-                try:
-                    complete = self._on_cluster_updated(cache_name, cluster_key, sensor_cluster)
-                except Exception as error:
-                    failure = failure or error
-                    complete = sensor_cluster.complete
-                if complete:
+                # A later report in the batch can invalidate earlier packets
+                # (for example after a receiver restart or settings change).
+                if not self._is_cached(cache_name, cluster_key, sensor_cluster):
+                    continue
+                if self._on_cluster_updated(cache_name, cluster_key, sensor_cluster):
                     self._remove_cluster_if_current(cache_name, cluster_key, sensor_cluster)
 
             self._expire_cluster_caches()
-            try:
-                self._flush_deferred_updates()
-            except Exception as error:
-                failure = failure or error
-            if failure is not None:
-                raise failure
+            self._flush_deferred_updates()
+            if self._callback_error is not None:
+                raise self._callback_error
             return len(messages)
         finally:
+            self._callback_error = None
             self._run_lock.release()
 
     def _add_sensor_message(
@@ -278,6 +276,10 @@ class ClusterAssembler(ABC):
             return None
         return cache_name, cluster_key, sensor_cluster
 
+    def _is_cached(self, cache_name, key, cluster):
+        with self._cluster_lock:
+            return self._cluster_caches[cache_name].get(key) is cluster
+
     def _remove_cluster_if_current(
         self,
         cache_name: str,
@@ -291,48 +293,53 @@ class ClusterAssembler(ABC):
                 self._on_cluster_removed(cache_name, cluster_key, sensor_cluster)
 
     def _expire_cluster_caches(self) -> None:
-        with self._cluster_lock:
-            cache_names = tuple(self._cluster_caches)
-
-        cache_timeouts = {cache_name: timeout for cache_name in cache_names if (timeout := self._get_cluster_cache_timeout(cache_name)) is not None}
-        if not cache_timeouts:
-            return
-
-        # Only inspect expiring caches. In particular, retained calibration
-        # clusters can be numerous and must not be copied on every run() call.
         expired: list[tuple[str, Hashable, SensorCluster]] = []
         with self._cluster_lock:
-            for cache_name, timeout in cache_timeouts.items():
-                cache = self._cluster_caches.get(cache_name)
-                if not cache:
+            for name, cache in self._cluster_caches.items():
+                timeout = self._get_cluster_cache_timeout(name)
+                if timeout is None:
                     continue
-                expired_keys = [cluster_key for cluster_key, sensor_cluster in cache.items() if sensor_cluster.age > timeout]
-                for cluster_key in expired_keys:
-                    expired.append((cache_name, cluster_key, cache[cluster_key]))
+                # Clusters enter in creation order. A retained cluster moves
+                # to the end when its timeout restarts, so the first live
+                # entry also tells us that all subsequent entries are live.
+                for key, cluster in cache.items():
+                    if cluster.age <= timeout:
+                        break
+                    expired.append((name, key, cluster))
 
         # Notify outside the cluster lock: the hook may offer the cluster to
         # consumer callbacks, which are free to call back into the pool. Most
         # clusters are then evicted. A subclass may retain the same object for
         # one fresh timeout interval when late transport repair must add to it.
         for cache_name, cluster_key, sensor_cluster in expired:
+            if not self._is_cached(cache_name, cluster_key, sensor_cluster):
+                continue
             retain = self._on_cluster_expired(cache_name, cluster_key, sensor_cluster)
             if retain:
                 with self._cluster_lock:
                     cache = self._cluster_caches.get(cache_name)
                     if cache is not None and cache.get(cluster_key) is sensor_cluster:
                         sensor_cluster._restart_age()
+                        cache[cluster_key] = cache.pop(cluster_key)
             else:
                 self._remove_cluster_if_current(cache_name, cluster_key, sensor_cluster)
 
-    def _clear_cluster_cache(self, cache_name: str) -> None:
-        """Clear a named cache if it exists."""
-
+    def _clear_cluster_cache(self, cache_name: str, *, matching: Callable[[SensorCluster], bool] | None = None) -> None:
+        """Discard matching clusters and their pending callbacks, leaving other measurements alone."""
         with self._cluster_lock:
             cache = self._cluster_caches.get(cache_name)
-            if cache is not None:
+            if cache is None:
+                return
+            if matching is None:
+                for cluster in cache.values():
+                    self._deferred_updates.pop(id(cluster), None)
                 cache.clear()
                 self._on_cluster_cache_cleared(cache_name)
-        self._deferred_updates.clear()
+            else:
+                for key in [key for key, cluster in cache.items() if matching(cluster)]:
+                    cluster = cache.pop(key)
+                    self._deferred_updates.pop(id(cluster), None)
+                    self._on_cluster_removed(cache_name, key, cluster)
 
     def _get_cluster_cache_snapshot(self, cache_name: str) -> list[SensorCluster]:
         """Return a stable list of clusters currently in a named cache."""

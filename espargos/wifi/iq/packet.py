@@ -1,10 +1,12 @@
-"""WiFi packet captures at 20 MSa/s and legacy OFDM training estimates."""
+"""WiFi packet captures at 20 or 40 MSa/s and legacy OFDM training estimates."""
 
 import struct
+from copy import copy
 from functools import cached_property
 
 import numpy as np
 
+from espargos.wifi.frames import sampling_start_half_ns
 from espargos.wifi.processing import interpolate_lltf_gap, scale_csi_by_reported_gain
 from espargos.hardware.packet_iq import complex_samples, unpack_words
 
@@ -54,6 +56,8 @@ class WiFiIQPacket:
         self.clock_epoch, self.receiver_epoch, self.settings, self.flags = h[8:12]
         # Index of raw[0] in the sensor's free-running 16K-sample ADC ring.
         self.ring_start = (self.flags >> 16) & 0x3FFF if self.flags & (1 << 8) else None
+        # A local modem verdict can arrive separately from the ADC capture.
+        self.rx_start_ticks = (h[12] | h[13] << 32) if self.flags & (1 << 9) else None
         self.generation = h[16]
         words = h[14]
         packed = self.flags & 4
@@ -65,7 +69,7 @@ class WiFiIQPacket:
         self.sample_rate, self.frequency_hz, self.evidence = struct.unpack_from("<III", data, 72)
         self.training, self.training_words, self.frame, self.end, self.length, self.sequence_control = struct.unpack_from("<6H", data, 84)
         self.phy, self.half_rate, self.rf_switch, self.gain, self.cfo = struct.unpack_from("<4Bi", data, 96)
-        if self.sample_rate != 20_000_000 or data[110] > 24 or self.training_words and self.training + self.training_words > words:
+        if self.sample_rate not in (20_000_000, 40_000_000) or data[110] > 24 or self.training_words and self.training + self.training_words > words:
             raise ValueError("Invalid WiFi IQ training or packet metadata")
         self.source_mac = data[104:110].hex() if self.evidence & 2 else None
         self.prefix = data[112 : 112 + data[110]]
@@ -75,6 +79,49 @@ class WiFiIQPacket:
             self.invalid_chunks = int.from_bytes(data[header - 24 : header - 16], "little")
             self._gain_trace = data[header - 16 : header]
         self.raw = unpack_words(data, header, packed)
+
+    def get_hardware_rx_timestamp_ns(self):
+        """Sensor-local timestamp in ns, with the same origin as native WiFi CSI.
+
+        The modem latches RX start in 80 MHz ticks. A shared capture without
+        a local verdict or firmware without this field returns NaN.
+        """
+        return np.nan if self.rx_start_ticks is None else sampling_start_half_ns(self.rx_start_ticks) / 2
+
+    wide = None
+    _offset = 0
+
+    @property
+    def primary(self):
+        """The primary 20 MHz channel. For bonded channels, wide retains the original capture."""
+        if self.sample_rate == 20_000_000:
+            return self
+        from espargos.packet_decoders import primary20
+
+        primary_hz = (2407 + 5 * (self.settings & 255)) * 1_000_000
+        offset = self.frequency_hz - primary_hz
+        if abs(offset) != 10_000_000:
+            raise ValueError("Invalid WiFi IQ primary channel")
+        # Anchor the Fs/4 mixer to the free-running ADC counter. Restarting it
+        # at each trigger would add a random quarter turn to the measured phase.
+        skip = (-(self.ring_start or 0)) % 4
+        p = copy(self)
+        p.wide = self
+        p._offset = skip
+        p.frequency_hz = primary_hz
+        p.sample_rate = 20_000_000
+        p.ring_start = None if self.ring_start is None else (self.ring_start + skip) // 2 % 8192
+        for key in ("samples", "phy_header", "ofdm", "barker", "spatial_csi"):
+            p.__dict__.pop(key, None)
+        if self.raw.size:
+            raw = self.raw[skip : self.raw.size - skip % 2]
+            p.raw = np.frombuffer(primary20(raw, 1 if offset > 0 else 2), dtype="=u4")
+        for key in ("training", "frame", "end"):
+            n = getattr(self, key)
+            if n != 65535:
+                setattr(p, key, max(0, n - skip) // 2)
+        p.training_words //= 2
+        return p
 
     @cached_property
     def samples(self):
@@ -86,6 +133,8 @@ class WiFiIQPacket:
         return np.nan if self.settings >> 24 == 2 or gain is None else gain
 
     def _training_gain(self, start, end):
+        if self.wide is not None:
+            return self.wide._training_gain(2 * start + self._offset, 2 * end + self._offset)
         if self.kind == b"WFQ1":
             within_training = self.training <= start and end <= self.training + self.training_words
             if self.evidence & 128 and self.gain < 77 and (within_training or (start >= self.training and self.evidence & (1 << 20))):
@@ -115,6 +164,10 @@ class WiFiIQPacket:
         """Return an intact interval of unsaturated ADC samples, if available."""
         if start < 0 or end > self.raw.size or end <= start:
             return None
+        if self.wide is not None:
+            if self.wide.valid_samples(2 * start + self._offset, 2 * end + self._offset) is None:
+                return None
+            return self.samples[start:end]
         chunk = 64 if self.raw.size > 2048 else 32
         if any(self.invalid_chunks & (1 << n) for n in range(start // chunk, (end - 1) // chunk + 1)):
             return None
@@ -124,6 +177,8 @@ class WiFiIQPacket:
     @cached_property
     def phy_header(self):
         """CRC-validated HT-SIG or HE-SIG-A from this capture, if present."""
+        if self.sample_rate == 40_000_000:
+            return self.primary.phy_header
         from espargos.packet_decoders import wifi
 
         if self.phy == 1 or self.raw.size < 384:
@@ -133,7 +188,9 @@ class WiFiIQPacket:
         anchored = self.training != 65535 and (self.training_words or self.evidence & 1)
         begin = max(0, self.training - 96) if anchored else 0
         end = self.training + 512 if anchored else self.raw.size
-        h = wifi(self.raw[begin:end], stage="extended_header")
+        # Pass the packed words in one buffer. Iterating NumPy scalars in the
+        # decoder binding costs more than decoding the header itself.
+        h = wifi(self.raw[begin:end].astype("=u4", copy=False).tobytes(), stage="extended_header")
         if h is None or (h["phy"], len(h["prefix"])) not in ((2, 6), (4, 7)):
             return None
         start = h["training_start"] + begin
@@ -148,14 +205,14 @@ class WiFiIQPacket:
         """HT/HE training channels at this antenna, indexed by space-time stream and tone."""
         from .spatial import measure
 
-        return measure(self)
+        return measure(self.primary)
 
     @cached_property
     def barker(self):
         if self.phy == 1 and self.raw.size:
             from .barker import barker_training
 
-            return barker_training(self)
+            return barker_training(self.primary)
 
     @property
     def training_measurement(self):
@@ -169,6 +226,8 @@ class WiFiIQPacket:
         """Return (training offset, CFO, stable gain, L-LTF CSI), or None."""
         if self.phy == 1 or not self.raw.size:
             return None
+        if self.sample_rate == 40_000_000:
+            return self.primary.ofdm
         start, cfo = self.training, self.cfo
         if not self.training_words:
             from espargos.packet_decoders import wifi

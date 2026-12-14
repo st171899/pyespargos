@@ -237,7 +237,7 @@ For example:
        "mode": "signal",
        "threshold": 64,
        "antennas": list(range(8)),
-       "holdoff_ms": 300,
+       "holdoff_ms": 1,
        "capture_chunks": 56,
        "quiet_threshold": 0,
    })
@@ -245,9 +245,19 @@ For example:
 These are also the Signal defaults. ``antennas`` lists the indices of the
 sensors that may request a capture. Every active IQ receiver records the event, including those
 outside the trigger mask. Other sensor positions contain NaN in the SDK capture.
-A threshold is measured in ADC counts (I or Q). Set
-``quiet_threshold`` above zero to require a quiet period before the next onset.
-Unknown fields and settings for a different mode are rejected.
+
+Set ``threshold`` in ADC counts. Either I or Q can trigger a capture. The
+detector checks a subset of the samples. To reject isolated spikes, it
+requires a second nearby sample to reach the threshold.
+Very short pulses can slip between checks.
+If several antennas receive the signal, include them in ``antennas`` so they
+can check different samples.
+
+Use ``quiet_threshold`` above zero to require a quiet period before the next
+burst. Set it above the noise floor and below ``threshold``. Leave it at zero
+to allow repeated captures of a continuous signal. ``holdoff_ms`` sets the
+minimum wait after a capture. The array can take longer to rearm if it is
+still transferring samples.
 
 .. _iq-accumulate:
 
@@ -279,15 +289,17 @@ the output interval in units of 256 received samples. For example::
    })
    receiver.measurements["accumulate"].subscribe(handle_average, accept_when=lambda w: w.coverage_consistent)
 
-This produces 1024-sample vectors at intervals of 32768 chunks.
-``receiver.measurements["accumulate"]``
-delivers :class:`IQAccumCluster <espargos.iq.rx.accum_cluster.IQAccumCluster>` objects. The :attr:`iq <espargos.iq.rx.accum_cluster.IQAccumCluster.iq>` attribute contains the averages.
-With this predicate, the callback receives a window only when all active receivers have
-accumulated matching source chunks. This keeps their measurements comparable
-when packets are lost or acquisition falls behind. At high input rates the
-firmware selects a common stride between repetitions so all sensors can drain
-their partial sums. Each packet reports the nominal and actual count per lane
-and a hash of the source chunks used.
+Each :class:`IQAccumCluster <espargos.iq.rx.accum_cluster.IQAccumCluster>`
+contains one 1024-sample average per sensor in
+:attr:`iq <espargos.iq.rx.accum_cluster.IQAccumCluster.iq>`. If the waveform
+repeats every 256 samples, use ``vector_chunks=1`` to average more repetitions
+in the same interval.
+
+At high sample rates the sensors can only process a fraction of the input.
+They select the same repetitions throughout each window. Check
+``input_coverage`` for the fraction each sensor used. The predicate above
+checks ``coverage_consistent`` so the callback only receives averages based
+on the same nonempty set of repetitions across all active receivers.
 
 A sensor delivers up to 180 chunks of averaged vectors per second, which is
 180 vectors with ``vector_chunks`` of 1. With a shorter interval it delivers
@@ -312,14 +324,15 @@ repetition to the next. For example::
    pool.configure(trigger={
        "mode": "batched_accumulate",
        "profile_length_chunks": 4,
-       "profile_period_chunks": 24,
-       "profiles_per_batch": 256,
-       "batch_period_chunks": 24000,
+       "profile_period_chunks": 96,
+       "profiles_per_batch": 64,
+       "batch_period_chunks": 0,
    })
    receiver.measurements["batched_accumulate"].subscribe(handle_average, accept_when=lambda w: w.coverage_consistent)
 
-This captures 256 profiles spaced 24 source chunks apart in each batch. Each
-callback delivers one profile of 1024 averaged complex samples per sensor.
+This requests 64 profiles per batch. At 20 MSa/s, the 96 chunks between
+profiles correspond to 1.2288 ms. Each callback delivers one profile of
+1024 complex samples per sensor.
 Set the batch period to zero for automatic scheduling. With an explicit period,
 divide the profile's ``source_chunk_start`` by the batch period using integer
 division to identify its batch on the current chunk grid. Check source indices
@@ -327,6 +340,12 @@ for missing profiles before processing a batch. The fraction of input chunks
 represented for each sensor is available as ``profile.input_coverage``. It is
 the sum of its section counts divided by the profile period, counting missing
 sections as zero. This excludes inter-batch gaps.
+
+A shorter profile period gives you finer time resolution but leaves less time
+to average repetitions. At high sample rates a profile may contain only one
+repetition. If profiles go missing or ``coverage_consistent`` is often false,
+increase the profile period or reduce the sample rate. Increasing the gap
+between batches only gives the sensors more time to send the results.
 
 Receiver options
 ----------------

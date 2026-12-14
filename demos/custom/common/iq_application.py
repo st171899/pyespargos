@@ -11,6 +11,7 @@ import json
 import logging
 import signal
 import threading
+import time
 
 import numpy as np
 import PyQt6.QtCore
@@ -68,6 +69,7 @@ class IQController(PyQt6.QtCore.QObject):
         self._tone_thread = None
         self._reference_thread = None
         self._reference_busy = False
+        self._calibrated_at = 0.0
         self._closing = False
         self._sync_needed = True
         self.capture_valid = None
@@ -87,12 +89,13 @@ class IQController(PyQt6.QtCore.QObject):
             self.syncNeededChanged.emit()
 
     def _observe_capture(self, capture):
-        if not self._reference_busy:
-            match = self.receiver._reference_for(capture)
-            self._correction_reference = None if match is None else match[0]
-            valid = match is not None
-            self.capture_valid = valid
-            self._set_sync_needed(not valid)
+        # A partial capture can expire after calibration even if it started before it.
+        if self._reference_busy or time.monotonic() - getattr(capture, "age", 0.0) <= self._calibrated_at:
+            return
+        match = self.receiver._reference_for(capture)
+        self._correction_reference = None if match is None else match[0]
+        self.capture_valid = match is not None
+        self._set_sync_needed(not self.capture_valid)
 
     def _check_calibration_config(self, config):
         corrections = self.pool.calibrations.select(mode="iq_rx").groups
@@ -113,6 +116,7 @@ class IQController(PyQt6.QtCore.QObject):
     def _end_reference(self, succeeded):
         self._correction_reference = None
         self._set_sync_needed(not succeeded)
+        self._calibrated_at = time.monotonic()
         self._reference_busy = False
         self.calibrationChanged.emit()
         self.toneChanged.emit()

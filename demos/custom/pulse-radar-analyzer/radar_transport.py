@@ -100,8 +100,7 @@ def _dispatch_message(board, message):
     except ValueError:
         board._logger.debug("Ignoring sensor message without a logical type header")
         return
-    with board._sensor_message_subscriptions_lock:
-        subscriptions = tuple(board._sensor_message_subscriptions.get(kind, ()))
+    subscriptions = board._sensor_message_subscriptions.get(kind, ())
     for subscription in subscriptions:
         try:
             subscription.callback(message)

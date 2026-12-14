@@ -1,4 +1,4 @@
-import "." as IQ
+import "../../common" as Common
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
@@ -52,7 +52,7 @@ GridLayout {
 		{ name: "Signal", mode: "signal", fields: [
 			{k: "threshold", l: "Threshold", v: "64"},
 			{k: "antennas", l: "Trigger antennas", v: "0,1,2,3,4,5,6,7"},
-			{k: "holdoff_ms", l: "Holdoff ms", v: "300"},
+			{k: "holdoff_ms", l: "Holdoff ms", v: "1"},
 			{k: "capture_chunks", l: "Capture chunks (56–112)", v: "56"},
 			{k: "quiet_threshold", l: "Quiet threshold", v: "0"}
 		]}
@@ -73,6 +73,13 @@ GridLayout {
 		return 0
 	}
 
+	function setTriggerValue(index, value) {
+		var values = triggerValues.slice()
+		values[index] = value
+		triggerValues = values
+		pushConfig()
+	}
+
 	function collectConfig() {
 		var selectedTrigger = triggerModes[triggerCombo.currentIndex]
 		var trigger = {mode: selectedTrigger.mode}
@@ -83,7 +90,7 @@ GridLayout {
 				: Number(value)
 		})
 		var config = {
-			"rf_freq_hz": Math.round(parseFloat(freqField.text) * 1e6),
+			"rf_freq_hz": Math.round(freqField.value * 1e6),
 			"adc_decimation": parseInt(decimationCombo.currentValue),
 			"adc_source_sel": 15,
 			"filter_bw_mhz": lpfSwitch.checked ? Math.round(lpfBwSlider.value) : 0,
@@ -110,8 +117,8 @@ GridLayout {
 			var cfg = JSON.parse(controller.get_config_json())
 			var rx = Array.isArray(cfg.receivers) && cfg.receivers.length > 0
 				? cfg.receivers[0] : {}
-			if (rx.rf_freq_hz)
-				freqField.text = (rx.rf_freq_hz / 1e6).toFixed(0)
+			if (rx.rf_freq_hz && !freqField.editing)
+				freqField.value = rx.rf_freq_hz / 1e6
 			if (cfg.adc_decimation !== undefined) {
 				var di = decimationCombo.indexOfValue(cfg.adc_decimation)
 				if (di >= 0) decimationCombo.currentIndex = di
@@ -180,12 +187,15 @@ GridLayout {
 	}
 
 	Label { text: "Center freq (MHz)"; color: "#ffffff"; Layout.alignment: Qt.AlignRight; Layout.fillWidth: true }
-	TextField {
+	Common.NumberButton {
 		id: freqField
-		text: "2437"
+		value: 2437
+		title: "Center frequency"
+		unit: "MHz"
+		minimum: 2000
+		maximum: 7000
 		implicitWidth: 210
-		validator: DoubleValidator { bottom: 2000; top: 7000 }
-		onEditingFinished: pushConfig()
+		onEdited: pushConfig()
 	}
 
 	Label { text: "Sample rate"; color: "#ffffff"; Layout.alignment: Qt.AlignRight; Layout.fillWidth: true }
@@ -217,19 +227,14 @@ GridLayout {
 	}
 
 	Label { text: "Bandwidth"; color: "#ffffff"; Layout.alignment: Qt.AlignRight; Layout.fillWidth: true }
-	RowLayout {
-		spacing: 14
-		Slider {
-			id: lpfBwSlider
-			from: 13; to: 54; stepSize: 1; value: 40
-			implicitWidth: 160
-			enabled: lpfSwitch.checked
-			onPressedChanged: if (!pressed) pushConfig()
-		}
-		Label {
-			text: Math.round(lpfBwSlider.value) + " MHz"
-			color: lpfSwitch.checked ? "#ffffff" : "#808080"
-		}
+	Common.GainSlider {
+		id: lpfBwSlider
+		title: "Bandwidth"
+		unit: "MHz"
+		from: 13; to: 54; stepSize: 1; value: 40
+		implicitWidth: 210
+		enabled: lpfSwitch.checked
+		onEdited: pushConfig()
 	}
 
 	Label { text: "RF switch"; color: "#ffffff"; Layout.alignment: Qt.AlignRight; Layout.fillWidth: true }
@@ -255,19 +260,14 @@ GridLayout {
 	}
 
 	Label { text: "RX Gain"; color: "#ffffff"; Layout.alignment: Qt.AlignRight; Layout.fillWidth: true }
-	RowLayout {
-		spacing: 14
-		Slider {
-			id: rxGainSlider
-			from: 0; to: 76; stepSize: 1; value: 60
-			implicitWidth: 160
-			enabled: !agcSwitch.checked
-			onPressedChanged: if (!pressed) pushConfig()
-		}
-		Label {
-			text: Math.round(rxGainSlider.value)
-			color: agcSwitch.checked ? "#808080" : "#ffffff"
-		}
+	Common.GainSlider {
+		id: rxGainSlider
+		title: "RX Gain"
+		unit: "dB"
+		from: 0; to: 76; stepSize: 1; value: 60
+		implicitWidth: 210
+		enabled: !agcSwitch.checked
+		onEdited: pushConfig()
 	}
 
 	Label { text: "Trigger"; color: "#ffffff"; Layout.alignment: Qt.AlignRight; Layout.fillWidth: true }
@@ -282,7 +282,7 @@ GridLayout {
 		}
 		ToolTip.visible: hovered
 		ToolTip.text: currentIndex === 2
-			? "Array-wide wired-OR detection. Any enabled sensor may trigger; every sensor then streams the same capture. A 56-chunk capture contains the complete bank with the threshold crossing; larger values include more of the following bank. Trigger sensors is an 8-bit mask (for example 0xff)."
+			? "Array-wide wired-OR detection. Any enabled sensor may trigger; every sensor then streams the same capture. A 56-chunk capture contains the complete bank with the threshold crossing; larger values include more of the following bank. Enter the trigger antenna numbers as a comma-separated list."
 			: ""
 	}
 
@@ -299,12 +299,21 @@ GridLayout {
 				spacing: 0
 				Label { text: modelData.l; font.pixelSize: 10; color: "#9fb3c8" }
 				TextField {
-                    readOnly: !iqsettings.editableRadarVector && iqsettings.triggerModes[triggerCombo.currentIndex].mode === "radar" && modelData.k === "vector_chunks"
-					text: iqsettings.triggerValues[index] !== undefined
-						? iqsettings.triggerValues[index] : modelData.v
-					implicitWidth: 74
-					onTextEdited: iqsettings.triggerValues[index] = text
-					onEditingFinished: pushConfig()
+					visible: modelData.k === "antennas"
+					text: iqsettings.triggerValues[index] ?? modelData.v
+					implicitWidth: 125
+					onEditingFinished: iqsettings.setTriggerValue(index, text)
+				}
+				Common.NumberButton {
+					visible: modelData.k !== "antennas"
+					enabled: iqsettings.editableRadarVector || triggerCombo.currentText !== "Radar" || modelData.k !== "vector_chunks"
+					title: modelData.l
+					value: visible ? Number(iqsettings.triggerValues[index] ?? modelData.v) : 0
+					minimum: 0
+					decimals: modelData.k === "holdoff_ms" ? 2 : 0
+					implicitWidth: 92
+					assignOnEdit: false
+					onEdited: number => iqsettings.setTriggerValue(index, number)
 				}
 			}
 		}
