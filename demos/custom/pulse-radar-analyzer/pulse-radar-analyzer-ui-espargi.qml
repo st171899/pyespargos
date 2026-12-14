@@ -35,11 +35,9 @@ Common.ESPARGOSApplication {
     component SampleWindowSelector: ComboBox {
         required property string configKey
         property string configProp: "currentValue"
-        property bool allowRawOrder: false
         textRole: "text"
         valueRole: "value"
         model: [{value: 0, text: "Auto (TX repeat)"}]
-            .concat(allowRawOrder ? [{value: -1, text: "Off (raw order)"}] : [])
             .concat([256, 512, 1024, 2048, 4096, 8192].map(n => ({value: n, text: n + " samples"})))
         Component.onCompleted: appDrawer.configManager.register(this)
         onCurrentValueChanged: appDrawer.configManager.onControlChanged(this)
@@ -194,15 +192,6 @@ Common.ESPARGOSApplication {
 			}
 
 
-            Label { text: "Range-zero window"; color: "#ffffff"; Layout.alignment: Qt.AlignRight; Layout.fillWidth: true }
-            SampleWindowSelector {
-                objectName: "rangeZeroWindowSelector"
-                configKey: "range_zero_window_samples"
-                allowRawOrder: true
-                ToolTip.visible: hovered
-                ToolTip.text: "Set the window length in RX samples. Radar maps are capped at one TX repeat. Off keeps Ping and Time IQ in received sample order."
-            }
-
 			Label { text: "Clutter removal"; color: "#ffffff"; Layout.alignment: Qt.AlignRight; Layout.fillWidth: true }
 			Switch {
 				id: removeLosSwitch
@@ -351,16 +340,6 @@ Common.ESPARGOSApplication {
                 model: ["dB", "Linear power"]
                 Component.onCompleted: appDrawer.configManager.register(this)
                 onCurrentIndexChanged: appDrawer.configManager.onControlChanged(this)
-            }
-
-            Label { visible: backend.radarMode && !backend.dopplerMode; text: "Relative per ring"; Layout.alignment: Qt.AlignRight }
-            Switch {
-                objectName: "radarRelativeScaleSwitch"
-                visible: backend.radarMode && !backend.dopplerMode
-                property string configKey: "radar_relative"
-                property string configProp: "checked"
-                Component.onCompleted: appDrawer.configManager.register(this)
-                onCheckedChanged: appDrawer.configManager.onControlChanged(this)
             }
 
             Label { visible: backend.radarMode; text: "Color limits [dBFS]"; Layout.alignment: Qt.AlignRight }
@@ -1130,7 +1109,7 @@ Common.ESPARGOSApplication {
 
 							Label {
 								Layout.alignment: Qt.AlignHCenter
-								text: (backend.radarRelativeScale ? "Directional power" : "Received power") + (backend.radarLinearScale ? "\n(full scale²)" : "\n(dBFS)")
+								text: "Received power" + (backend.radarLinearScale ? "\n(full scale²)" : "\n(dBFS)")
 								color: "#d7dde5"
 								font.pixelSize: 10
 								horizontalAlignment: Text.AlignHCenter

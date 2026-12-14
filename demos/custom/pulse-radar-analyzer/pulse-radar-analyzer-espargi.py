@@ -6,7 +6,7 @@ import copy
 from contextlib import ExitStack
 from fractions import Fraction
 from functools import cached_property
-from math import gcd
+from math import ceil, gcd
 import os
 import pathlib
 import signal
@@ -68,6 +68,12 @@ def receive_chirp_reference(waveform, config, sample_rate_hz=80e6, *, received_r
     return chirp_reference(waveform, config, sample_rate_hz, config.get("reference_rate_hz", config.get("fs_hz", DAC_RATE_HZ)), bandlimited=True, received_replay=received_replay)
 
 
+def rx_interval(config, rate):
+    """Samples between pulse starts, expressed exactly on the RX clock."""
+    tx_rate = config.get("reference_rate_hz", config.get("fs_hz", DAC_RATE_HZ))
+    return Fraction(int(config["reference_period_samples"]) * round(rate), round(tx_rate))
+
+
 class ReceiveReplay:
     """Share the active TX reference across RX plots and channels."""
 
@@ -84,7 +90,13 @@ class ReceiveReplay:
         return receive_chirp_reference(self.waveform, self.config, self.rate, received_replay=self.samples)[0]
 
     @cached_property
+    def interval(self):
+        return rx_interval(self.config, self.rate)
+
+    @cached_property
     def periodic(self):
+        if self.config["waveform_type"] == "lfm":
+            return self.samples[: self.interval.numerator]
         return minimal_replay(self.samples)
 
     @cached_property
@@ -174,17 +186,6 @@ def power_pixels(power, lower, upper, linear=False):
     return (matplotlib.colormaps["viridis"](np.clip(normalized, 0, 1)) * 255).astype(np.uint8)
 
 
-def ring_directional_power(power):
-    """Keep the power above each ring's median where a bearing is distinct."""
-    median = np.median(power, axis=1, keepdims=True)
-    deviation = np.median(np.abs(power - median), axis=1, keepdims=True)
-    peak = np.max(power, axis=1, keepdims=True)
-    excess = peak - median
-    # Avoid stretching ordinary angular noise fluctuations into bright peaks.
-    has_peak = excess > np.maximum(median, 6 * deviation)
-    return np.where(has_peak, np.maximum(power - median, 0), 0)
-
-
 def radar_reference_power(geometry, reference):
     rows = np.count_nonzero(geometry >= 0, axis=1).astype(np.float64)
     full_scale = max(float(np.sum(rows**2)) * ADC_FULL_SCALE**2, 1e-12)
@@ -244,14 +245,12 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         "remove_los": False,
         "clutter_mode": "manual",
         "clutter_samples": 0,
-        "range_zero_window_samples": 0,
         "delay_min": 0,
         "delay_max": None,
         "angle_range_bins": None,
         "radar_min_db": -50,
         "radar_max_db": 0,
         "radar_scale": "db",
-        "radar_relative": False,
         "doppler_observation_ms": 250,
         "velocity_min": -5.0,
         "velocity_max": 5.0,
@@ -543,10 +542,6 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 if samples != self._clutter_samples:
                     self._clutter_samples = samples
                     self._reset_clutter()
-        if "range_zero_window_samples" in newcfg:
-            self.traceSampleCountChanged.emit()
-            self.radarConfigChanged.emit()
-            self._doppler_dirty = True
         if "apply_calibration" in newcfg:
             if self.iqcontrol is not None:
                 self.iqcontrol.set_apply_calibration(bool(newcfg["apply_calibration"]))
@@ -554,8 +549,6 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             self._angle_range_updated()
         if any(key in newcfg for key in ("delay_min", "delay_max", "radar_min_db", "radar_max_db", "radar_scale", "velocity_min", "velocity_max", "doppler_observation_ms")):
             self._doppler_dirty = True
-            self.radarConfigChanged.emit()
-        elif "radar_relative" in newcfg:
             self.radarConfigChanged.emit()
 
     def _on_iq_calibration_changed(self):
@@ -903,7 +896,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
                 rate,
                 frequency,
                 np.zeros(1) if range_only else velocity,
-                range_indices(lo, hi, self.radarZeroSample, len(reference), include_zero=True),
+                range_indices(lo, hi, self.radarZeroSample, len(reference)),
                 mode="bursts" if range_only else "coherent",
                 window="hann",
                 suppress=not range_only and self.remove_los and self._clutter_mode == "zero_doppler",
@@ -928,7 +921,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         capture = quality[0] if quality is not None else getattr(self, "_accumulation_status", "")
         if not capture:
             capture = f"Arrived: {result.pulses} pulses"
-        range_info = EspargosPulseRadarAnalyzer._range_plot_info(self, len(reference))
+        range_info = self._range_plot_info()
         aliases = self._sample_radar.alias_spacing(rate, frequency, max_age)
         if quality is not None and quality[1]:
             pri = int(trigger["interval_chunks"]) * CHUNK_SAMPLES / rate
@@ -942,9 +935,9 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         self._radar_last_valid_frame = time.monotonic()
         publish_map(self, pixels, True)
 
-    def _range_plot_info(self, period):
+    def _range_plot_info(self):
         rate = self._spectrum_sample_rate_hz
-        alias = period * espargos.constants.SPEED_OF_LIGHT / (2 * rate)
+        alias = float(self._range_interval()) * espargos.constants.SPEED_OF_LIGHT / (2 * rate)
         config = self._reference_ping_config()
         if config["waveform_type"] != "lfm":
             return f"Range aliases every {alias:.4g} m"
@@ -1010,14 +1003,14 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         if angle:
             self._publish_angle_range(power_map, geometry, reference, status)
         else:
-            EspargosPulseRadarAnalyzer._publish_radar_heatmap(self, power_map, geometry, reference, status, period)
+            self._publish_radar_heatmap(power_map, geometry, reference, status)
 
-    def _range_angle_display_power(self, power_map, geometry, reference):
-        power = ring_directional_power(power_map.T) if getattr(self, "radarRelativeScale", False) else power_map.T
-        return power / radar_reference_power(geometry, reference)
+    @staticmethod
+    def _range_angle_display_power(power_map, geometry, reference):
+        return power_map.T / radar_reference_power(geometry, reference)
 
-    def _publish_radar_heatmap(self, power_map, geometry, reference, status, period=None):
-        power = EspargosPulseRadarAnalyzer._range_angle_display_power(self, power_map, geometry, reference)
+    def _publish_radar_heatmap(self, power_map, geometry, reference, status):
+        power = self._range_angle_display_power(power_map, geometry, reference)
         configured_min = self.appconfig.get("radar_min_db") if hasattr(self, "appconfig") else None
         configured_max = self.appconfig.get("radar_max_db") if hasattr(self, "appconfig") else None
         display_min_db = float(-50 if configured_min is None else configured_min)
@@ -1033,8 +1026,8 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
 
         quality = getattr(self, "_radar_batch_quality", None)
         capture = quality[0] if quality is not None else getattr(self, "_accumulation_status", "")
-        if getattr(self, "_tx_waveform", None) is not None and period is not None:
-            info = EspargosPulseRadarAnalyzer._range_plot_info(self, period)
+        if reference is not None:
+            info = self._range_plot_info()
             if not np.isfinite(getattr(self, "radarZeroSample", np.nan)):
                 info += " · Range zero uncalibrated"
             self._radar_status = "\n".join(filter(None, (capture, " · ".join(filter(None, (info, status))))))
@@ -1047,21 +1040,10 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
 
     def _radar_delay_limit(self, sample_count=None):
         """Maximum exclusive range cutoff, in RX samples."""
-        cfg = self._reference_ping_config()
-        rate = getattr(self, "_spectrum_sample_rate_hz", DAC_RATE_HZ)
-        period = max(1, int(np.ceil(cfg["reference_period_samples"] * rate / cfg.get("reference_rate_hz", cfg["fs_hz"]))))
-        waveform = getattr(self, "_tx_waveform", None)
-        if waveform is not None:
-            try:
-                period = len(receive_replay(self).periodic)
-            except ValueError:
-                pass
+        limit = ceil(self._range_interval())
         if sample_count is None and self.display_mode != "doppler":
             sample_count = self.traceSampleCount
-        requested = self._range_zero_window_setting()
-        if requested > 0:
-            period = min(period, requested)
-        return period if sample_count is None else min(int(sample_count), period)
+        return limit if sample_count is None else min(int(sample_count), limit)
 
     def _radar_delay_bounds(self, sample_count=None):
         upper = self._radar_delay_limit(sample_count)
@@ -1604,9 +1586,6 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
     def constellation(self):
         return self.display_mode == "constellation"
 
-    def _range_zero_window_setting(self):
-        return int(self.appconfig.get("range_zero_window_samples") or 0)
-
     def _display_trace_chunks(self, mode):
         trigger = self._display_config.get("trigger", {})
         trigger_mode = trigger.get("mode")
@@ -1615,9 +1594,6 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             period = self._replay_period_samples()
             if period:
                 chunks = period // gcd(period, CHUNK_SAMPLES)
-                if mode in ("time", "ping"):
-                    samples = chunks * CHUNK_SAMPLES
-                    chunks *= max(1, (self._range_zero_window_setting() + samples - 1) // samples)
             if trigger_mode == "interval":
                 chunks = min(chunks, int(trigger.get("burst_chunks", chunks)))
         if trigger_mode in ("radar", "accumulate"):
@@ -1627,11 +1603,9 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
     @PyQt6.QtCore.pyqtProperty(int, notify=traceSampleCountChanged)
     def traceSampleCount(self):
         samples = CHUNK_SAMPLES * self._display_trace_chunks(self.display_mode)
-        period = self._replay_period_samples() if self.display_mode in REPLAY_WINDOW_MODES else None
-        if not period:
-            return samples
-        requested = self._range_zero_window_setting()
-        return min(samples, requested if requested > 0 else period)
+        if self.display_mode in REPLAY_WINDOW_MODES and self._tx_waveform is not None:
+            return min(samples, ceil(self._range_interval()))
+        return samples
 
     @PyQt6.QtCore.pyqtProperty(str, notify=captureStatusChanged)
     def captureStatus(self):
@@ -1683,10 +1657,6 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
     def radarLinearScale(self):
         return self.appconfig.get("radar_scale") == "linear"
 
-    @PyQt6.QtCore.pyqtProperty(bool, notify=radarConfigChanged)
-    def radarRelativeScale(self):
-        return bool(self.appconfig.get("radar_relative"))
-
     @PyQt6.QtCore.pyqtProperty(float, notify=radarConfigChanged)
     def radarMetersPerSample(self):
         # Equivalent monostatic range: propagation traverses the path twice.
@@ -1695,12 +1665,10 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
     @PyQt6.QtCore.pyqtSlot(float, bool, result=bool)
     def setRadarRangeMeters(self, meters, upper):
         """Snap a physical range cutoff to the nearest valid RX sample."""
-        _, zero = range_origin(self.radarZeroSample, include_zero=self.display_mode == "doppler")
+        _, zero = range_origin(self.radarZeroSample)
         if not np.isfinite(meters) or not np.isfinite(zero):
             return False
         sample = int(np.floor(meters / self.radarMetersPerSample + zero + 0.5))
-        if not upper and self.display_mode == "doppler" and meters == 0:
-            sample = 0  # Keep the sample immediately before calibrated zero.
         lower_sample, upper_sample = self._radar_delay_bounds()
         if upper:
             sample = max(lower_sample + 1, min(self._radar_delay_limit(), sample))
@@ -1717,7 +1685,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
 
     @PyQt6.QtCore.pyqtProperty(float, notify=radarConfigChanged)
     def radarDisplayZeroSample(self):
-        return range_origin(self.radarZeroSample, include_zero=self.display_mode == "doppler")[1]
+        return range_origin(self.radarZeroSample)[1]
 
     @PyQt6.QtCore.pyqtProperty(float, notify=radarConfigChanged)
     def radarZeroSample(self):
@@ -1739,13 +1707,17 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
             zero += np.ceil(cfg.get("reference_delay_samples", 0) * self._spectrum_sample_rate_hz / cfg.get("reference_rate_hz", cfg.get("fs_hz", DAC_RATE_HZ)))
         return float(zero)
 
-    def _replay_period_samples(self):
-        """The chirp repetition period on the current synchronized RX grid."""
+    def _range_interval(self):
         if self._tx_waveform is None:
-            return None
-        cfg = self._reference_ping_config()
-        period = cfg["reference_period_samples"] * self._spectrum_sample_rate_hz / cfg.get("reference_rate_hz", cfg.get("fs_hz", DAC_RATE_HZ))
-        return Fraction(period).limit_denominator(10000).numerator if period > 0 else None
+            return rx_interval(self._reference_ping_config(), self._spectrum_sample_rate_hz)
+        replay = receive_replay(self)
+        if self.display_mode in ("radar", "angle", "doppler") and replay.config["waveform_type"] != "lfm":
+            return Fraction(len(replay.periodic))
+        return replay.interval
+
+    def _replay_period_samples(self):
+        # A fractional interval repeats on the RX grid after denominator pulses.
+        return self._range_interval().numerator if self._tx_waveform is not None else None
 
     @PyQt6.QtCore.pyqtSlot(float, result=str)
     def radarColorbarLabel(self, fraction):
@@ -1843,7 +1815,6 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
 
         period = self._replay_period_samples()
         spatial = self.display_mode in ("angle", "radar")
-        iq_window = self._range_zero_window_setting()
         reference = None
         if self._tx_waveform is not None and spatial:
             reference = receive_replay(self).chirp
@@ -1877,16 +1848,14 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
 
         plot_length = min(map(len, traces.values()))
         if period and self.display_mode in ("time", "ping"):
-            if complete and iq_window >= 0 and self.iqcontrol is not None and self.iqcontrol.apply_calibration:
-                zero = self.radarZeroSample
-                if np.isfinite(zero):
-                    shift = replay_shift(start_chunk * CHUNK_SAMPLES, period, zero)
+            # Rotate one cycle, so its prefix stays at the end even when
+            # a single packet contains several different pulse returns.
+            traces = {a: trace[:period] for a, trace in traces.items()}
+            if complete and np.isfinite(zero := self.radarZeroSample):
+                shift = replay_shift(start_chunk * CHUNK_SAMPLES, period, zero)
+                if shift:
                     traces = {a: np.roll(trace, -shift) for a, trace in traces.items()}
-            plot_length = min(plot_length, iq_window if iq_window > 0 else period)
-            # Keep complete periods for Ping correlation at a cropped edge.
-            length = ((plot_length + period - 1) // period) * period if complete and self.display_mode == "ping" else plot_length
-            traces = {a: trace[:length] for a, trace in traces.items()}
-            complete = complete and length % period == 0
+            plot_length = min(plot_length, ceil(self._range_interval()))
 
         if self.display_mode in ("time", "ping", "constellation"):
             with self._sample_window_lock:
@@ -2579,7 +2548,7 @@ class EspargosPulseRadarAnalyzer(CombinedArrayMixin, ESPARGOSIQApplication):
         power = range_angle_power(profiles, present[:, usable], slots, suppress, grid, frequency, spacing)
 
         if mode == "radar":
-            self._publish_radar_heatmap(power, geometry, reference, "", period)
+            self._publish_radar_heatmap(power, geometry, reference, "")
         else:
             self._publish_angle_range(power, geometry, reference)
         return True

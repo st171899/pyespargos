@@ -201,7 +201,7 @@ class IQCluster(SensorCluster):
             return
         # A reader in another thread must not meet a half-written report.
         with self._decode_lock:
-            pending, self._undecoded = self._undecoded, []
+            pending = self._undecoded
             if not pending:
                 return
             where = tuple(np.array(axis) for axis in zip(*(position for position, _ in pending)))
@@ -209,11 +209,15 @@ class IQCluster(SensorCluster):
             self._iq[where] = iq
             self._adc_peak[where] = adc_peak
             self._sample_rx_gain[where] = gains
+            self._undecoded = []
 
     def snapshot(self, mask, expected):
-        self._decode_pending()
-        view = super().snapshot(mask, expected)
-        view._undecoded = []
+        # Received words are immutable per position. Freeze only the pending
+        # positions so metadata checks never have to unpack the sample data.
+        with self._decode_lock:
+            view = super().snapshot(mask, expected)
+            view._undecoded = self._undecoded.copy() if mask is None else [item for item in self._undecoded if mask[item[0]]]
+        view._decode_lock = threading.Lock()
         return view
 
     @property

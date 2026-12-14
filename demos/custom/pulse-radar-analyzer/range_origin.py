@@ -4,16 +4,16 @@ import math
 import numpy as np
 
 
-def range_origin(zero, include_zero=False):
-    """Rotate to the nearest bin, or bracket zero for Doppler interpolation."""
+def range_origin(zero):
+    """Put the nearest calibrated LOS bin first in every range view."""
     if not math.isfinite(zero):
         return 0, float("nan")
-    shift = math.ceil(zero) - 1 if include_zero else math.floor(zero + 0.5)
+    shift = math.floor(zero + 0.5)
     return shift, zero - shift
 
 
-def range_indices(start, stop, zero, period, include_zero=False):
-    shift, _ = range_origin(zero, include_zero)
+def range_indices(start, stop, zero, period):
+    shift, _ = range_origin(zero)
     return (np.arange(start, stop) + shift) % period
 
 
