@@ -5,10 +5,15 @@ import numpy as np
 
 IQ_ACCUM_BATCHED = 1 << 9
 IQ_ACCUM_SKIP_LAST = 1 << 10
+# Positive skip values mean "omit the last of N". This host-only code
+# identifies the separate 40 MSa/s single-lane pattern after hash validation.
+THREE_OF_EIGHT = -1
 
 
 def source_group(ordinal, skip):
     """Map a retained repetition to its original position in a skipped group."""
+    if skip == THREE_OF_EIGHT:
+        return ordinal * 8 // 3
     return ordinal + ordinal // (skip - 1) if skip else ordinal
 
 

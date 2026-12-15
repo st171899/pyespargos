@@ -217,13 +217,13 @@ Common.ESPARGOSApplication {
                 textRole: "text"
                 valueRole: "value"
                 model: [
-                    {value: "manual", text: "Manual (200 chunks)"},
+                    {value: "manual", text: "Manual"},
                     {value: "automatic", text: "Automatic (rolling)"},
                     {value: "zero_doppler", text: "Zero Doppler (CPI mean)"}
                 ]
                 currentValue: "manual"
                 ToolTip.visible: hovered
-                ToolTip.text: "Automatic subtracts the previous 16 raw-IQ chunks, retaining at most 0.4 seconds of history. Stationary targets fade and slow motion may be attenuated. Zero Doppler subtracts the coherent mean over each processed Radar observation in Angle and range–angle, over the selected observation in range–Doppler, or over up to 64 received chunks in the snapshot views."
+                ToolTip.text: "Automatic subtracts the previous 16 raw-IQ chunks, retaining at most 0.4 seconds of history. Stationary targets fade and slow motion may be attenuated. Zero Doppler subtracts the coherent mean over each processed Radar observation in Angle and range–angle, over the selected observation in range–Doppler, or over the available repetitions in the snapshot views (up to 64 chunks). Changing direction starts a new history."
             }
 
             Label { text: "Clutter map size"; color: "#ffffff"; Layout.alignment: Qt.AlignRight; Layout.fillWidth: true }
@@ -247,7 +247,7 @@ Common.ESPARGOSApplication {
 				Layout.preferredWidth: 180
 				onClicked: backend.calibrateClutter()
 				ToolTip.visible: hovered
-				ToolTip.text: "With the scene clear of moving targets, collect at least 200 applicable synchronized RX chunks and cover every sample of the selected map. Recalibrate after changing the map size."
+				ToolTip.text: "Clear moving targets. A sweep learns a separate map per direction over at least one pass. A fixed beam uses 200 chunks. Missing sections are collected on subsequent visits."
 			}
 
 			Label {
@@ -958,7 +958,7 @@ Common.ESPARGOSApplication {
 								id: scanMarker
 								objectName: "radarScanDirection"
 								readonly property var state: backend.txController.state
-								readonly property var point: state.scan_point
+								readonly property var point: backend.frameBeam
 								readonly property real bearing: Math.asin(-(point.u || 0))
 								visible: backend.txActive && state.scan_enabled && point.azimuth !== undefined
 								width: 3

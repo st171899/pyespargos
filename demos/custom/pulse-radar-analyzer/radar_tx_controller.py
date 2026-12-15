@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from pathlib import Path
 from demos.custom.common.iq_calibration import DAC_RATE_HZ
 from demos.custom.common.iq_tx_waveform import load_iq
-from radar_scan import SCAN_DWELL_SECONDS, ScanBoundary, ScanGridMismatch, scan_direction, scan_points
+from radar_scan import ScanBoundary, ScanGridMismatch, scan_direction, scan_points
 from radar_waveform import prepare_beam, prepare_source, pulse_timing, source_sample_counts
 from espargos.iq.tx.waveforms import IQSamples
 import numpy as np
@@ -29,16 +29,12 @@ class RadarTxController(IQTxController):
         self.data["monitor_enabled"] = False
         self.data.update(scan_enabled=False, scan_bounds=[-30, 30, -10, 10], scan_point={}, scan_message="")
         self._scan_boundary = None
-        self._scan_last_batch = None
         self._scan_points = []
-        self._scan_index = self._scan_revision = 0
-        self._scan_last_step = float("-inf")
-        self._scan_transmitter = None
+        self._scan_revision = 0
         self._scan_failed = False
         self._scan_retried_grid = False
-        self._scan_retries = 0
         self._scan_inflight = False
-        self.scan_timer = QTimer(self, interval=65)
+        self.scan_timer = QTimer(self, interval=120)
         self.scan_timer.timeout.connect(self._scan_tick)
         self.poll.stop()
         radar.txStateChanged.connect(self.refresh_radar)
@@ -151,10 +147,8 @@ class RadarTxController(IQTxController):
             return
         self.data["scan_enabled"] = enabled
         self._restart_scan()
-        if enabled:
-            self.scan_timer.start()
-        else:
-            self.scan_timer.stop()
+        self.scan_timer.start()
+        self._scan_tick()
         self.radar.txStateChanged.emit()
 
     @pyqtSlot(int, int)
@@ -174,20 +168,21 @@ class RadarTxController(IQTxController):
             self.changed.emit()
 
     def _restart_scan(self):
+        # A fixed template and a sweep have different direction keys.
+        if self.radar.remove_los and self.radar.clutterMode == "manual":
+            with self.radar._render_state_lock:
+                self.radar._reset_clutter()
         self._scan_points = scan_points(*self.data["scan_bounds"])
-        self._scan_index = 0
         self._scan_revision += 1
-        self._scan_transmitter = None
         self._scan_failed = False
         self._scan_retried_grid = False
-        self._scan_retries = 0
-        self._scan_boundary = self._scan_last_batch = None
+        self._scan_boundary = None
         self.data.update(scan_point={}, scan_message="")
         self.pending.discard("steering")
 
     def observe_scan_capture(self, capture):
         radar = self.radar
-        if not self.data["scan_enabled"] or not radar.txActive or radar.txBusy:
+        if not self.data["scan_enabled"] or not radar.txActive or radar.txBusy or radar.radar_tx.scan_run is not None:
             return
         trigger = radar._display_config.get("trigger", {})
         now = time.monotonic()
@@ -206,89 +201,83 @@ class RadarTxController(IQTxController):
     def _scan_tick(self):
         radar = self.radar
         transmitter = radar.radar_tx
-        if self._scan_failed or self.closing or radar._shutting_down or radar.txBusy or self.data["busy"] or self.pending or radar._live_tx_pending:
+        if self.closing or radar._shutting_down or radar.txBusy or self.data["busy"]:
+            return
+        revision = self._scan_revision
+        enabled = self.data["scan_enabled"]
+        stopping = transmitter is not None and transmitter.scan_revision is not None and (not enabled or transmitter.scan_revision != revision)
+        if not enabled and not stopping:
+            self.scan_timer.stop()
+            return
+        if self._scan_failed or self.pending or radar._live_tx_pending:
             return
         trigger = radar._display_config.get("trigger", {})
-        if not radar.txActive:
-            self._scan_status("Starts when TX is running.")
-            return
-        if trigger.get("mode") not in ("accumulate", "radar"):
-            self._scan_status("Select Accumulate or Radar to scan.")
-            return
-        if self.data["beams"][0]["squint"]:
-            self._scan_status("Turn off beam-squint correction for beam 1 to scan.")
-            return
-        if radar.iqcontrol.syncNeeded or not radar._tx_calibration_valid:
-            self._scan_status("Run Sync + Calibration to scan.")
-            return
-        if self._scan_transmitter is transmitter and (len(self._scan_points) == 1 or time.monotonic() - self._scan_last_step < SCAN_DWELL_SECONDS):
-            return
-        observed = self._scan_boundary
-        if observed is None or observed[:3] != (self._scan_revision, transmitter, trigger):
-            self._scan_status("Waiting for a completed batch." if trigger["mode"] == "radar" else "Waiting for a completed accumulation.")
-            return
-        revision, _, _, boundary, received = observed
-        if boundary.gap_chunks is None and not boundary.tail_chunks:
-            self._scan_status("This Accumulate setting leaves no gap after the last summed samples.")
-            return
-        if boundary.gap_chunks is not None and observed == self._scan_last_batch:
-            return
-        window_seconds = boundary.interval * boundary.dac_per_chunk / DAC_RATE_HZ
-        if time.monotonic() - received > max(1.0, window_seconds + 0.3):
-            return
-        point = self._scan_points[self._scan_index]
-        if boundary.gap_chunks is not None:
-            self._scan_last_batch = observed
+        points = self._scan_points
+        boundary = None
+        if not stopping:
+            if not radar.txActive:
+                return self._scan_status("Starts when TX is running.")
+            if trigger.get("mode") not in ("accumulate", "radar"):
+                return self._scan_status("Select Accumulate or Radar to scan.")
+            if self.data["beams"][0]["squint"]:
+                return self._scan_status("Turn off beam-squint correction for beam 1 to scan.")
+            if radar.iqcontrol.syncNeeded or not radar._tx_calibration_valid:
+                return self._scan_status("Run Sync + Calibration to scan.")
+            if transmitter.scan_run is None:
+                observed = self._scan_boundary
+                if observed is None or observed[:3] != (revision, transmitter, trigger) or time.monotonic() - observed[-1] > 1:
+                    return self._scan_status("Waiting for a completed batch." if trigger["mode"] == "radar" else "Waiting for a completed accumulation.")
+                boundary = observed[3]
+                if boundary.gap_chunks is None and not boundary.tail_chunks:
+                    return self._scan_status("This Accumulate setting leaves no gap after the last summed samples.")
+                self._scan_status("Preparing scan…")
 
         def apply():
-            try:
-                # Serialize with RX trigger writes, calibration and TX edits so
-                # the receive schedule remains valid until the update applies.
-                with radar.iqcontrol._reference_io_lock, radar._tx_lock:
-                    if radar.radar_tx is transmitter and radar.txActive and not radar.txBusy and not radar._shutting_down and self._scan_revision == revision and radar._display_config.get("trigger") == trigger:
-                        return transmitter.scan_step(boundary, point), None
-            except Exception as error:
-                return None, error
-            return None, None
+            with radar.iqcontrol._reference_io_lock, radar._tx_lock:
+                if radar.radar_tx is not transmitter or radar.txBusy or radar._shutting_down or self._scan_revision != revision or radar._display_config.get("trigger") != trigger:
+                    return None, None
+                try:
+                    if stopping:
+                        transmitter.stop_scan()
+                    elif boundary is not None:
+                        transmitter.start_scan(boundary, points, revision, trigger, radar.iqcontrol.configChanged.emit)
+                    elif transmitter.scan_run is not None:
+                        return transmitter.scan_position(), None
+                except Exception as error:
+                    try:
+                        transmitter.stop_scan()
+                    except Exception as cleanup:
+                        return None, cleanup
+                    return None, error
+                return None, None
 
         def finish(result):
             self._scan_inflight = False
-            sample, error = result
-            if radar.radar_tx is not transmitter or radar._shutting_down:
+            position, error = result
+            if radar.radar_tx is not transmitter or radar._shutting_down or self._scan_revision != revision:
                 return
-            if sample is not None:
+            if error is not None:
+                self._scan_boundary = None
+                if isinstance(error, ScanGridMismatch) and not self._scan_retried_grid:
+                    self._scan_retried_grid = True
+                    self._scan_status("Synchronizing TX and RX for the scan…")
+                    if enabled and not radar.txBusy:
+                        self.calibrate()
+                    return
+                self._scan_failed = True
+                self.data["scan_point"] = {}
+                self._scan_status(f"Scan paused: {error}")
+                radar.logger.warning("Prepared steering failed: %s", error)
+            elif position is not None:
+                index, sample = position
+                if self.data["scan_point"].get("sample") == sample:
+                    return
+                point = points[index]
                 direction = scan_direction(point)
                 self.data["beams"][0].update(direction)
                 self._store_directions()
-                if self._scan_revision == revision:
-                    self._scan_transmitter = transmitter
-                    self._scan_last_step = time.monotonic()
-                    self._scan_retries = 0
-                    self._scan_index = (self._scan_index + 1) % len(self._scan_points)
-                    self.data["scan_point"] = {**direction, "azimuth": point[0], "elevation": point[1], "sample": sample}
-                    self._scan_status("")
-            elif self._scan_revision == revision:
-                if error is not None:
-                    if isinstance(error, ScanGridMismatch) and not self._scan_retried_grid:
-                        self._scan_retried_grid = True
-                        self._scan_boundary = None
-                        self._scan_status("Synchronizing TX and RX for the scan…")
-                        if self.data["scan_enabled"] and not radar.txBusy:
-                            self.calibrate()
-                        return
-                    if self._scan_retries < 3 and (isinstance(error, TimeoutError) or str(error).endswith("steering update rejected (0x107)")):
-                        self._scan_retries += 1
-                        self._scan_boundary = None
-                        self.data["scan_point"] = {}
-                        self._scan_status("Retrying this direction at the next capture boundary…")
-                        radar.logger.info("Scheduled steering will retry at the next boundary: %s", error)
-                        return
-                    self._scan_failed = True
-                    self.data["scan_point"] = {}
-                    self._scan_status(f"Scan paused: {error}")
-                    radar.logger.warning("Scheduled beam steering failed: %s", error)
-                elif boundary.gap_chunks is not None:
-                    self._scan_status("Waiting for a Radar readout gap long enough to steer.")
+                self.data.update(scan_point={**direction, "azimuth": point[0], "elevation": point[1], "sample": sample}, scan_message="")
+                self.changed.emit()
 
         self._scan_inflight = True
         self._run(apply, finish)

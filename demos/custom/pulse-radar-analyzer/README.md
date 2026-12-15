@@ -283,16 +283,18 @@ sweep across the top row, step down, sweep back across the next row, then
 retrace the path upward. A rectangle has at least five elevation rows, and
 points are at most 5° apart. Equal limits hold that axis fixed, and setting
 both pairs equal holds one direction. The selected
-direction moves in the TX sphere, and the small green tick on the receive
-heatmap shows the TX beam's horizontal pointing direction.
+direction in the TX sphere follows the row confirmed by every transmitter.
+The green tick on the heatmap follows the direction at capture time. These
+can differ while the previous batch is being read out or rendered.
 
-Scan steering uses phase-only weights. Turn off beam-squint correction for
-beam 1 to use it. The analyzer runs a shared TX/RX calibration if the two
-apertures currently use separate sample grids. In Accumulate, moves
-fit after the last summed samples and before the next accumulation. In
-Radar, the analyzer waits for the last profile to arrive from the selected
-receivers and schedules a move in the remaining readout gap. The beam holds
-its direction when the configured timing leaves no usable gap.
+Turn off beam-squint correction for beam 1. The analyzer uses a shared
+TX/RX calibration and uploads a phase-only steering table to the sensors.
+Each direction lasts an integral number of capture cycles, at least 350 ms.
+Accumulate switches in the verified unused tail of a summation window.
+If there is no verified tail the scan pauses. Radar switches near the end
+of the readout gap, up to 2 ms before the next batch. A gapless Radar
+schedule gains one idle profile interval while scanning. The sensor clock
+controls the switch even if delivery to the laptop is delayed.
 
 **Chirp bandwidth / TX rate** selects both the source rate and the chirp sweep
 width. It offers 80, 40 (default), 20, 10, 5, and 2.5 MHz/MSa/s. Use
@@ -473,11 +475,17 @@ In the Display drawer, enable **Clutter removal** and choose a **Clutter mode**.
 Both demos subtract complex raw IQ before matched filtering and spatial
 processing in Ping, Angle, and Radar views.
 
-* **Manual (200 chunks):** press **Calibrate Clutter** with the scene clear of
-  moving targets. The demo averages 200 synchronized 256-sample chunks from
-  the selected board's receive antennas, then holds that background fixed.
-  Enabling manual mode alone does not start a capture. Press the button again
-  to replace the background.
+* **Manual** — press **Calibrate Clutter** with moving targets removed.
+  A fixed beam uses 200 synchronized chunks and requires complete coverage of
+  the map. During a sweep the ESPARGOS analyzer averages each direction
+  separately and freezes its background on leaving that direction. A missed
+  section is collected on a later pass. Wait for all directions to finish.
+  Recalibrate after changing scan bounds or the capture configuration.
+* **Zero Doppler** — the ESPARGOS range–Doppler and Radar spatial transforms
+  subtract the weighted complex mean of the observations in each transform.
+  Snapshot views need at least two observations of the same replay phase,
+  which can be in one chunk if the waveform repeats within it.
+  A beam change starts a fresh slow-time history.
 * **Automatic (rolling):** no calibration button is needed. For each antenna,
   subtract the mean of its previous raw acquisitions, then add the current
   acquisition to that history. Retain at most **16 chunks** and at most

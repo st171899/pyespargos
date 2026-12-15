@@ -12,7 +12,7 @@ import numpy as np
 import time
 
 from doppler import C
-from radar_batch import coverage_fingerprint, source_group
+from radar_batch import THREE_OF_EIGHT, coverage_fingerprint, source_group
 
 
 @dataclass
@@ -36,23 +36,31 @@ def accumulation_response(frequency_hz, count, step_seconds):
     return np.exp(1j * np.pi * (count - 1) * cycles) * np.sinc(count * cycles) / np.sinc(cycles)
 
 
+def _pattern(skip):
+    return (8, (0, 2, 5)) if skip == THREE_OF_EIGHT else (skip, range(skip - 1))
+
+
+@lru_cache(maxsize=128)
 def accumulation_center(count, step, skip):
     if not skip:
         return (count - 1) * step / 2
-    groups, tail = divmod(count, skip - 1)
-    skipped = (skip - 1) * groups * (groups - 1) // 2 + groups * tail
-    return ((count - 1) / 2 + skipped / count) * step
+    period, offsets = _pattern(skip)
+    groups, tail = divmod(count, len(offsets))
+    total = groups * sum(offsets) + len(offsets) * period * groups * (groups - 1) // 2
+    return (total + tail * groups * period + sum(offsets[:tail])) * step / count
 
 
 def _accumulation_response(frequencies, count, step_seconds, skip):
     if not skip:
         return accumulation_response(frequencies, count, step_seconds)
-    groups, tail = divmod(count, skip - 1)
+    period, offsets = _pattern(skip)
+    groups, tail = divmod(count, len(offsets))
+    phase = 2j * np.pi * frequencies * step_seconds
     response = np.zeros_like(frequencies, dtype=np.complex128)
     if groups:
-        response += groups * (skip - 1) * accumulation_response(frequencies, groups, skip * step_seconds) * accumulation_response(frequencies, skip - 1, step_seconds)
-    if tail:
-        response += tail * np.exp(2j * np.pi * frequencies * groups * skip * step_seconds) * accumulation_response(frequencies, tail, step_seconds)
+        response += groups * accumulation_response(frequencies, groups, period * step_seconds) * sum(np.exp(phase * k) for k in offsets)
+    for k in offsets[:tail]:
+        response += np.exp(phase * (groups * period + k))
     return response / count
 
 
@@ -107,12 +115,13 @@ def accumulation_layout(source_start, source_end, vector, nominal, lane, coverag
     return None
 
 
-def unbatched_accumulation_skip(start, end, vector, count, fingerprint):
-    """Ordinary 20 MSa/s accumulation omits every fourth input in long one-lane windows."""
+def unbatched_accumulation_skip(start, end, vector, count, fingerprint, rate):
+    """Recognize nonuniform single-lane schedules only on an exact wire hash."""
     span = (int(end) - int(start)) & 0xFFFFFFFF
-    if vector == 1 and span >= 256 and count == span - span // 4:
-        if coverage_fingerprint(int(start), span, count, 1, 4) == fingerprint:
-            return 4
+    if vector == 1 and count > 0:
+        skip = THREE_OF_EIGHT if rate == 40e6 else 4 if rate == 20e6 and span >= 256 else 0
+        if skip and source_group(count, skip) >= span and coverage_fingerprint(int(start), span, count, 1, skip) == fingerprint:
+            return skip
     return 0
 
 

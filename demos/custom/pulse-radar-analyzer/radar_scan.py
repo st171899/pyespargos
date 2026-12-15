@@ -12,8 +12,7 @@ from radar_batch import source_group
 from range_doppler import accumulation_layout, unbatched_accumulation_skip
 
 CHUNK_WRAP = 1 << 24
-STEERING_LEAD = int(0.15 * DAC_RATE_HZ)
-STEERING_HORIZON = int(0.4 * DAC_RATE_HZ)
+STEERING_LEAD = int(0.5 * DAC_RATE_HZ)
 RADAR_GAP_MARGIN = int(0.002 * DAC_RATE_HZ)
 SCAN_DWELL_SECONDS = 0.35
 
@@ -47,6 +46,8 @@ class ScanBoundary:
     generations: tuple
     gap_chunks: int | None = None
     tail_chunks: int = 0
+    profiles: int = 1
+    source: int = 0
 
     @classmethod
     def from_capture(cls, capture, trigger):
@@ -66,6 +67,7 @@ class ScanBoundary:
         sync = np.unique(capture.sync_info[expected] & (IQ_SYNC_INFO_GRID_SYNCED | IQ_SYNC_INFO_SEQ_MASK))
         if len(sync) != 1 or not sync[0] & IQ_SYNC_INFO_GRID_SYNCED:
             return None
+        pulses = 1
         gap = None
         tail = 0
         if mode == "radar":
@@ -89,31 +91,56 @@ class ScanBoundary:
             count, vector = capture.nominal_chunks, capture.vector_chunks
             for lane, fingerprint in enumerate(capture.coverage_hashes[expected][0]):
                 layout = accumulation_layout(start, end, vector, count, lane, int(fingerprint))
-                skip = unbatched_accumulation_skip(start, end, vector, count, int(fingerprint)) if layout is None and capture.sample_rate_hz == 20e6 else 0
+                skip = unbatched_accumulation_skip(start, end, vector, count, int(fingerprint), capture.sample_rate_hz) if layout is None else 0
                 if layout is None and not skip:
                     return None
                 offset, step = layout if layout is not None else (0, 1)
                 used.append(offset + source_group(count - 1, skip) * step + 1)
             tail = interval - max(used)
         generations = tuple((b, int(capture.config_generation[b][mask][0])) for b, mask in enumerate(expected) if mask.any())
-        return cls(start % CHUNK_WRAP, interval, dac_per_chunk, int(sync[0]) & IQ_SYNC_INFO_SEQ_MASK, generations, gap, tail)
+        return cls(start % CHUNK_WRAP, interval, dac_per_chunk, int(sync[0]) & IQ_SYNC_INFO_SEQ_MASK, generations, gap, tail, pulses, start)
+
+    @property
+    def cycle(self):
+        return (self.interval * self.profiles + (self.gap_chunks or 0)) * self.dac_per_chunk
+
+    @property
+    def dwell(self):
+        # Each table row covers a whole number of acquisitions.
+        return max(1, ceil(SCAN_DWELL_SECONDS * DAC_RATE_HZ / self.cycle)) * self.cycle
 
     def target(self, now):
-        """Choose a near-future boundary, or the remaining gap of the observed batch."""
+        """Arm once, ahead of the first safe switch. Subsequent rows stay on this grid."""
         now_chunk = now // self.dac_per_chunk
         delta = (self.start - now_chunk + CHUNK_WRAP // 2) % CHUNK_WRAP - CHUNK_WRAP // 2
-        start = (now_chunk + delta) * self.dac_per_chunk
-        end = start + self.interval * self.dac_per_chunk
-        wrap = start + (CHUNK_WRAP - self.start) * self.dac_per_chunk
-        earliest = now + STEERING_LEAD
+        end = (now_chunk + delta + self.interval) * self.dac_per_chunk
         if self.gap_chunks is None:
             if not self.tail_chunks:
                 return None
-            step = self.interval * self.dac_per_chunk
-            center = end - self.tail_chunks * self.dac_per_chunk // 2
-            target = center + max(1, (earliest - center + step - 1) // step) * step
+            first = end - self.tail_chunks * self.dac_per_chunk // 2
         else:
-            target = (max(earliest, end + RADAR_GAP_MARGIN) + 31) & ~31
-            if target + RADAR_GAP_MARGIN > end + self.gap_chunks * self.dac_per_chunk:
+            if not self.gap_chunks:
                 return None
-        return target if target < wrap and target - now <= STEERING_HORIZON else None
+            # Leave as much time as possible for readout, plus a bank-switch guard.
+            gap = self.gap_chunks * self.dac_per_chunk
+            first = end + gap - min(RADAR_GAP_MARGIN, gap // 2)
+        return first + max(0, (now + STEERING_LEAD - first + self.cycle - 1) // self.cycle) * self.cycle
+
+
+@dataclass(frozen=True)
+class ScanTimeline:
+    """Map received accumulation starts onto the programmed DAC timeline."""
+
+    boundary: ScanBoundary
+    start_sample: int
+    points: tuple
+
+    def point_at(self, source_chunk):
+        b = self.boundary
+        # The shared sync base is 24-bit. Accumulate carries the extended
+        # 32-bit source count, so preserve elapsed chunks across a base wrap.
+        anchor = self.start_sample // b.dac_per_chunk
+        delta = (b.start - anchor + CHUNK_WRAP // 2) % CHUNK_WRAP - CHUNK_WRAP // 2
+        elapsed = (source_chunk - b.source + 2**31) % 2**32 - 2**31
+        row = ((anchor + delta + elapsed) * b.dac_per_chunk - self.start_sample) // b.dwell
+        return self.points[row % len(self.points)] if row >= 0 else None

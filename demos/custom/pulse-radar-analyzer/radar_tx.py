@@ -17,7 +17,7 @@ from espargos.iq.calibration.reference import _map
 from espargos.iq.tx.control import _replay_preparation_failed, _rpc, _wait, _waveform, estimated_playback_sample
 from espargos.iq.tx.waveforms import IQSamples
 from espargos.iq.rx.packet import IQ_SYNC_INFO_SEQ_MASK
-from radar_scan import ScanGridMismatch, scan_direction
+from radar_scan import ScanGridMismatch, ScanTimeline, scan_direction
 
 
 @contextmanager
@@ -254,6 +254,10 @@ class RadarTransmitter:
     def __init__(self, pool, args):
         self.pool, self.args = pool, args
         self.session = None
+        self.scan_run = None
+        self.scan_revision = None
+        self.scan_timeline = None
+        self._restore_trigger = None
         self._beam_signals = ()
         self._beam_directions = ()
         self._beam_squint = ()
@@ -467,30 +471,80 @@ class RadarTransmitter:
         self.session.mute(False)
         return reference
 
-    def scan_step(self, boundary, point):
-        """Schedule beam 1 on a validated capture boundary and confirm playback."""
-        if self._beam_squint[0]:
-            raise ValueError("Turn off beam-squint correction for beam 1 to scan")
-        if boundary.gap_chunks == 0:
-            return None
+    def stop_scan(self):
+        if self.scan_run is not None:
+            self.scan_run.stop()
+            self.scan_run = None
+            # The last hardware direction may have advanced since the last poll.
+            self._beam_directions = (None, *self._beam_directions[1:])
+        if self._restore_trigger is not None:
+            trigger, notify = self._restore_trigger
+            configure_receivers(self.pool, {"trigger": trigger})
+            notify({"trigger": trigger})
+            self._restore_trigger = None
+        self.scan_revision = None
+        self.scan_timeline = None
+
+    def start_scan(self, boundary, points, revision, trigger, notify):
+        """Upload beam 1 once. No host command is needed between batches."""
 
         def generation_matches(entry):
             board, expected = entry
             return iq_control.get_rx_status(self.pool.boards[board])["config_generation"] == expected
 
         if not all(_map(generation_matches, boundary.generations)):
+            return
+        if boundary.gap_chunks == 0:
+            # One extra profile interval is the smallest representable gap.
+            # Wait for the new RX generation before arming the table.
+            if self._restore_trigger is not None:
+                raise RuntimeError("The receivers did not accept the scan gap")
+            self._restore_trigger = trigger.copy(), notify
+            self.scan_revision = revision
+            adjusted = dict(trigger, cycle_windows=boundary.profiles + 1)
+            configure_receivers(self.pool, {"trigger": adjusted})
+            notify({"trigger": adjusted})
+            return
+
+        rows = ((boundary.dwell, dict.fromkeys(self._beam_signals[0], beam_direction(scan_direction(point)))) for point in points)
+        program = self.session.prepare_steering(rows)
+        for attempt in range(2):
+            states = self.session.read()
+            sensors = [states[b]["sensors"][a] for b, a in self.selected]
+            if not all(s["enabled"] and s["sync_seq"] & IQ_SYNC_INFO_SEQ_MASK == boundary.sync and s["applied_sample_rate_hz"] == DAC_RATE_HZ for s in sensors):
+                raise ScanGridMismatch("TX and RX do not share the scan sample grid")
+            sample = boundary.target(max(map(estimated_playback_sample, sensors)) + attempt * DAC_RATE_HZ)
+            if sample is None:
+                raise RuntimeError("No unused samples between accumulations")
+            try:
+                self.scan_run = program.start(at_sample=sample, passes=None)
+                break
+            except RuntimeError as error:
+                # The SDK cancels a partially armed run. Reuse its uploaded
+                # table once with extra setup time only after confirmed cleanup.
+                if attempt or not str(error).endswith("steering request rejected (0x107)") or getattr(error, "__notes__", None):
+                    raise
+        self.scan_revision = revision
+        self.scan_timeline = ScanTimeline(boundary, sample, tuple(points))
+
+    def scan_position(self):
+        """Report only rows confirmed by all transmitters, including on table repeats."""
+        run = self.scan_run
+        boards = sorted({b for b, _ in self.selected})
+        states = dict(zip(boards, _map(lambda b: _rpc(self.pool.boards[b], "iq/tx"), boards)))
+        counts = []
+        for b, a in self.selected:
+            sensor = states[b]["sensors"][a]
+            if sensor["steer_id"] != run.id or sensor["steer_error"] or not sensor["enabled"]:
+                raise RuntimeError(f"{self.pool.hosts[b]}/[{a}] lost the steering program (error {sensor['steer_error']:#x})")
+            count = sensor["steer_applied"]
+            if count and abs(sensor["applied_sample"] - (run.start_sample + (count - 1) * self.scan_timeline.boundary.dwell)) >= 64:
+                raise RuntimeError(f"{self.pool.hosts[b]}/[{a}] switched outside the scheduled sample tolerance")
+            counts.append(count)
+        if min(counts) != max(counts) or not counts[0]:
             return None
-        states = self.session.read()
-        sensors = [states[b]["sensors"][a] for b, a in self.selected]
-        if not all(s["enabled"] and s["sync_seq"] & IQ_SYNC_INFO_SEQ_MASK == boundary.sync and s["applied_sample_rate_hz"] == DAC_RATE_HZ for s in sensors):
-            raise ScanGridMismatch("TX and RX do not share the scan sample grid")
-        sample = boundary.target(max(map(estimated_playback_sample, sensors)))
-        if sample is None:
-            return None
-        direction = beam_direction(scan_direction(point))
-        self.session.steer(dict.fromkeys(self._beam_signals[0], direction), at_sample=sample).wait(timeout=0.8)
-        self._beam_directions = (direction, *self._beam_directions[1:])
-        return sample
+        index = counts[0] - 1
+        return index % run.program.rows, run.start_sample + index * self.scan_timeline.boundary.dwell
 
     def prepare_calibration_helpers(self, timeout=10):
         """Give RX-only pilot helpers a known silent source before calibration.
@@ -656,4 +710,7 @@ class RadarTransmitter:
 
     def stop(self):
         if self.session is not None and not self.session.closed:
-            self.session.mute(True)
+            try:
+                self.stop_scan()
+            finally:
+                self.session.mute(True)

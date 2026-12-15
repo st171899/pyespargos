@@ -1,7 +1,8 @@
 """Isolate expensive radar maps from the Python packet reception threads."""
 
-from concurrent.futures import ProcessPoolExecutor, TimeoutError
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, TimeoutError
 import multiprocessing
+import threading
 
 
 def compute_map(records, channels, args, kwargs):
@@ -34,3 +35,41 @@ class RadarMapWorker:
         if self.executor is not None:
             self.executor.shutdown(wait=True, cancel_futures=True)
             self.executor = None
+
+
+class LatestMap:
+    """One running computation and only the newest waiting observation."""
+
+    def __init__(self):
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="radar-map")
+        self.ready = threading.Event()
+        self.pending = self.running = None
+        self.version = 0
+
+    def clear(self):
+        self.version += 1
+        self.pending = None
+
+    def offer(self, compute, publish):
+        self.pending = self.version, compute, publish
+
+    def poll(self):
+        """Called only by the render thread, after draining the available IQ."""
+        self.ready.clear()
+        if self.running is not None:
+            version, future, publish = self.running
+            if not future.done():
+                return
+            self.running = None
+            if version == self.version:
+                publish(future.result())
+        pending, self.pending = self.pending, None
+        if pending is not None and pending[0] == self.version:
+            version, compute, publish = pending
+            future = self.executor.submit(compute)
+            self.running = version, future, publish
+            future.add_done_callback(lambda _: self.ready.set())
+
+    def close(self):
+        self.clear()
+        self.executor.shutdown(wait=True, cancel_futures=True)
