@@ -345,6 +345,8 @@ class SteeringRun:
             if s.get("steer_cancelled") == self.id:
                 raise RuntimeError(f"{board.host} antenna {a}: steering run cancelled")
             if s["steer_id"] == self.id and s["steer_error"]:
+                if state.get("muted"):
+                    raise RuntimeError(f"{board.host}: IQ transmission was muted and steering stopped.")
                 raise RuntimeError(f"{board.host} antenna {a}: steering error {s['steer_error']:#x}")
             if self._armed and s["steer_id"] != self.id:
                 if owned_only and scene.tx._steering_runs.get((board, a)) is not self:
@@ -352,6 +354,21 @@ class SteeringRun:
                 raise RuntimeError(f"{board.host} antenna {a}: steering run superseded")
             complete &= s["steer_id"] == self.id and not finished
         return complete
+
+    def check(self):
+        """Check playback once and return the validated TX snapshots keyed by board."""
+        if self.closed:
+            raise RuntimeError("Steering run is closed")
+        if self.finished:
+            return {}
+
+        def read(_, board):
+            state = _rpc(board, "iq/tx")
+            self._check(board, state, False)
+            return board, state
+
+        scene = self.program._scene
+        return dict(scene.tx._parallel(read, boards=scene.beams))
 
     def require_finished(self):
         if self.passes is None or time.monotonic() < self._ends_at:

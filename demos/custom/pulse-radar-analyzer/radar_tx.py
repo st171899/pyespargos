@@ -68,7 +68,17 @@ def write_iq_config(board, config):
 def steady_radar_capture(pool):
     """Use sparse Interval for role changes and calibration, then restore the trigger."""
     configs = _map(iq_control.get_config, pool.boards)
-    saved = [(board, config["trigger"]) for board, config in zip(pool.boards, configs) if config.get("trigger", {}).get("mode") in ("batched_accumulate", "radar", "signal")]
+    saved = []
+    for board, config in zip(pool.boards, configs):
+        trigger = config.get("trigger", {})
+        mode = trigger.get("mode")
+        # A previous IQ demo can leave gaps between vectors. Our replay,
+        # accumulation fingerprints and steering boundaries assume contiguous IQ.
+        if mode in ("accumulate", "batched_accumulate") and (trigger.get("vector_period_chunks") or trigger.get("vector_offset_chunks")):
+            trigger = dict(trigger, vector_period_chunks=0, vector_offset_chunks=0)
+        elif mode not in ("batched_accumulate", "radar", "signal"):
+            continue
+        saved.append((board, trigger))
     interval = {"mode": "interval", "interval_chunks": 16384, "burst_chunks": 1}
     try:
         _map(lambda pair: iq_control.set_config(pair[0], {"trigger": interval}), saved)
@@ -530,13 +540,12 @@ class RadarTransmitter:
     def scan_position(self):
         """Report only rows confirmed by all transmitters, including on table repeats."""
         run = self.scan_run
-        boards = sorted({b for b, _ in self.selected})
-        states = dict(zip(boards, _map(lambda b: _rpc(self.pool.boards[b], "iq/tx"), boards)))
+        states = run.check()
         counts = []
         for b, a in self.selected:
-            sensor = states[b]["sensors"][a]
-            if sensor["steer_id"] != run.id or sensor["steer_error"] or not sensor["enabled"]:
-                raise RuntimeError(f"{self.pool.hosts[b]}/[{a}] lost the steering program (error {sensor['steer_error']:#x})")
+            sensor = states[self.pool.boards[b]]["sensors"][a]
+            if not sensor["enabled"] or sensor["steer_id"] != run.id:
+                raise RuntimeError(f"{self.pool.hosts[b]}/[{a}] lost the steering program")
             count = sensor["steer_applied"]
             if count and abs(sensor["applied_sample"] - (run.start_sample + (count - 1) * self.scan_timeline.boundary.dwell)) >= 64:
                 raise RuntimeError(f"{self.pool.hosts[b]}/[{a}] switched outside the scheduled sample tolerance")
